@@ -546,7 +546,9 @@ impl UserData for ViewHandle {
         // client whose input is running: its 0-based first line and how many
         // lines it shows. Page motions and any package's paging policy are
         // built from this. `wraps` says whether a line can take several rows,
-        // so that the last line shown can be cut off.
+        // so that the last line shown can be cut off. `next_top_line` is the
+        // first line there will be, which differs from `top_line` once a command
+        // has moved the caret away or asked for a line since the last render.
         methods.add_method("viewport", |lua, this, ()| {
             let buffer = Self::with_editor(lua, |editor| {
                 let view = editor.view(this.id).ok_or_else(view_closed)?;
@@ -560,6 +562,8 @@ impl UserData for ViewHandle {
                 let top_line = buffer.byte_to_line(view.scroll_top(buffer)).unwrap_or(0);
                 let out = lua.create_table()?;
                 out.set("top_line", top_line)?;
+                let next = view.next_top_line(buffer).unwrap_or(top_line);
+                out.set("next_top_line", next)?;
                 out.set("height", view.viewport_height())?;
                 out.set("wraps", wraps)?;
                 Ok(out)

@@ -2646,7 +2646,7 @@ fn take_report(
 }
 
 /// Scroll every window of `conn` on `core` but `except` to `line`, because
-/// another one was.
+/// another one was. None of them carries out what a command asked for before.
 fn jump_windows(
     editor: &mut Editor,
     conn: &mut Connection,
@@ -2654,11 +2654,17 @@ fn jump_windows(
     line: u64,
     except: Option<WireViewId>,
 ) {
-    let Some((_, buffer)) = editor.view_and_buffer_mut(core) else {
+    let Some((view, buffer)) = editor.view_and_buffer_mut(core) else {
         return;
     };
+    let request = view.scroll_request(buffer);
+    view.take_scroll_request();
     for (wire, place) in &mut conn.places {
-        if conn.views.get(wire) == Some(&core) && Some(*wire) != except {
+        if conn.views.get(wire) != Some(&core) {
+            continue;
+        }
+        place.scrolled_since(request);
+        if Some(*wire) != except {
             place.jump(buffer, line);
         }
     }
@@ -6951,6 +6957,91 @@ mod tests {
             (stage.seen[0].caret, stage.top(0), stage.top(1)),
             (60, 51, 55)
         );
+    }
+
+    /// Keys that a macro replays run without a render between them, so each page
+    /// has to go on from where the one before will be. That makes them as many
+    /// pages as the count takes them for.
+    #[test]
+    fn replayed_pages_go_on_from_each_other() {
+        let press = |stage: &mut Stage, keys: &str| {
+            for token in keys.split(' ') {
+                let (held, name) = token.split_at(token.len() - 1);
+                let modifiers = Modifiers {
+                    ctrl: held == "C-",
+                    alt: held == "M-",
+                    ..Modifiers::NONE
+                };
+                let code = match name.chars().next().unwrap() {
+                    digit if held == "F" => KeyCode::Function(digit as u8 - b'0'),
+                    letter => KeyCode::Char(letter),
+                };
+                let key = KeyEvent::new(code, modifiers);
+                stage.send(0, FromClient::Notification(ClientNotification::Key(key)));
+            }
+        };
+        // How the package records and replays what is between the two, where
+        // that is done, and what comes to the same or what is expected of it.
+        let cases = [
+            ("vim", "q a", "C-f C-f C-f", "q g g", "@ a", (9, 9)),
+            ("vim", "q a", "C-f", "q g g", "4 @ a", (12, 12)),
+            ("vim", "q a", "C-d C-d C-d", "q g g", "@ a", (6, 6)),
+            ("vim", "q a", "C-b C-b C-b", "q G", "@ a", (175, 184)),
+            ("vim", "q a", "G C-b", "q g g", "@ a", (187, 196)),
+            ("vim", "q a", "C-f 1 0 j C-f", "q g g", "@ a", (13, 13)),
+            // The line that would come first is deleted.
+            ("vim", "q a", "C-f d d C-f", "q g g", "@ a", (6, 6)),
+            ("vim", "q a", "C-f x C-f", "q g g", "@ a", (6, 6)),
+            ("emacs", "F3", "C-v C-v C-v", "F4 M-<", "F4", (9, 9)),
+            ("emacs", "F3", "M-v M-v M-v", "F4 M->", "F4", (176, 185)),
+        ];
+        for (package, record, keys, stop, replay, expected) in cases {
+            let mut stage = Stage::wrapped(&[10]);
+            let load = format!("require({package:?})");
+            stage.serve.runtime.exec(&load).unwrap();
+            if package == "vim" {
+                stage.send(0, down_key());
+                stage
+                    .serve
+                    .runtime
+                    .exec(r#"iota.buffers()[1]:views()[1]:set_state("normal")"#)
+                    .unwrap();
+            }
+            let (window, top) = (stage.focused(0), stage.top(0));
+            stage.lay_out(0, window, top, 4);
+            press(&mut stage, record);
+            press(&mut stage, keys);
+            press(&mut stage, stop);
+            press(&mut stage, replay);
+            let reached = (stage.top(0), stage.seen[0].caret);
+            assert_eq!(reached, expected, "{package} {keys}, {replay}");
+        }
+    }
+
+    /// The scroll is the newer of the two, though the request has yet to be
+    /// carried out by a window that is out of sight.
+    #[test]
+    fn a_window_scrolled_out_of_sight_carries_out_no_older_request() {
+        for scrolling in 0..2 {
+            // The first client's own window shows the view it mirrors, unseen.
+            let mut stage = Stage::mirrors(&[10, 10]);
+            let own = stage.focused(0);
+            stage.attach(0);
+            assert_ne!(stage.focused(0), own);
+            stage.run(
+                0,
+                "local at = buf:line_to_byte(55) \
+                 ctx.view:set_selections({ { anchor = at, head = at } }, 1) ctx.view:show_from(50)",
+            );
+            assert_eq!((stage.top(0), stage.top(1)), (50, 50));
+            stage.wheel_to(scrolling, 52);
+            let back = ClientNotification::DetachView {
+                view: stage.focused(0),
+            };
+            stage.send(0, FromClient::Notification(back));
+            assert_eq!(stage.focused(0), own);
+            assert_eq!(stage.top(0), 52, "scrolled by {scrolling}");
+        }
     }
 
     /// It opens where the others are, wherever they were asked to be before.

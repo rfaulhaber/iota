@@ -366,7 +366,7 @@ fn follow_caret(
         place.caret(buffer, caret, view.own_edits());
     }
     place.requested(buffer, view.scroll_request(buffer));
-    view.take_scroll_request();
+    view.rendered(buffer);
     place.follow(buffer, rows);
     // The window commands are told about is still the one they were told about,
     // while another client's window of the view moves without their knowing.

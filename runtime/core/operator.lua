@@ -318,7 +318,7 @@ end
 -- Turn `count` pages of a view whose lines wrap, `step` lines at a time or whole
 -- ones, with the caret on `line`. Returns the caret's line, the end of it to be
 -- at ("start", "end" or nil for any column) and the line to show the text from.
--- `shown` is `view:viewport()`.
+-- `first` and `height` are of the page to turn.
 --
 -- No row may be passed over, and all that is known here is which lines have any
 -- row in the window. The last of them can be cut off, so a page down begins with
@@ -330,12 +330,11 @@ end
 --
 -- That is known of the page on screen. For the ones after it, a count takes
 -- every page to have as many lines.
-local function turn_page(shown, line, last, down, step, count)
+local function turn_page(first, height, line, last, down, step, count)
   -- The empty line at the end of the text can be on screen, even alone, and
   -- vim's `last` is the one before it.
-  local first = shown.top_line
-  local bottom = first + shown.height - 1
-  local by = step or shown.height
+  local bottom = first + height - 1
+  local by = step or height
   local at, from
   for _ = 1, count do
     line = math.max(first, math.min(line, bottom))
@@ -345,7 +344,7 @@ local function turn_page(shown, line, last, down, step, count)
     elseif down then
       first = first == bottom and first + 1 or math.min(first + by, bottom)
       line = math.max(first, math.min(line + by, bottom))
-      bottom = first + shown.height - 1
+      bottom = first + height - 1
       at, from = line == first and "start" or nil, first
     elseif first == 0 then
       line = math.max(line - by, 0)
@@ -356,8 +355,8 @@ local function turn_page(shown, line, last, down, step, count)
       line = math.max(line - by, stop)
       at = line == stop and "end" or nil
       from = step and math.max(first - step, 0) or 0
-      bottom = step and from + shown.height - 1 or stop
-      first = step and from or math.max(stop - shown.height + 1, 0)
+      bottom = step and from + height - 1 or stop
+      first = step and from or math.max(stop - height + 1, 0)
     end
   end
   return line, at, from
@@ -368,48 +367,74 @@ end
 -- `opts.lines` scrolls by so many lines instead, `opts.last(buf)` names the last
 -- line the caret may be on, and with `opts.on_char` the end of a line is its last
 -- character, not the place after it. The primary cursor turns the page and the
--- others move by as many lines.
+-- others move by as many lines. `opts.head(buf, cur)` is the `head` the motion
+-- is given for a cursor, when that is not `cur.head`.
 --
 -- Unlike other motions it scrolls the windows, unless an operator is pending:
--- that takes the text up to where the caret would go and leaves the caret.
+-- that takes the text up to where the caret would go and leaves the caret. Going
+-- up it takes the whole of the line that would be last on the page, so it stops
+-- at the start of that and not at the end.
 function iota.op.page_motion(ctx, down, opts)
+  opts = opts or {}
   local view = ctx.view
   if not view:viewport().wraps then return nil end
-  local lines = opts and opts.lines
   local scrolls = iota.op.pending(ctx) == nil
-  return function(buf, head, count)
-    local cursors, lead = view:cursors(), head
-    for _, cur in ipairs(cursors) do
-      if #cursors > 1 and cur.primary then lead = cur.head end
-    end
-    local head_line, lead_line = buf:byte_to_line(head), buf:byte_to_line(lead)
-    local last = opts and opts.last and opts.last(buf) or buf:len_lines() - 1
-    last = math.max(last, head_line, lead_line)
 
-    local function turned(shown)
-      local line, at, from = turn_page(shown, lead_line, last, down, lines, lines and 1 or count)
-      local col = head - buf:line_to_byte(head_line)
-      if head ~= lead then
-        line, at = math.max(0, math.min(head_line + line - lead_line, last)), nil
+  -- Turn the page for the press that gives one of `cursors` the head `head`.
+  local function press(buf, head, count)
+    local cursors = view:cursors()
+    local lead, caret = head, nil
+    for _, cur in ipairs(cursors) do
+      if cur.primary then
+        caret = cur.head
+        if #cursors > 1 then lead = opts.head and opts.head(buf, cur) or cur.head end
       end
-      local start, len = buf:line_to_byte(line), buf:line_content_len(line)
-      if at == "start" then return start, from end
-      if at == "end" and opts and opts.on_char and len > 0 then
-        return buf:prev_boundary(start + len), from
-      end
-      return buf:snap_to_boundary(start + (at == "end" and len or math.min(col, len))), from
     end
+    local lead_line = buf:byte_to_line(lead)
+    local last = opts.last and opts.last(buf) or buf:len_lines() - 1
+    last = math.max(last, lead_line)
 
     local shown = view:viewport()
-    local to, from = turned(shown)
+    local first, height = shown.next_top_line, shown.height
     -- A selection of whole lines has its caret on the line after the head. When
-    -- these two are all there is on screen, the caret is at the bottom already,
-    -- and the head's line has had its turn.
-    local full = not down and shown.top_line == head_line and shown.height == 2
-    if full and #cursors == 1 and buf:byte_to_line(cursors[1].head) > head_line then
-      to, from = turned({ top_line = head_line, height = 1 })
+    -- there is nothing else on screen, the caret is at the bottom already, and
+    -- the head's line has had its turn.
+    local below = buf:byte_to_line(caret)
+    if not down and below > lead_line and first >= lead_line and first + height - 1 == below then
+      first, height = lead_line, 1
     end
-    if scrolls then view:show_from(from) end
-    return to, false
+    local line, at, from = turn_page(first, height, lead_line, last, down, opts.lines, opts.lines and 1 or count)
+    if scrolls then
+      view:show_from(from)
+    elseif not down and at == "end" then
+      at = "start"
+    end
+    return {
+      lead = lead, line = line, at = at, by = line - lead_line, last = last,
+      left = #cursors, thread = coroutine.running(),
+    }
+  end
+
+  -- A motion is called for one cursor after the other, and the first call turns
+  -- the page for all of them. `.` calls the one it kept again, in a command of its
+  -- own, and a command can run one twice.
+  local turned
+  return function(buf, head, count)
+    if not turned or turned.left == 0 or turned.thread ~= coroutine.running() then
+      turned = press(buf, head, count)
+    end
+    turned.left = turned.left - 1
+    local line, at = turned.line, turned.at
+    local head_line = buf:byte_to_line(head)
+    if head ~= turned.lead then
+      line, at = math.max(0, math.min(head_line + turned.by, math.max(turned.last, head_line))), nil
+    end
+    local start, len = buf:line_to_byte(line), buf:line_content_len(line)
+    if at == "start" then return start, false end
+    if at == "end" and opts.on_char and scrolls and len > 0 then
+      return buf:prev_boundary(start + len), false
+    end
+    local col = at == "end" and len or math.min(head - buf:line_to_byte(head_line), len)
+    return buf:snap_to_boundary(start + col), false
   end
 end

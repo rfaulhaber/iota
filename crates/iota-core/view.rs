@@ -74,6 +74,8 @@ pub struct View {
     requests: u64,
     /// How many there were when a window last carried one out.
     requests_taken: u64,
+    /// The byte offset the caret was at when a window was last rendered.
+    caret_rendered: usize,
     /// Counts the edits made through this view.
     own_edits: u64,
     /// The editing state this view is in (`"insert"`, `"normal"`, …). Core
@@ -123,6 +125,7 @@ impl View {
             show_from: buffer.create_scroll_anchor(id),
             requests: 0,
             requests_taken: 0,
+            caret_rendered: 0,
             own_edits: 0,
             state: DEFAULT_STATE.to_owned(),
             overlays: HashMap::new(),
@@ -430,9 +433,42 @@ impl View {
         self.requests_taken
     }
 
-    /// Say that a window has carried out the last request.
+    /// Say that a window has carried out the last request, or that the user has
+    /// scrolled since.
     pub fn take_scroll_request(&mut self) {
         self.requests_taken = self.requests;
+    }
+
+    /// Say that a window is rendered with the caret where it is, and with the
+    /// last request carried out.
+    pub fn rendered(&mut self, buffer: &Buffer) {
+        self.take_scroll_request();
+        self.caret_rendered = self.caret(buffer);
+    }
+
+    /// The first line the windows will have when they are next rendered, as far
+    /// as the server can tell. That is the one on screen until a command asks for
+    /// another or moves the caret, which they then follow by the shortest way, as
+    /// if every line were one row high. Several commands can run between two
+    /// renders, and one that scrolls by what is on screen has to go on from there.
+    pub fn next_top_line(&self, buffer: &Buffer) -> Result<usize> {
+        let asked = self.requests != self.requests_taken;
+        let top = match self.scroll_request(buffer) {
+            Some(request) if asked => request.top,
+            _ => self.scroll_top(buffer),
+        };
+        let top = buffer.byte_to_line(top)?;
+        let caret = self.caret(buffer);
+        if !asked && caret == self.caret_rendered {
+            return Ok(top);
+        }
+        let caret = buffer.byte_to_line(caret)?;
+        let lowest = (caret + 1).saturating_sub(self.viewport_height);
+        Ok(top.max(lowest).min(caret))
+    }
+
+    fn caret(&self, buffer: &Buffer) -> usize {
+        self.primary().head_offset(buffer).unwrap_or(0)
     }
 
     /// How many edits were made through this view, undo and redo included.
@@ -706,5 +742,37 @@ mod tests {
         // Nothing left to drop: no bump.
         assert!(!view.drop_stale_overlays(1));
         assert_eq!(view.overlay_epoch(), epoch + 1);
+    }
+
+    /// Ten lines are on screen from line 20 on, and the caret is on line 25.
+    #[test]
+    fn the_next_first_line_is_known_before_the_render() {
+        let view_at = |caret: usize| {
+            let text: String = (0..100).map(|_| "text\n").collect();
+            let mut buffer = Buffer::from(text.as_str());
+            let mut view = View::new(BufferId::default(), &mut buffer).unwrap();
+            view.set_visible(&mut buffer, 20 * 5, 10);
+            view.primary().move_to(&mut buffer, caret * 5).unwrap();
+            view.rendered(&buffer);
+            (buffer, view)
+        };
+        for (line, next) in [(25, 20), (29, 20), (30, 21), (19, 19), (0, 0), (99, 90)] {
+            let (mut buffer, view) = view_at(25);
+            view.primary().move_to(&mut buffer, line * 5).unwrap();
+            assert_eq!(view.next_top_line(&buffer).unwrap(), next, "to {line}");
+        }
+        for (asked, next) in [(22, 22), (25, 25), (40, 25), (16, 16), (0, 16)] {
+            let (mut buffer, mut view) = view_at(25);
+            view.show_from(&mut buffer, asked).unwrap();
+            assert_eq!(view.next_top_line(&buffer).unwrap(), next, "from {asked}");
+            view.rendered(&buffer);
+            assert_eq!(view.next_top_line(&buffer).unwrap(), 20, "from {asked}");
+        }
+        // The user has scrolled away from the caret, and it was not moved.
+        let (mut buffer, mut view) = view_at(70);
+        assert_eq!(view.next_top_line(&buffer).unwrap(), 20);
+        view.show_from(&mut buffer, 65).unwrap();
+        view.take_scroll_request();
+        assert_eq!(view.next_top_line(&buffer).unwrap(), 20);
     }
 }

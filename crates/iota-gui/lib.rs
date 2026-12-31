@@ -3400,7 +3400,7 @@ mod tests {
     fn a_held_page_key_hides_the_caret_for_no_longer_than_a_slide() {
         for step in [12, 6, 4, -12, -6, -4] {
             for mut slide in [Slide::new(), Slide::wrapped()] {
-                let from = if step > 0 { 51 } else { 400 };
+                let from = if step > 0 { 51 } else { 500 };
                 slide.follow(5, from);
                 slide.answer_reports();
                 slide.tick(5_000);
@@ -3420,8 +3420,9 @@ mod tests {
                 slide.tick(400);
                 slide.follow(5, from.saturating_add_signed(34 * step));
                 let wraps = gallery_win(&slide.client).wrap.is_some();
-                let active = slide.anims[&gallery::VIEW].active();
-                assert!(active || wraps, "by {step}");
+                let slides = slide.anims[&gallery::VIEW].active();
+                // Twelve lines of one to three rows are more than a window.
+                assert_eq!(slides, !wraps || step.abs() < 12, "by {step}");
             }
         }
     }

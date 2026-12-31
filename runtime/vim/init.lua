@@ -917,16 +917,16 @@ iota.motion.define("-", function(buf, head, count)
 end, { desc = "Up a line, onto its first non-blank (linewise)" })
 
 -- The motion for a view whose lines wrap, where a page is not a number of
--- them, or nil: a whole page, or `lines` of it.
-local function wrapped_page(ctx, down, lines)
-  return iota.op.page_motion(ctx, down, { lines = lines, last = iota.vim.last_line, on_char = true })
+-- them, or nil: a whole page, or `lines` of it. `head` is `opts.head` there.
+local function wrapped_page(ctx, down, head, lines)
+  return iota.op.page_motion(ctx, down, { lines = lines, last = iota.vim.last_line, on_char = true, head = head })
 end
 
 -- A page-motion closure for `C-f`/`C-b`: a full page scaled by `count` (vim:
 -- count = number of pages, e.g. `3 C-f`).
-local function page_motion(ctx, down)
+local function page_motion(ctx, down, head)
   local view = ctx.view
-  return wrapped_page(ctx, down) or function(buf, head, count)
+  return wrapped_page(ctx, down, head) or function(buf, head, count)
     return vertical_n(buf, head, view:viewport().height * count, down), false
   end
 end
@@ -961,11 +961,11 @@ iota.hook.add("view-closed", function(ev)
   if ev and ev.view then scroll_size[ev.view:id()] = nil end
 end, { id = "vim.scroll-size.view-closed" })
 
-local function half_page(ctx, down)
+local function half_page(ctx, down, head)
   local vid = ctx.view:id()
   if ctx.count then scroll_size[vid] = ctx.count end
   local lines = scroll_size[vid] or math.max(ctx.view:viewport().height // 2, 1)
-  return wrapped_page(ctx, down, lines)
+  return wrapped_page(ctx, down, head, lines)
     or function(buf, head, _count) return vertical_n(buf, head, lines, down), false end
 end
 
@@ -1723,6 +1723,7 @@ local function visual_ends(buf, cur)
   elseif head < anchor then anchor = buf:prev_boundary(anchor) or anchor end
   return anchor, head
 end
+local function visual_head(buf, cur) return select(2, visual_ends(buf, cur)) end
 local function visual_span(buf, anchor, head)
   if head < anchor then return { anchor = buf:next_boundary(anchor) or anchor, head = head } end
   return { anchor = anchor, head = buf:next_boundary(head) or head }
@@ -3155,13 +3156,13 @@ iota.state.define("visual", {
     ["["] = { ["f"] = { run = function(ctx) visual_move(ctx, "[f") end,
       desc = "Extend the selection to the previous function start" } },
     -- Page motions (G1-3): grow the selection a full/half page up/down.
-    ["C-f"] = { run = function(ctx) visual_move(ctx, page_motion(ctx, true)) end,
+    ["C-f"] = { run = function(ctx) visual_move(ctx, page_motion(ctx, true, visual_head)) end,
       desc = "Extend the selection down a page" },
-    ["C-b"] = { run = function(ctx) visual_move(ctx, page_motion(ctx, false)) end,
+    ["C-b"] = { run = function(ctx) visual_move(ctx, page_motion(ctx, false, visual_head)) end,
       desc = "Extend the selection up a page" },
-    ["C-d"] = { run = function(ctx) visual_move(ctx, half_page(ctx, true)) end,
+    ["C-d"] = { run = function(ctx) visual_move(ctx, half_page(ctx, true, visual_head)) end,
       desc = "Extend the selection down half a page (a count sets the size)" },
-    ["C-u"] = { run = function(ctx) visual_move(ctx, half_page(ctx, false)) end,
+    ["C-u"] = { run = function(ctx) visual_move(ctx, half_page(ctx, false, visual_head)) end,
       desc = "Extend the selection up half a page (a count sets the size)" },
     ["d"] = { run = function(ctx) rec_visual(ctx, "delete") end, desc = "Delete the selection" },
     ["c"] = { run = function(ctx) rec_visual(ctx, "change") end, desc = "Change the selection" },

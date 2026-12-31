@@ -7641,6 +7641,7 @@ pub(crate) mod tests {
                     _ => view.add_cursor(buffer, at).unwrap(),
                 }
             }
+            view.rendered(buffer);
         }
 
         fn carets(&self) -> Vec<(usize, usize)> {
@@ -7650,6 +7651,25 @@ pub(crate) mod tests {
             let at = |head| buffer.byte_to_line_col(head).unwrap();
             let heads = view.cursors().iter();
             heads.map(|c| at(c.head_offset(buffer).unwrap())).collect()
+        }
+
+        fn at(&self, offset: usize) -> (usize, usize) {
+            let editor = self.rt.lua().app_data_ref::<Editor>().unwrap();
+            let view = editor.view(self.view).unwrap();
+            let buffer = editor.buffer(view.buffer_id()).unwrap();
+            buffer.byte_to_line_col(offset).unwrap()
+        }
+
+        fn lines<const N: usize>(&self, lines: [usize; N]) -> [String; N] {
+            let text = view_text(&self.rt, self.view);
+            lines.map(|line| text.lines().nth(line).unwrap().to_owned())
+        }
+
+        fn requests(&self) -> u64 {
+            let editor = self.rt.lua().app_data_ref::<Editor>().unwrap();
+            let view = editor.view(self.view).unwrap();
+            let buffer = editor.buffer(view.buffer_id()).unwrap();
+            view.scroll_request(buffer).map_or(0, |last| last.number)
         }
 
         /// The line the windows were asked to begin at.
@@ -7732,6 +7752,23 @@ pub(crate) mod tests {
         assert_eq!((paged.carets(), paged.asked()), (vec![(12, 0)], None));
         let text = view_text(&paged.rt, paged.view);
         assert!(text.contains("row 11\nrow 14\n"), "{text}");
+        // Up, to the start of the first line shown, and to the end of the text.
+        for (keys, caret, left) in [
+            ("d C-b", (12, 0), "row 9\nrow 12\n"),
+            ("d C-b", (12, 4), "row 9\n12\n"),
+            ("d C-u", (12, 4), "row 9\n12\n"),
+            ("c C-b", (12, 4), "row 9\n12\n"),
+            ("d 2 C-b", (12, 4), "row 5\n12\n"),
+            ("d C-f", (97, 0), "row 96"),
+        ] {
+            let mut paged = Paged::new("vim", if caret.0 > 90 { 95 } else { 10 }, 5);
+            paged.put(&[caret]);
+            paged.press(keys);
+            assert_eq!(paged.asked(), None, "{keys}");
+            let text = view_text(&paged.rt, paged.view);
+            let whole = text.contains(left) && (caret.0 < 90 || text.ends_with(left));
+            assert!(whole, "{keys} at {caret:?}: {text}");
+        }
     }
 
     #[tokio::test]
@@ -7760,6 +7797,12 @@ pub(crate) mod tests {
         assert_eq!(paged.carets(), [(21, 0)]);
         paged.press("C-b");
         assert_eq!((paged.carets(), paged.asked()), (vec![(20, 0)], Some(0)));
+        // The caret's line can fill the window as well.
+        let mut paged = Paged::new("vim", 21, 1);
+        paged.put(&[(15, 0)]);
+        paged.press("V 5 j");
+        paged.press("C-b");
+        assert_eq!((paged.carets(), paged.asked()), (vec![(20, 0)], Some(0)));
     }
 
     #[tokio::test]
@@ -7769,6 +7812,62 @@ pub(crate) mod tests {
         paged.press("C-f");
         assert_eq!(paged.carets(), [(14, 0), (22, 5), (99, 1)]);
         assert_eq!(paged.asked(), Some(14));
+    }
+
+    /// Vim gives a motion the character the caret is on, which in visual is not
+    /// where the selection ends.
+    #[tokio::test]
+    async fn the_primary_caret_turns_a_wrapped_page_among_others_in_visual() {
+        for (keys, to) in [("v C-f", (14, 0)), ("v C-b", (10, 5)), ("v 9 C-d", (14, 0))] {
+            for others in [&[][..], &[(20, 1)], &[(5, 1), (20, 1)]] {
+                let mut paged = Paged::new("vim", 10, 5);
+                paged.put(&[&[(12, 3)], others].concat());
+                paged.press(keys);
+                let (anchor, head) = primary_selection(&paged.rt, paged.view);
+                // Forward, the selection holds the character its caret is on.
+                let caret = if head > anchor { head - 1 } else { head };
+                assert_eq!(paged.at(caret), to, "{keys} beside {others:?}");
+            }
+        }
+    }
+
+    /// One request for all of them. The next press is another one, also when it
+    /// runs the same motion again.
+    #[tokio::test]
+    async fn a_wrapped_page_is_turned_once_for_all_carets() {
+        let mut paged = Paged::new("", 10, 5);
+        paged
+            .rt
+            .exec(
+                r#"iota.keymap.base["<f9>"] = function(ctx)
+                     local page = iota.op.page_motion(ctx, true)
+                     iota.op.move(ctx, page)
+                     iota.op.move(ctx, page)
+                   end"#,
+            )
+            .unwrap();
+        paged.put(&[(12, 3), (20, 5), (30, 1)]);
+        paged.press("<pagedown>");
+        assert_eq!(paged.carets(), [(14, 0), (22, 5), (32, 1)]);
+        assert_eq!(paged.requests(), 1);
+        paged.press("<f9>");
+        assert_eq!(paged.carets(), [(22, 0), (30, 5), (40, 1)]);
+        assert_eq!(paged.requests(), 3);
+    }
+
+    #[tokio::test]
+    async fn dot_takes_a_page_from_where_each_caret_is_in_a_wrapped_view() {
+        let mut paged = Paged::new("vim", 10, 5);
+        paged.put(&[(12, 0), (30, 0), (50, 0)]);
+        paged.press("d C-f");
+        // Two lines each, from the caret to the last line shown.
+        assert_eq!(paged.lines([12, 28, 46]), ["row 14", "row 32", "row 52"]);
+        paged.press("j");
+        paged.press(".");
+        // One each: the last line shown is the next one.
+        let after = paged.lines([12, 13, 27, 28, 44, 45]);
+        let rows = [14, 16, 32, 34, 52, 54].map(|row| format!("row {row}"));
+        assert_eq!(after, rows);
     }
 
     #[tokio::test]

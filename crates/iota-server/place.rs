@@ -166,6 +166,13 @@ impl WindowPlace {
         self.placement += 1;
     }
 
+    /// Leave `request` undone, because the user has scrolled since it was made.
+    pub fn scrolled_since(&mut self, request: Option<ScrollRequest>) {
+        if let Some(request) = request {
+            self.request = request.number;
+        }
+    }
+
     /// Bring the line the caret was last seen on within `rows` lines of the
     /// first one, by the shortest way, if the window follows it.
     pub fn follow(&mut self, buffer: &mut Buffer, rows: u64) {
@@ -308,7 +315,7 @@ mod tests {
             for place in &mut self.places {
                 place.caret(buffer, caret, view.own_edits());
                 place.requested(buffer, view.scroll_request(buffer));
-                view.take_scroll_request();
+                view.rendered(buffer);
                 place.follow(buffer, rows);
             }
         }

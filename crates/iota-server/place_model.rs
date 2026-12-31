@@ -566,7 +566,7 @@ impl Model {
         let caret = view.primary().head_offset(buffer).unwrap();
         window.place.caret(buffer, caret, view.own_edits());
         window.place.requested(buffer, view.scroll_request(buffer));
-        view.take_scroll_request();
+        view.rendered(buffer);
         window.place.follow(buffer, window.rows);
         let place = window.place.wire(buffer);
         let now = Some((place, buffer.version(), window.rows, caret));
