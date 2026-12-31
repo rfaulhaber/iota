@@ -377,7 +377,8 @@ local function finish_read(ctx)
   local vid = ctx.view:id()
   local read = reading[vid]
   reading[vid] = nil
-  if read then ctx.view:set_state(read.resting) end
+  -- A window that goes on with another buffer keeps the state without the read.
+  ctx.view:set_state(read and read.resting or iota.state.__default)
   return read
 end
 

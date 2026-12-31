@@ -761,6 +761,12 @@ local function leave_pick(ctx, pick)
   ctx.view:set_state(pick.resting)
 end
 
+-- With no pick to leave, still leave the state: a window that goes on with
+-- another buffer keeps it. From any other state the commands change none.
+local function leave_without_pick(ctx)
+  if ctx.state == "pick" then ctx.view:set_state(iota.state.__default) end
+end
+
 iota.command.define("lsp-code-action", function(ctx)
   local head = primary_cursor(ctx.view).head
   local outcome, err = iota.lsp.code_actions(ctx.view)
@@ -824,7 +830,11 @@ end
 -- the resting state and owns the status line thereafter.
 iota.command.define("lsp-code-action-apply", function(ctx)
   local pick = picks[ctx.view:id()]
-  if not pick then iota.message("no code action to apply"); return end
+  if not pick then
+    leave_without_pick(ctx)
+    iota.message("no code action to apply")
+    return
+  end
   local index = tonumber(ctx.args and ctx.args[1]) or (pick.selected + 1)
   if not pick.titles[index] then iota.message("no such code action"); return end
   leave_pick(ctx, pick)
@@ -845,7 +855,7 @@ iota.command.define("lsp-code-action-prev", function(ctx) move_pick(ctx, -1) end
 
 iota.command.define("lsp-code-action-cancel", function(ctx)
   local pick = picks[ctx.view:id()]
-  if not pick then return end
+  if not pick then return leave_without_pick(ctx) end
   leave_pick(ctx, pick)
   iota.lsp.__action_discard(pick.token)
   iota.message("code action cancelled")

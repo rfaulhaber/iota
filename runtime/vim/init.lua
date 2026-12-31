@@ -2454,6 +2454,15 @@ iota.state.define("replace", {
 
 local vline = {}  -- view id -> { anchor_line, head }  (head: a byte offset the underlying "cursor" moves through)
 
+-- The lines of `ctx`'s view, or nil after leaving for normal: a window that
+-- goes on with another buffer keeps its state but not these lines, and a key
+-- must not act on text the user never selected.
+local function vline_or_leave(ctx)
+  local v = vline[ctx.view:id()]
+  if not v then ctx.view:set_state("normal") end
+  return v
+end
+
 local function vline_rebuild(ctx)
   local v = vline[ctx.view:id()]
   local buf = ctx.buffer
@@ -2468,7 +2477,8 @@ end
 -- Any normal-mode motion moves the head; only the *line* it lands on matters
 -- for the (always whole-line) selection.
 local function vline_move(ctx, motion)
-  local v = vline[ctx.view:id()]
+  local v = vline_or_leave(ctx)
+  if not v then return end
   local fn = type(motion) == "function" and motion or iota.motion.__defs[motion]
   v.head = (fn(ctx.buffer, v.head, ctx.count or 1))
   vline_rebuild(ctx)
@@ -2495,7 +2505,8 @@ local function vline_from_visual(ctx)
 end
 
 local function vline_exit(ctx)
-  local v = vline[ctx.view:id()]
+  local v = vline_or_leave(ctx)
+  if not v then return end
   local buf = ctx.buffer
   save_last_visual(ctx, true, buf:line_to_byte(v.anchor_line), buf:line_to_byte(buf:byte_to_line(v.head)))
   vline[ctx.view:id()] = nil
@@ -2508,7 +2519,8 @@ end
 -- visual-repeat rule (§9.2) specialized to whole lines.
 local function rec_vline(ctx, op_name)
   local vid = ctx.view:id()
-  local v = vline[vid]
+  local v = vline_or_leave(ctx)
+  if not v then return end
   local buf = ctx.buffer
   local lo = math.min(v.anchor_line, buf:byte_to_line(v.head))
   local hi = math.max(v.anchor_line, buf:byte_to_line(v.head))
@@ -2530,7 +2542,8 @@ end
 
 local function rec_vline_join(ctx)
   local vid = ctx.view:id()
-  local v = vline[vid]
+  local v = vline_or_leave(ctx)
+  if not v then return end
   local buf = ctx.buffer
   local lo = math.min(v.anchor_line, buf:byte_to_line(v.head))
   local hi = math.max(v.anchor_line, buf:byte_to_line(v.head))

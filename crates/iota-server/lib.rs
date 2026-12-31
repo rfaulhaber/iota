@@ -6726,6 +6726,12 @@ mod tests {
             self.conn(client).focused_core().unwrap().1
         }
 
+        /// The state of the view in `client`'s focused window.
+        fn state(&self, client: usize) -> String {
+            let editor = self.serve.runtime.lua().app_data_ref::<Editor>().unwrap();
+            editor.view(self.core(client)).unwrap().state().to_string()
+        }
+
         /// `client` types, sees it, and is answered once.
         fn assert_answers(&mut self, client: usize) {
             let line = self.showing(client);
@@ -6905,6 +6911,80 @@ mod tests {
         stage.assert_answers(0);
         stage.press("<esc>");
         assert_eq!(stage.models[0].mode(view), Some("normal"));
+    }
+
+    /// Whatever the user was in the middle of when another buffer came into
+    /// the window, the keys do nothing to that one until they lead out, and
+    /// vim's `:q!` works from there.
+    #[test]
+    fn a_window_that_goes_on_can_be_quit_from_every_state() {
+        let pick = r#"ctx.view:set_state("pick")"#;
+        let pair = r#"require("surround")
+            iota.surround.read(ctx, function(ctx, key) ctx.view:insert(key) end)"#;
+        let replace = r#"iota.search.replace_interactive(ctx, "line", "row")"#;
+        let describe = r#"iota.command.run(ctx, "describe-key")"#;
+        // What is typed or run before, the state the window goes on in, and the
+        // keys that lead from there to normal.
+        for (keys, command, state, out) in [
+            ("", "", "normal", ""),
+            ("i", "", "insert", "<esc>"),
+            ("R", "", "replace", "<esc>"),
+            ("v", "", "visual", "<esc>"),
+            ("V", "", "visual-line", "<esc>"),
+            ("V", "", "visual-line", "V"),
+            ("V", "", "visual-line", "j"),
+            ("V", "", "visual-line", "d"),
+            ("V", "", "visual-line", "J"),
+            // The line opens on the selection's range, which `:q!` does not take.
+            ("V", "", "visual-line", ": <esc>"),
+            ("C-v", "", "visual-block", "<esc>"),
+            ("d", "", "operator-pending", "<esc>"),
+            ("d", "", "operator-pending", "w"),
+            ("d", "", "operator-pending", "d"),
+            ("r", "", "vim-replace-char", "x"),
+            (": a", "", "command-line", "x i q <esc>"),
+            ("/ l", "", "search", "x i q <esc>"),
+            ("", pick, "pick", "x i <esc>"),
+            ("", pick, "pick", "C-g"),
+            ("", pick, "pick", "1"),
+            ("", pair, "surround-pair", "x"),
+            ("", pair, "surround-pair", "<esc>"),
+            ("", replace, "replace-pending", "x <esc>"),
+            ("", replace, "replace-pending", "y"),
+            ("", describe, "describe-key", "x"),
+        ] {
+            for change in [
+                "doomed:close()",
+                "iota.buffer.kill(ctx, doomed, true)",
+                "iota.buffer.show(ctx, other)",
+            ] {
+                let at = format!("{keys:?} {command:?} {out:?} {change}");
+                let mut stage = Stage::closing(&[24]);
+                stage.load("vim");
+                stage.exec("doomed = iota.buffers()[1]");
+                stage.run(0, &format!("iota.async.sleep(1) {change}"));
+                if !keys.is_empty() {
+                    stage.press(keys);
+                }
+                if !command.is_empty() {
+                    stage.exec(&format!(
+                        r#"iota.command.define("begin", function(ctx) {command} end)"#
+                    ));
+                    stage.send(0, execute("begin"));
+                }
+                assert_eq!(stage.showing(0), "line 0", "{at}");
+                stage.background_until(|stage| stage.showing(0) == "other text");
+                assert_eq!(stage.state(0), state, "{at}");
+                if !out.is_empty() {
+                    stage.press(out);
+                }
+                assert_eq!(stage.state(0), "normal", "{at}");
+                assert_eq!(stage.showing(0), "other text", "{at}");
+                stage.press(": q !");
+                stage.send(0, cr_key());
+                assert!(stage.serve.sessions.is_empty(), "{at}");
+            }
+        }
     }
 
     // ── Lines around a wrapped window (docs/display.org DV-14) ────────────
