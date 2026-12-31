@@ -8,17 +8,28 @@
 //!
 //! Per Protocol Discipline (Rule 2), this crate depends only on `iota-protocol`.
 
+#[cfg(feature = "test-support")]
+pub mod gallery;
+pub mod gutter;
+pub mod layout;
+pub mod panel;
+pub mod width;
+pub mod wrap;
+
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 
 use crossbeam_channel::Receiver;
 use iota_protocol::{
     ClientNotification, ClientRequest, ClientResponse, ClientTransport, CursorMarker, CursorStyle,
-    Disconnected, FromClient, FromServer, KeyEvent, Layout, Modifiers, MouseButton, MouseEvent,
-    MouseKind, PROTOCOL_VERSION, Panel, ProtocolError, ProtocolVersion, RequestId,
-    ServerNotification, ServerRequest, ServerResponse, Style, StyleId, StyledSpan, ViewDelta,
-    ViewId, ViewInfo, ViewSnapshot,
+    Disconnected, FromClient, FromServer, KeyEvent, Layout, LineHint, LineUpdate, Modifiers,
+    MouseButton, MouseEvent, MouseKind, PROTOCOL_VERSION, Panel, Place, ProtocolError,
+    ProtocolVersion, RequestId, ServerNotification, ServerRequest, ServerResponse, Style, StyleId,
+    StyledSpan, ViewDelta, ViewHint, ViewId, ViewInfo, ViewSnapshot,
 };
+
+use crate::layout::{Geometry, Report, RowRef, WindowLayout, wraps};
 
 /// Answers a [`ServerRequest::Prompt`]: the question and an optional default,
 /// returning the user's answer (`None` = cancelled). See P4-23.
@@ -74,49 +85,75 @@ pub fn printable(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// `text` on one line, for a place that has only one: [`printable`], with a
+/// blank for every line break and tab.
+pub fn printable_line(text: &str) -> Cow<'_, str> {
+    let lays_out = |c: char| matches!(c, '\n' | '\t' | '\u{2028}' | '\u{2029}');
+    if !text.contains(lays_out) {
+        return printable(text);
+    }
+    let joined = text.replace("\r\n", "\n").replace(lays_out, " ");
+    Cow::Owned(printable(&joined).into_owned())
+}
+
 /// The client's read model of one view, rebuilt from server render messages.
 #[derive(Debug, Clone, Default)]
 pub struct ViewState {
     /// The buffer version this state reflects.
     pub version: u64,
-    /// Logical index of the topmost visible line.
-    pub top_line: u64,
-    /// Visible lines by logical index (a sparse map; deltas patch individual
-    /// entries, snapshots replace the set).
+    /// Where the server says this window is, as of the last render.
+    pub place: Place,
+    /// The lines held, by logical index (a sparse map; deltas patch individual
+    /// entries, snapshots replace the set). In a view that wraps they reach
+    /// beyond the window on both sides, so what is on screen is counted from
+    /// the window's first line and not from the first one here.
     pub lines: BTreeMap<u64, Vec<StyledSpan>>,
+    /// The hints of the lines that have any, by logical index.
+    pub line_hints: BTreeMap<u64, Vec<LineHint>>,
     /// The view's cursor set as of the last render.
     pub cursors: Vec<CursorMarker>,
     /// The buffer's full path, `None` for scratch — a read model over
     /// `ViewInfo` (G5-3), which the server sends ahead of the render message
     /// whenever it changes. How to display it is client policy.
     pub path: Option<String>,
+    /// The label for a view whose content is not simply a file, from
+    /// `ViewInfo` like `path`.
+    pub name: Option<String>,
+    /// How the whole view may be drawn, from `ViewInfo` like `path`.
+    pub hints: Vec<ViewHint>,
 }
 
 impl ViewState {
     fn apply_snapshot(&mut self, snapshot: ViewSnapshot) {
         self.version = snapshot.version;
-        self.top_line = snapshot.top_line;
-        self.lines = snapshot
-            .lines
-            .into_iter()
-            .map(|line| (line.line, line.spans))
-            .collect();
+        self.place = snapshot.place;
+        self.lines.clear();
+        self.line_hints.clear();
+        for line in snapshot.lines {
+            self.set_line(line);
+        }
         self.cursors = snapshot.cursors;
     }
 
     fn apply_delta(&mut self, delta: ViewDelta) {
         self.version = delta.version;
-        if let Some(scroll) = delta.scroll {
-            self.top_line = self.top_line.saturating_add_signed(scroll);
-        }
-        if let Some(truncate) = delta.truncate {
-            // The buffer shrank: drop cached lines past its new end.
-            self.lines.split_off(&truncate);
-        }
+        self.place = delta.place;
+        // The buffer may have shrunk, and only its line count says so.
+        self.lines.split_off(&delta.place.lines);
+        self.line_hints.split_off(&delta.place.lines);
         for line in delta.lines {
-            self.lines.insert(line.line, line.spans);
+            self.set_line(line);
         }
         self.cursors = delta.cursors;
+    }
+
+    fn set_line(&mut self, update: LineUpdate) {
+        self.lines.insert(update.line, update.spans);
+        if update.hints.is_empty() {
+            self.line_hints.remove(&update.line);
+        } else {
+            self.line_hints.insert(update.line, update.hints);
+        }
     }
 
     /// The plain text of a line (its span texts concatenated), or empty.
@@ -155,7 +192,7 @@ pub struct Client {
     message: String,
     running: bool,
     /// Advances with everything that may have changed the read model.
-    revision: u64,
+    revision: Cell<u64>,
     /// Per-view mode string, read model over `ModeChanged` (P4-24).
     modes: HashMap<ViewId, String>,
     /// Per-view caret appearance, read model over `CursorStyle` (P4-25).
@@ -165,6 +202,9 @@ pub struct Client {
     panels: HashMap<ViewId, Panel>,
     /// The last `LayoutUpdate`, read model (P4-26).
     layout: Option<Layout>,
+    /// Where each view's window is scrolled to. In cells, because what lays a
+    /// window out reads this client's lines while the position moves.
+    layouts: HashMap<ViewId, Cell<WindowLayout>>,
     on_prompt: Option<PromptHandler>,
     on_clipboard_read: Option<ClipboardReadHandler>,
     on_clipboard_write: Option<ClipboardWriteHandler>,
@@ -187,10 +227,11 @@ impl std::fmt::Debug for Client {
             .field("status", &self.status)
             .field("message", &self.message)
             .field("running", &self.running)
-            .field("revision", &self.revision)
+            .field("revision", &self.revision.get())
             .field("modes", &self.modes)
             .field("cursor_styles", &self.cursor_styles)
             .field("layout", &self.layout)
+            .field("layouts", &self.layouts)
             .field("on_prompt", &self.on_prompt.is_some())
             .field("on_clipboard_read", &self.on_clipboard_read.is_some())
             .field("on_clipboard_write", &self.on_clipboard_write.is_some())
@@ -217,11 +258,12 @@ impl Client {
             status: String::new(),
             message: String::new(),
             running: true,
-            revision: 0,
+            revision: Cell::new(0),
             modes: HashMap::new(),
             cursor_styles: HashMap::new(),
             panels: HashMap::new(),
             layout: None,
+            layouts: HashMap::new(),
             on_prompt: None,
             on_clipboard_read: None,
             on_clipboard_write: None,
@@ -287,35 +329,103 @@ impl Client {
         })
     }
 
-    /// Report the client's drawable area, in cells (G1-5). The server pins
-    /// `View::viewport_height` (and the F-5 layout window) to whatever size
-    /// was last reported here, so a client must send its real size at least
-    /// once — the server's own default otherwise stands.
+    /// Report the client's drawable area, in cells (G1-5). The server goes by
+    /// whatever size was last reported here for the F-5 layout windows, and with
+    /// them for how many lines each is sent and when it scrolls to its caret, so
+    /// a client must send its real size at least once — the server's own default
+    /// otherwise stands.
     pub fn resize(&self, width: u32, height: u32) -> Result<(), ClientError> {
         self.notify(ClientNotification::Resize { width, height })
     }
 
-    /// Client-driven scroll (G1-4): move `view`'s viewport to `top_line`
-    /// without touching its caret — a wheel peek, not a motion. The next
-    /// caret-moving command re-clamps the viewport back to the caret,
-    /// server-side (G1-1).
-    pub fn viewport_moved(&self, view: ViewId, top_line: u64) -> Result<(), ClientError> {
-        self.notify(ClientNotification::ViewportMoved { view, top_line })
+    /// Fit `view`'s position to its lines as they are laid out, and report it
+    /// to the server if that is due (docs/display.org DV-14, DV-15). To be
+    /// called before painting. True when a report went out: one render will
+    /// answer it, after which the view is to be settled again. `g.row_count` may
+    /// only read from this client: a move it made of the same view would be
+    /// lost.
+    pub fn settle(&self, view: ViewId, g: &Geometry) -> Result<bool, ClientError> {
+        let report = self.move_layout(view, |layout| layout.settle(g)).flatten();
+        self.send_report(view, report)
     }
 
-    /// Click-to-caret (G4-4): report a left mouse press at `(row, col)` in
-    /// `view`'s window — `row` relative to the window's text-area top, `col`
-    /// a char-scalar column. The server resolves focus and caret placement
-    /// through the ordinary `mouse-click` command; release/drag/middle/right
-    /// stay client-dropped in v1.
-    pub fn click(&self, view: ViewId, row: u32, col: u32) -> Result<(), ClientError> {
+    /// Scroll `view` by `rows`, down when positive, and report it. The caret
+    /// stays where it is, and out of sight until it moves. True when a report
+    /// went out, which is always for a view the server has rendered.
+    pub fn wheel(&self, view: ViewId, rows: i64, g: &Geometry) -> Result<bool, ClientError> {
+        let report = self.move_layout(view, |layout| layout.wheel(rows, g));
+        self.send_report(view, report)
+    }
+
+    /// Let `change` move `view`'s position; `None` if it has none.
+    fn move_layout<R>(
+        &self,
+        view: ViewId,
+        change: impl FnOnce(&mut WindowLayout) -> R,
+    ) -> Option<R> {
+        let cell = self.layouts.get(&view)?;
+        let mut layout = cell.get();
+        let before = layout.first();
+        let result = change(&mut layout);
+        cell.set(layout);
+        if layout.first() != before {
+            self.revise();
+        }
+        Some(result)
+    }
+
+    fn send_report(&self, view: ViewId, report: Option<Report>) -> Result<bool, ClientError> {
+        let Some(report) = report else {
+            return Ok(false);
+        };
+        self.notify(ClientNotification::ViewportMoved {
+            view,
+            serial: report.serial,
+            version: self.views.get(&view).map_or(0, |state| state.version),
+            placement: report.placement,
+            first_line: report.first_line,
+            line_count: report.line_count,
+            by_user: report.by_user,
+        })?;
+        Ok(true)
+    }
+
+    /// Click-to-caret (G4-4): report a left mouse press at `(line, col)` in
+    /// `view` — `line` a logical line of the buffer, `col` a char-scalar
+    /// column. The server resolves focus and caret placement through the
+    /// ordinary `mouse-click` command; release/drag/middle/right stay
+    /// client-dropped in v1.
+    pub fn click(&self, view: ViewId, line: u64, col: u32) -> Result<(), ClientError> {
         self.notify(ClientNotification::Mouse(MouseEvent {
             kind: MouseKind::Press(MouseButton::Left),
             view,
-            row,
+            line,
             col,
             modifiers: Modifiers::NONE,
         }))
+    }
+
+    /// Report a left press on row `row` of `view`'s panel, at char column
+    /// `col` of the row's text (docs/display.org DV-12). `serial` is that of
+    /// the panel that was painted, which the caller keeps from its last frame:
+    /// a message may have replaced the cached panel since, and only the
+    /// painted one says which row the pointer was over. The server drops the
+    /// click when the serial is no longer current, and answers either way.
+    pub fn panel_click(
+        &self,
+        view: ViewId,
+        serial: u64,
+        row: u32,
+        col: u32,
+    ) -> Result<(), ClientError> {
+        self.notify(ClientNotification::PanelClick {
+            view,
+            serial,
+            row,
+            col,
+            kind: MouseKind::Press(MouseButton::Left),
+            modifiers: Modifiers::NONE,
+        })
     }
 
     /// Mirror the session's primary shared view (F-3, DESIGN §3.2): the client's
@@ -323,13 +433,10 @@ impl Client {
     /// scroll as the client that owns it (tmux-style). Blocks for the attach
     /// response and the initial render, and returns the mirrored view's id.
     pub fn mirror(&mut self) -> Result<ViewId, ClientError> {
-        // The `view` field is advisory for the single primary (F-3): the server
-        // attaches to its primary regardless.
-        let target = self.primary_view().map(|(id, _)| id).unwrap_or(ViewId(0));
         let id = self.alloc_request_id();
         self.transport.send(FromClient::Request {
             id,
-            request: ClientRequest::AttachView { view: target },
+            request: ClientRequest::AttachView,
         })?;
         let attached = loop {
             match self.transport.recv()? {
@@ -354,17 +461,16 @@ impl Client {
     /// cursors/scroll are exactly as cached, and if the *buffer* changed
     /// underneath, the server's ordinary version-gated render (P4-10) sends
     /// the snapshot/delta unprompted. The client flips its focus locally
-    /// rather than waiting for the server to confirm.
+    /// rather than waiting for the server to confirm; the one-window layout
+    /// that follows, ahead of the next render, names the same view and gives
+    /// it back the rows a split had taken. When the own view is gone, the
+    /// layout brings the focus back to where it was.
     pub fn detach(&mut self) -> Result<(), ClientError> {
-        // `view` is advisory (like AttachView's, F-3): detach always means
-        // "back to own view," so the server doesn't need it to resolve the
-        // target. Send the currently focused view for symmetry with mirror.
-        let view = self.primary_view().map(|(id, _)| id).unwrap_or(ViewId(0));
-        self.notify(ClientNotification::DetachView { view })?;
+        self.notify(ClientNotification::DetachView)?;
         // The first view ever announced is this connection's own (from
         // Hello); subsequent views (e.g. a mirrored one) were appended after.
         self.focused = self.view_order.first().copied();
-        self.revision += 1;
+        self.revise();
         Ok(())
     }
 
@@ -488,7 +594,7 @@ impl Client {
     }
 
     fn process(&mut self, message: FromServer) -> Result<(), ClientError> {
-        self.revision += 1;
+        self.revise();
         match message {
             FromServer::Notification(notification) => self.apply(notification),
             FromServer::Request { id, request } => self.answer(id, request)?,
@@ -520,11 +626,14 @@ impl Client {
             ServerNotification::ViewSnapshot(snapshot) => {
                 let view = snapshot.view;
                 self.infer_focus(view);
+                self.layout_mut(view)
+                    .on_render(snapshot.version, &snapshot.place);
                 self.view_state_mut(view).apply_snapshot(snapshot);
             }
             ServerNotification::ViewDelta(delta) => {
                 let view = delta.view;
                 self.infer_focus(view);
+                self.layout_mut(view).on_render(delta.version, &delta.place);
                 self.view_state_mut(view).apply_delta(delta);
             }
             ServerNotification::StatusUpdate { text } => self.status = text,
@@ -557,8 +666,16 @@ impl Client {
             }
             // G5-3: arrives before the render message it precedes, so
             // `tick()` (which pumps until a render) always picks up both.
-            ServerNotification::ViewInfo(ViewInfo { view, path }) => {
-                self.view_state_mut(view).path = path;
+            ServerNotification::ViewInfo(ViewInfo {
+                view,
+                path,
+                name,
+                hints,
+            }) => {
+                let state = self.view_state_mut(view);
+                state.path = path;
+                state.name = name;
+                state.hints = hints;
             }
         }
     }
@@ -601,6 +718,10 @@ impl Client {
         self.views.entry(view).or_default()
     }
 
+    fn layout_mut(&mut self, view: ViewId) -> &mut WindowLayout {
+        self.layouts.entry(view).or_default().get_mut()
+    }
+
     // ── Read model ───────────────────────────────────────────────────
 
     pub fn server_name(&self) -> &str {
@@ -624,13 +745,17 @@ impl Client {
     /// this regardless, so there is nothing to reconcile with the server.
     pub fn clear_message(&mut self) {
         self.message.clear();
-        self.revision += 1;
+        self.revise();
     }
 
     /// A count that advances whenever the read model may have changed, so a
     /// client can tell whether what it last painted is still current.
     pub fn revision(&self) -> u64 {
-        self.revision
+        self.revision.get()
+    }
+
+    fn revise(&self) {
+        self.revision.set(self.revision.get() + 1);
     }
 
     /// Whether the server is still up (cleared by a `Shutdown` notification).
@@ -640,6 +765,33 @@ impl Client {
 
     pub fn view(&self, view: ViewId) -> Option<&ViewState> {
         self.views.get(&view)
+    }
+
+    /// Where `view`'s window is scrolled to; `None` until its first render.
+    pub fn layout_of(&self, view: ViewId) -> Option<WindowLayout> {
+        self.layouts.get(&view).map(Cell::get)
+    }
+
+    /// The first line to paint of an unwrapped `view`, and the one answer for
+    /// the text, its caret, the mouse and what is anchored to it.
+    pub fn top_line(&self, view: ViewId) -> u64 {
+        match (self.views.get(&view), self.layout_of(view)) {
+            (Some(state), Some(layout)) => layout.unwrapped_top(state),
+            _ => 0,
+        }
+    }
+
+    /// The first row to paint of `view`. A view that wraps is painted where it
+    /// was last scrolled to, answered or not, because it holds lines beyond its
+    /// window; any other one from the start of [`top_line`](Self::top_line).
+    pub fn top_row(&self, view: ViewId) -> RowRef {
+        match (self.views.get(&view), self.layout_of(view)) {
+            (Some(state), Some(layout)) if wraps(state) => layout.first(),
+            _ => RowRef {
+                line: self.top_line(view),
+                row: 0,
+            },
+        }
     }
 
     /// The palette entry for `id`, defaulting for ids the server never
@@ -689,9 +841,8 @@ impl Client {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use iota_protocol::{
-        CursorShape, HelloResult, LineUpdate, StyleId, Window, WindowId, in_process,
-    };
+    use crate::layout::unwrapped;
+    use iota_protocol::{CursorShape, HelloResult, ServerTransport, Window, WindowId, in_process};
 
     #[test]
     fn printable_spells_out_control_characters() {
@@ -712,6 +863,16 @@ mod tests {
             assert_eq!(out.chars().any(char::is_control), passes, "{c:?}");
         }
         assert!(matches!(printable("日本 text\t\n"), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn printable_line_is_one_line_of_what_printable_leaves() {
+        assert_eq!(
+            printable_line("one\r\ntwo\n\tthree\u{1b}\r"),
+            "one two  three^[^M"
+        );
+        assert_eq!(printable_line("a\u{2028}b\u{2029}c\u{85}"), "a b c<85>");
+        assert!(matches!(printable_line("日本 text"), Cow::Borrowed(_)));
     }
 
     #[test]
@@ -750,17 +911,22 @@ mod tests {
 
     #[test]
     fn delta_patches_cached_lines() {
+        let place = Place {
+            lines: 1,
+            ..Place::default()
+        };
         let mut state = ViewState::default();
         state.apply_snapshot(ViewSnapshot {
             view: ViewId(1),
             version: 1,
-            top_line: 0,
+            place,
             lines: vec![LineUpdate {
                 line: 0,
                 spans: vec![StyledSpan {
                     text: "hello".to_owned(),
                     style: StyleId(0),
                 }],
+                hints: vec![],
             }],
             cursors: vec![CursorMarker {
                 line: 0,
@@ -773,14 +939,14 @@ mod tests {
         state.apply_delta(ViewDelta {
             view: ViewId(1),
             version: 2,
-            scroll: None,
-            truncate: None,
+            place,
             lines: vec![LineUpdate {
                 line: 0,
                 spans: vec![StyledSpan {
                     text: "hello world".to_owned(),
                     style: StyleId(0),
                 }],
+                hints: vec![],
             }],
             cursors: vec![CursorMarker {
                 line: 0,
@@ -794,36 +960,86 @@ mod tests {
     }
 
     #[test]
-    fn truncate_evicts_cached_tail_lines() {
+    fn a_delta_drops_the_cached_lines_past_the_end() {
         let mut state = ViewState::default();
+        let place = |lines: u64| Place {
+            lines,
+            ..Place::default()
+        };
         let line = |i: u64, s: &str| LineUpdate {
             line: i,
             spans: vec![StyledSpan {
                 text: s.to_owned(),
                 style: StyleId(0),
             }],
+            hints: vec![],
         };
         state.apply_snapshot(ViewSnapshot {
             view: ViewId(1),
             version: 1,
-            top_line: 0,
+            place: place(3),
             lines: vec![line(0, "one"), line(1, "two"), line(2, "three")],
             cursors: vec![],
         });
 
-        // A structural delete joined lines 0 and 1: the buffer now has two
-        // lines, and the stale cached line 2 must go.
+        // Joining lines 0 and 1 leaves the buffer two lines long, and the
+        // cached line 2 must go.
         state.apply_delta(ViewDelta {
             view: ViewId(1),
             version: 2,
-            scroll: None,
-            truncate: Some(2),
+            place: place(2),
             lines: vec![line(0, "onetwo"), line(1, "three")],
             cursors: vec![],
         });
         assert_eq!(state.line_text(0), "onetwo");
         assert_eq!(state.line_text(1), "three");
         assert!(!state.lines.contains_key(&2));
+    }
+
+    #[test]
+    fn a_delta_replaces_a_lines_hints_and_drops_those_past_the_end() {
+        let line = |i: u64, hints: Vec<LineHint>| LineUpdate {
+            line: i,
+            spans: vec![],
+            hints,
+        };
+        let place = Place {
+            top_line: 0,
+            placement: 3,
+            following: true,
+            report: 0,
+            lines: 3,
+        };
+        let mut state = ViewState::default();
+        state.apply_snapshot(ViewSnapshot {
+            view: ViewId(1),
+            version: 1,
+            place,
+            lines: vec![
+                line(0, vec![LineHint::Fill(StyleId(7))]),
+                line(1, vec![LineHint::Fill(StyleId(8))]),
+                line(2, vec![]),
+            ],
+            cursors: vec![],
+        });
+        assert_eq!(state.place, place);
+        assert_eq!(
+            state.line_hints,
+            BTreeMap::from([
+                (0, vec![LineHint::Fill(StyleId(7))]),
+                (1, vec![LineHint::Fill(StyleId(8))]),
+            ]),
+            "a line without hints has no entry"
+        );
+
+        state.apply_delta(ViewDelta {
+            view: ViewId(1),
+            version: 2,
+            place: Place { lines: 1, ..place },
+            lines: vec![line(0, vec![])],
+            cursors: vec![],
+        });
+        assert!(state.line_hints.is_empty(), "{:?}", state.line_hints);
     }
 
     #[test]
@@ -839,7 +1055,10 @@ mod tests {
         ServerNotification::ViewSnapshot(ViewSnapshot {
             view,
             version: 1,
-            top_line: 0,
+            place: Place {
+                lines: 100,
+                ..Place::default()
+            },
             lines: vec![],
             cursors: vec![],
         })
@@ -874,7 +1093,7 @@ mod tests {
 
             let FromClient::Request {
                 id,
-                request: ClientRequest::AttachView { .. },
+                request: ClientRequest::AttachView,
             } = server_t.recv().unwrap()
             else {
                 unreachable!("expected AttachView");
@@ -891,12 +1110,10 @@ mod tests {
 
             // Detach is fire-and-forget (P4-17): only a notification arrives,
             // no response is expected or sent.
-            let FromClient::Notification(ClientNotification::DetachView { view }) =
-                server_t.recv().unwrap()
+            let FromClient::Notification(ClientNotification::DetachView) = server_t.recv().unwrap()
             else {
                 unreachable!("expected DetachView");
             };
-            view
         });
 
         let mut client = Client::connect(client_t, "test").unwrap();
@@ -907,15 +1124,14 @@ mod tests {
 
         client.detach().unwrap();
         // No round trip: focus flips immediately, before the server ever sees
-        // the notification the assertion below waits on.
+        // the notification.
         assert_eq!(client.primary_view().unwrap().0, ViewId(1));
 
-        // The advisory `view` field names the view being left (the mirror).
-        assert_eq!(fake_server.join().unwrap(), ViewId(2));
+        fake_server.join().unwrap();
     }
 
     #[test]
-    fn resize_and_viewport_moved_emit_expected_notifications() {
+    fn resize_and_wheel_emit_expected_notifications() {
         let (client_t, server_t) = in_process();
         let fake_server = std::thread::spawn(move || {
             let FromClient::Request {
@@ -945,19 +1161,416 @@ mod tests {
             };
             assert_eq!((width, height), (80, 23));
 
-            let FromClient::Notification(ClientNotification::ViewportMoved { view, top_line }) =
-                server_t.recv().unwrap()
+            // The first scroll goes out against the handshake's snapshot, the
+            // second after a render that moved the version and the placement.
+            assert_eq!(
+                server_t.recv().unwrap(),
+                FromClient::Notification(ClientNotification::ViewportMoved {
+                    view: ViewId(1),
+                    serial: 1,
+                    version: 1,
+                    placement: 0,
+                    first_line: 5,
+                    line_count: 23,
+                    by_user: true,
+                })
+            );
+            server_t
+                .send(FromServer::Notification(ServerNotification::ViewDelta(
+                    ViewDelta {
+                        view: ViewId(1),
+                        version: 2,
+                        place: Place {
+                            top_line: 5,
+                            placement: 4,
+                            following: false,
+                            report: 1,
+                            lines: 100,
+                        },
+                        lines: vec![],
+                        cursors: vec![],
+                    },
+                )))
+                .unwrap();
+            assert_eq!(
+                server_t.recv().unwrap(),
+                FromClient::Notification(ClientNotification::ViewportMoved {
+                    view: ViewId(1),
+                    serial: 2,
+                    version: 2,
+                    placement: 4,
+                    first_line: 8,
+                    line_count: 23,
+                    by_user: true,
+                })
+            );
+            server_t
+                .send(FromServer::Notification(snapshot_for(ViewId(2))))
+                .unwrap();
+            // Serials count per view.
+            let FromClient::Notification(ClientNotification::ViewportMoved {
+                view, serial, ..
+            }) = server_t.recv().unwrap()
             else {
                 unreachable!("expected ViewportMoved");
             };
-            assert_eq!((view, top_line), (ViewId(1), 5));
+            assert_eq!((view, serial), (ViewId(2), 1));
         });
 
-        let client = Client::connect(client_t, "test").unwrap();
+        let mut client = Client::connect(client_t, "test").unwrap();
         client.resize(80, 23).unwrap();
-        client.viewport_moved(ViewId(1), 5).unwrap();
+        let wheel = |client: &Client, view, rows| {
+            let turned = unwrapped(client.view(view).unwrap(), 23, |g| {
+                client.wheel(view, rows, g)
+            });
+            assert!(turned.unwrap());
+        };
+        wheel(&client, ViewId(1), 5);
+        client.tick().unwrap();
+        assert_eq!(client.top_line(ViewId(1)), 5);
+        wheel(&client, ViewId(1), 3);
+        client.tick().unwrap();
+        wheel(&client, ViewId(2), 0);
 
         fake_server.join().unwrap();
+    }
+
+    /// A client whose view 1 was rendered with `lines` at version 3, the caret
+    /// at the start of line `caret` and the window following it from line 0.
+    fn connect_following(lines: &[&str], caret: u64) -> (Client, ServerTransport) {
+        let (client_t, server_t) = in_process();
+        server_t
+            .send(FromServer::Response {
+                id: RequestId(0),
+                result: Ok(ServerResponse::Hello(HelloResult {
+                    server_name: "test".to_owned(),
+                    version: PROTOCOL_VERSION,
+                })),
+            })
+            .unwrap();
+        let count = lines.len() as u64;
+        let lines = (0..).zip(lines).map(|(line, text)| LineUpdate {
+            line,
+            spans: vec![StyledSpan {
+                text: (*text).to_owned(),
+                style: StyleId(0),
+            }],
+            hints: vec![],
+        });
+        server_t
+            .send(FromServer::Notification(ServerNotification::ViewSnapshot(
+                ViewSnapshot {
+                    view: ViewId(1),
+                    version: 3,
+                    place: Place {
+                        top_line: 0,
+                        placement: 1,
+                        following: true,
+                        report: 0,
+                        lines: count,
+                    },
+                    lines: lines.collect(),
+                    cursors: vec![CursorMarker {
+                        line: caret,
+                        column: 0,
+                        primary: true,
+                    }],
+                },
+            )))
+            .unwrap();
+        let client = Client::connect(client_t, "test").unwrap();
+        assert!(matches!(
+            server_t.recv().unwrap(),
+            FromClient::Request { .. }
+        ));
+        (client, server_t)
+    }
+
+    /// The answer to report `report`: view 1 at `top_line`, no longer following.
+    fn answer_at(top_line: u64, report: u64) -> FromServer {
+        FromServer::Notification(ServerNotification::ViewDelta(ViewDelta {
+            view: ViewId(1),
+            version: 3,
+            place: Place {
+                top_line,
+                placement: 1,
+                following: false,
+                report,
+                lines: 4,
+            },
+            lines: vec![],
+            cursors: vec![],
+        }))
+    }
+
+    #[test]
+    fn a_window_is_laid_out_from_the_clients_own_lines() {
+        // At four cells a row: 1, 3, 2 and 1 rows.
+        let (mut client, server_t) = connect_following(&["a", "abcdefghij", "abcdef", "b"], 3);
+        let view = ViewId(1);
+        // The rows and the caret are read from the client that is being moved.
+        let on = |client: &Client, act: &dyn Fn(&Geometry) -> bool| {
+            let row_count = |line| {
+                let state = client.view(view)?;
+                state.lines.get(&line)?;
+                let cells = state.line_text(line).chars().count() as u32;
+                Some(cells.div_ceil(4).max(1))
+            };
+            let caret = client.view(view).and_then(ViewState::primary_cursor);
+            act(&Geometry {
+                rows: 4,
+                row_count: &row_count,
+                caret: caret.map(|caret| (caret.line, 0)),
+                reports: true,
+            })
+        };
+        let first = |client: &Client| client.layout_of(view).unwrap().first();
+        let at = |line, row| RowRef { line, row };
+        let moved = |serial, first_line, line_count, by_user| {
+            FromClient::Notification(ClientNotification::ViewportMoved {
+                view,
+                serial,
+                version: 3,
+                placement: 1,
+                first_line,
+                line_count,
+                by_user,
+            })
+        };
+
+        let painted = client.revision();
+        assert!(on(&client, &|g| client.settle(view, g).unwrap()));
+        assert_eq!(first(&client), at(1, 2));
+        assert_ne!(client.revision(), painted, "the position moved");
+        assert_eq!(server_t.recv().unwrap(), moved(1, 1, 3, false));
+
+        let painted = client.revision();
+        assert!(!on(&client, &|g| client.settle(view, g).unwrap()));
+        assert_eq!(client.revision(), painted, "nothing moved");
+
+        assert!(on(&client, &|g| client.wheel(view, -2, g).unwrap()));
+        assert_eq!(first(&client), at(1, 0));
+        assert_ne!(client.revision(), painted);
+        assert_eq!(server_t.recv().unwrap(), moved(2, 1, 2, true));
+
+        // A turn at the top is reported, though there is nothing to repaint.
+        assert!(on(&client, &|g| client.wheel(view, -9, g).unwrap()));
+        assert_eq!(server_t.recv().unwrap(), moved(3, 0, 2, true));
+        let painted = client.revision();
+        assert!(on(&client, &|g| client.wheel(view, -9, g).unwrap()));
+        assert_eq!(server_t.recv().unwrap(), moved(4, 0, 2, true));
+        assert_eq!(client.revision(), painted);
+
+        server_t.send(answer_at(1, 2)).unwrap();
+        client.tick().unwrap();
+        assert_eq!(first(&client), at(0, 0), "a later turn is unanswered");
+        server_t.send(answer_at(1, 4)).unwrap();
+        client.tick().unwrap();
+        assert_eq!(first(&client), at(1, 0));
+    }
+
+    /// A file of 100 lines as the server shows it unwrapped: a window's height
+    /// of lines from its place, and no other.
+    struct UnwrappedFile {
+        client: Client,
+        server_t: ServerTransport,
+        height: u32,
+    }
+
+    impl UnwrappedFile {
+        const LINES: u64 = 100;
+
+        fn open(height: u32, top_line: u64) -> Self {
+            let (client, server_t) = connect_following(&["a"], 0);
+            let mut file = UnwrappedFile {
+                client,
+                server_t,
+                height,
+            };
+            file.render(top_line, 0);
+            file
+        }
+
+        fn render(&mut self, top_line: u64, report: u64) {
+            let end = (top_line + u64::from(self.height)).min(Self::LINES);
+            let lines = (top_line..end).map(|line| LineUpdate {
+                line,
+                spans: vec![],
+                hints: vec![],
+            });
+            let snapshot = ViewSnapshot {
+                view: ViewId(1),
+                version: 3,
+                place: Place {
+                    top_line,
+                    placement: 1,
+                    following: false,
+                    report,
+                    lines: Self::LINES,
+                },
+                lines: lines.collect(),
+                cursors: vec![],
+            };
+            self.server_t
+                .send(FromServer::Notification(ServerNotification::ViewSnapshot(
+                    snapshot,
+                )))
+                .unwrap();
+            self.client.tick().unwrap();
+        }
+
+        /// Turn the wheel, and return the first line it leads to.
+        fn wheel(&self, rows: i64) -> u64 {
+            let view = self.client.view(ViewId(1)).unwrap();
+            let turned = unwrapped(view, self.height, |g| self.client.wheel(ViewId(1), rows, g));
+            assert!(turned.unwrap());
+            self.first()
+        }
+
+        fn first(&self) -> u64 {
+            self.client.layout_of(ViewId(1)).unwrap().first().line
+        }
+
+        /// Handle the oldest turn not yet answered, as the server does.
+        fn answer(&mut self) {
+            let FromClient::Notification(ClientNotification::ViewportMoved {
+                serial,
+                first_line,
+                ..
+            }) = self.server_t.recv().unwrap()
+            else {
+                unreachable!("expected ViewportMoved");
+            };
+            self.render(first_line.min(Self::LINES - 1), serial);
+        }
+    }
+
+    /// A view that wraps has lines to show at once; any other waits for them.
+    #[test]
+    fn only_a_wrapped_view_is_painted_where_an_unanswered_wheel_left_it() {
+        let top = |line| RowRef { line, row: 0 };
+        for (hints, shown) in [(vec![], 50), (vec![ViewHint::Wrap], 53)] {
+            let mut file = UnwrappedFile::open(24, 50);
+            file.client.views.get_mut(&ViewId(1)).unwrap().hints = hints;
+            assert_eq!(file.client.top_row(ViewId(1)), top(50));
+            file.wheel(3);
+            assert_eq!(file.client.top_row(ViewId(1)), top(shown));
+            file.answer();
+            assert_eq!(file.client.top_row(ViewId(1)), top(53));
+        }
+    }
+
+    #[test]
+    fn an_unwrapped_window_scrolls_up_past_the_lines_it_holds() {
+        for height in [1, 24] {
+            let mut file = UnwrappedFile::open(height, 50);
+            assert_eq!(file.wheel(-3), 47, "{height} rows");
+            file.answer();
+            assert_eq!(file.first(), 47);
+            assert_eq!(file.wheel(-90), 0);
+            file.answer();
+            assert_eq!(file.first(), 0);
+        }
+    }
+
+    #[test]
+    fn turns_of_the_wheel_add_up_before_the_first_is_answered() {
+        for height in [1, 24] {
+            let mut file = UnwrappedFile::open(height, 50);
+            file.wheel(3);
+            assert_eq!(file.wheel(3), 56, "{height} rows");
+            file.answer();
+            assert_eq!(file.first(), 56);
+            file.answer();
+            assert_eq!(file.first(), 56);
+        }
+    }
+
+    /// The lines of the new place come with the answer. Until then the window is
+    /// painted with the ones it has.
+    #[test]
+    fn a_turn_is_painted_when_its_lines_arrive() {
+        let mut file = UnwrappedFile::open(24, 50);
+        let painted = |file: &UnwrappedFile| file.client.top_line(ViewId(1));
+        file.wheel(30);
+        file.wheel(30);
+        assert_eq!((painted(&file), file.first()), (50, 99));
+        file.answer();
+        assert_eq!(painted(&file), 80);
+        file.answer();
+        assert_eq!(painted(&file), 99);
+    }
+
+    #[test]
+    fn the_wheel_brings_the_last_line_to_the_top_and_no_further() {
+        let mut file = UnwrappedFile::open(24, 76);
+        assert_eq!(file.wheel(3), 79);
+        file.answer();
+        for expected in [87, 95, 99, 99] {
+            assert_eq!(file.wheel(8), expected);
+        }
+        for _ in 0..4 {
+            file.answer();
+            assert_eq!(file.first(), 99);
+        }
+        assert_eq!(file.wheel(8), 99);
+        assert_eq!(file.wheel(-3), 96);
+    }
+
+    /// A window that is full has nothing to show where the text ends, even when
+    /// its last row is the last line.
+    #[test]
+    fn turns_past_the_end_do_not_use_up_a_turn_back() {
+        for top_line in [50, 76] {
+            let mut file = UnwrappedFile::open(24, top_line);
+            for _ in 0..9 {
+                file.wheel(8);
+            }
+            assert_eq!(file.first(), 99, "from {top_line}");
+            assert_eq!(file.wheel(-3), 96, "from {top_line}");
+            for _ in 0..10 {
+                file.answer();
+                assert_eq!(file.first(), 96, "from {top_line}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_report_of_a_view_counts_up_from_the_last() {
+        let (mut client, server_t) = connect_following(&["a", "b", "c"], 0);
+        let g = Geometry {
+            rows: 2,
+            row_count: &|line| (line < 3).then_some(1),
+            caret: Some((0, 0)),
+            reports: true,
+        };
+        let serial = || match server_t.recv().unwrap() {
+            FromClient::Notification(ClientNotification::ViewportMoved { serial, .. }) => serial,
+            other => unreachable!("expected ViewportMoved, got {other:?}"),
+        };
+        client.settle(ViewId(1), &g).unwrap();
+        assert_eq!(serial(), 1);
+        client.wheel(ViewId(1), 1, &g).unwrap();
+        assert_eq!(serial(), 2);
+        // An answer does not start the count over.
+        server_t.send(answer_at(1, 2)).unwrap();
+        client.tick().unwrap();
+        client.wheel(ViewId(1), 1, &g).unwrap();
+        assert_eq!(serial(), 3);
+    }
+
+    #[test]
+    fn a_view_never_rendered_has_no_position() {
+        let (client, _server_t) = connect_following(&["a"], 0);
+        let g = Geometry {
+            rows: 2,
+            row_count: &|_| Some(1),
+            caret: None,
+            reports: true,
+        };
+        assert!(client.layout_of(ViewId(9)).is_none());
+        assert!(!client.settle(ViewId(9), &g).unwrap());
+        assert!(!client.wheel(ViewId(9), 3, &g).unwrap());
     }
 
     /// Handshakes a fake server that then issues one `ServerRequest::Prompt`
@@ -1103,6 +1716,8 @@ mod tests {
                     ViewInfo {
                         view: ViewId(1),
                         path: Some("/tmp/example.txt".to_owned()),
+                        name: Some("example".to_owned()),
+                        hints: vec![ViewHint::Wrap],
                     },
                 )))
                 .unwrap();
@@ -1131,6 +1746,11 @@ mod tests {
             Some("/tmp/example.txt"),
             "ViewInfo populates the view's cached path"
         );
+        assert_eq!(
+            client.view(ViewId(1)).unwrap().name.as_deref(),
+            Some("example")
+        );
+        assert_eq!(client.view(ViewId(1)).unwrap().hints, vec![ViewHint::Wrap]);
 
         fake_server.join().unwrap();
     }
@@ -1166,14 +1786,60 @@ mod tests {
             };
             assert_eq!(mouse.kind, MouseKind::Press(MouseButton::Left));
             assert_eq!(mouse.view, ViewId(1));
-            assert_eq!((mouse.row, mouse.col), (3, 7));
+            assert_eq!((mouse.line, mouse.col), (70_000, 7));
             assert_eq!(mouse.modifiers, Modifiers::NONE);
         });
 
         let client = Client::connect(client_t, "test").unwrap();
-        client.click(ViewId(1), 3, 7).unwrap();
+        client.click(ViewId(1), 70_000, 7).unwrap();
 
         fake_server.join().unwrap();
+    }
+
+    #[test]
+    fn a_panel_click_carries_the_serial_that_was_painted() {
+        let (client_t, server_t) = in_process();
+        server_t
+            .send(FromServer::Response {
+                id: RequestId(0),
+                result: Ok(ServerResponse::Hello(HelloResult {
+                    server_name: "test".to_owned(),
+                    version: PROTOCOL_VERSION,
+                })),
+            })
+            .unwrap();
+        server_t
+            .send(FromServer::Notification(snapshot_for(ViewId(1))))
+            .unwrap();
+        let mut client = Client::connect(client_t, "test").unwrap();
+        // The handshake's `Hello`.
+        server_t.try_recv().unwrap();
+
+        server_t
+            .send(FromServer::Notification(ServerNotification::PanelUpdate(
+                Panel {
+                    view: ViewId(1),
+                    serial: 6,
+                    anchor: iota_protocol::PanelAnchor::EchoArea,
+                    rows: vec![],
+                    selected: None,
+                },
+            )))
+            .unwrap();
+        client.drain().unwrap();
+        // The panel with serial 5 is still on screen.
+        client.panel_click(ViewId(1), 5, 2, 3).unwrap();
+        assert_eq!(
+            server_t.try_recv().unwrap(),
+            Some(FromClient::Notification(ClientNotification::PanelClick {
+                view: ViewId(1),
+                serial: 5,
+                row: 2,
+                col: 3,
+                kind: MouseKind::Press(MouseButton::Left),
+                modifiers: Modifiers::NONE,
+            }))
+        );
     }
 
     #[test]

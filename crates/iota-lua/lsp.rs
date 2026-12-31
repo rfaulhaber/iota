@@ -2080,9 +2080,14 @@ pub fn clear_requests(lua: &Lua) {
             .flat_map(|(_, staged)| staged.loaded.into_values())
             .collect()
     };
-    if let Some(mut editor) = lua.app_data_mut::<Editor>() {
-        for id in loaded {
-            editor.close_buffer(id);
+    close_loaded(lua, loaded);
+}
+
+/// Close the buffers a gather created. No app data may be borrowed.
+fn close_loaded(lua: &Lua, loaded: impl IntoIterator<Item = BufferId>) {
+    for id in loaded {
+        if let Err(err) = crate::buffer::close(lua, id) {
+            log::warn!("lsp: a buffer loaded for an edit did not close: {err}");
         }
     }
 }
@@ -2255,8 +2260,8 @@ fn adopt_loaded(lua: &Lua, token: u64, path: Utf8PathBuf, id: BufferId) -> bool 
     }
 }
 
-/// Drop a staged edit and close every buffer its gather created. The
-/// Lua-side failure paths call this; the sweep does the same inline.
+/// Drop a staged edit and close every buffer its gather created, for the
+/// Lua-side failure paths.
 fn discard_edit(lua: &Lua, token: u64) {
     let staged = lua
         .app_data_mut::<LspState>()
@@ -2264,11 +2269,7 @@ fn discard_edit(lua: &Lua, token: u64) {
     let Some(staged) = staged else {
         return;
     };
-    if let Some(mut editor) = lua.app_data_mut::<Editor>() {
-        for (_, id) in staged.loaded {
-            editor.close_buffer(id);
-        }
-    }
+    close_loaded(lua, staged.loaded.into_values());
 }
 
 /// One wire edit resolved against a buffer: `(start, end, replacement)`
@@ -2314,17 +2315,30 @@ fn apply_staged_edit(lua: &Lua, token: u64) -> mlua::Result<mlua::MultiValue> {
     let Some(staged) = staged else {
         return lsp_failure(lua, "cancelled", "edit was cancelled".to_owned());
     };
-    let Some(mut editor) = lua.app_data_mut::<Editor>() else {
-        return lsp_failure(lua, "unavailable", "lsp unavailable".to_owned());
+    // Closing a buffer needs the editor free, so the failures come out here.
+    let applied = match lua.app_data_mut::<Editor>() {
+        Some(mut editor) => apply_to_buffers(&mut editor, &staged),
+        None => Err(("unavailable", "lsp unavailable".to_owned())),
     };
-    let editor = &mut *editor;
-    let fail = |editor: &mut Editor, lua: &Lua, code: &str, message: String| {
-        for id in staged.loaded.values() {
-            editor.close_buffer(*id);
+    match applied {
+        Ok(applied) => {
+            let table = lua.create_table()?;
+            table.set("applied", applied)?;
+            table.into_lua_multi(lua)
         }
-        lsp_failure(lua, code, message)
-    };
+        Err((code, message)) => {
+            close_loaded(lua, staged.loaded.into_values());
+            lsp_failure(lua, code, message)
+        }
+    }
+}
 
+/// Edit every buffer `staged` names, or none of them. Returns the number of
+/// edits, or the code and message of what stood in the way.
+fn apply_to_buffers(
+    editor: &mut Editor,
+    staged: &StagedEdit,
+) -> Result<usize, (&'static str, String)> {
     // Resolve and validate everything before touching anything.
     let mut batches: Vec<(BufferId, Vec<ConvertedEdit>)> = Vec::new();
     for file in &staged.files {
@@ -2332,7 +2346,7 @@ fn apply_staged_edit(lua: &Lua, token: u64) -> mlua::Result<mlua::MultiValue> {
             Some((id, expected)) => {
                 if editor.buffer(id).map(Buffer::version) != Some(expected) {
                     let message = format!("{} changed during the edit — rerun", file.path);
-                    return fail(editor, lua, "stale", message);
+                    return Err(("stale", message));
                 }
                 id
             }
@@ -2340,21 +2354,21 @@ fn apply_staged_edit(lua: &Lua, token: u64) -> mlua::Result<mlua::MultiValue> {
                 Some(&id) => id,
                 None => {
                     let message = format!("{} was not loaded", file.path);
-                    return fail(editor, lua, "io_read", message);
+                    return Err(("io_read", message));
                 }
             },
         };
         let Some(buffer) = editor.buffer(id) else {
             let message = format!("{} was closed mid-edit", file.path);
-            return fail(editor, lua, "stale", message);
+            return Err(("stale", message));
         };
         if file.open.is_none() && buffer.disk_identity() != file.disk {
             let message = format!("{} changed on disk during the edit — rerun", file.path);
-            return fail(editor, lua, "stale", message);
+            return Err(("stale", message));
         }
         match convert_file_edits(buffer, &file.edits, staged.utf16) {
             Ok(converted) => batches.push((id, converted)),
-            Err(message) => return fail(editor, lua, "lsp_error", message),
+            Err(message) => return Err(("lsp_error", message)),
         }
     }
 
@@ -2397,12 +2411,10 @@ fn apply_staged_edit(lua: &Lua, token: u64) -> mlua::Result<mlua::MultiValue> {
             // Unreachable by construction (validated above); refuse to
             // continue half-applied if it ever happens.
             let message = format!("apply failed: {err}");
-            return fail(editor, lua, "lsp_error", message);
+            return Err(("lsp_error", message));
         }
     }
-    let table = lua.create_table()?;
-    table.set("applied", applied)?;
-    table.into_lua_multi(lua)
+    Ok(applied)
 }
 
 /// Decide what a picked (or freshly resolved) code action means next:
@@ -4892,7 +4904,7 @@ mod tests {
             .lua()
             .load(
                 r#"for _, b in ipairs(iota.buffers()) do
-                     if b:text():find("^line 1\nline 2") then return true end
+                     if b:text():find("^line 1\nline 2") then return b:name() == "Hover" end
                    end
                    return false"#,
             )
@@ -5582,8 +5594,11 @@ mod tests {
     /// Pump until the apply is behind us and the command has parked again:
     /// the save tail. `__apply_edit` consumes the staging, so an empty
     /// staging under a still-parked command can only be a save's io park.
-    /// Call after [`pump_until_gathering`], whose postcondition is the
-    /// opposite pair.
+    ///
+    /// The save stays open until the caller pumps again, since each
+    /// `pump_blocking` resumes one segment and the check follows it. That
+    /// holds only from short of the apply: after [`pump_until_gathering`],
+    /// or with the command's question resolved and not yet pumped.
     async fn pump_until_save_tail(runtime: &LuaRuntime, dispatcher: &mut Dispatcher) {
         for _ in 0..400 {
             drain(runtime.lua());
@@ -6479,6 +6494,85 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn the_pick_paints_the_selected_action_apart() {
+        let (runtime, mut dispatcher, _dir, root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        let view = open_view(&runtime, id, "v1");
+        let uri = file_uri(&root.join("src").join("main.rs"));
+        code_action_to_pick(
+            &runtime,
+            &mut dispatcher,
+            &mut peer,
+            view,
+            two_actions(&uri),
+        )
+        .await;
+        let style = |group: &str| {
+            crate::highlight::style_for_group(runtime.lua(), group)
+                .unwrap()
+                .unwrap()
+        };
+        let (text, selected) = (style("panel.text"), style("panel.selected"));
+        let styles = || -> Vec<u32> {
+            let data = crate::panel::winner(runtime.lua(), view).unwrap();
+            data.rows.iter().map(|row| row[0].1).collect()
+        };
+        assert_eq!(styles(), [selected, text]);
+        pick_key(&runtime, &mut dispatcher, view, "C-n");
+        assert_eq!(styles(), [text, selected]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn clicking_a_code_action_runs_that_one() {
+        let (runtime, mut dispatcher, _dir, root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        let view = open_view(&runtime, id, "v1");
+        let uri = file_uri(&root.join("src").join("main.rs"));
+        let actions = (0..12)
+            .map(|n| {
+                json!({"title": format!("fix {n}"), "edit": {"changes": {
+                    uri.as_str(): [{"range": {"start": {"line": 0, "character": 3},
+                                              "end": {"line": 0, "character": 7}},
+                                    "newText": format!("fixed_{n}")}],
+                }}})
+            })
+            .collect();
+        code_action_to_pick(
+            &runtime,
+            &mut dispatcher,
+            &mut peer,
+            view,
+            Value::Array(actions),
+        )
+        .await;
+        // Wrap to the last of 12: the page of ten shows the third onwards.
+        pick_key(&runtime, &mut dispatcher, view, "C-p");
+        let data = crate::panel::winner(runtime.lua(), view).unwrap();
+        assert_eq!(data.selected, Some(9));
+        assert_eq!(panel_texts(&data)[1], "fix 3");
+        let serial = crate::panel::epoch(runtime.lua(), view);
+        let target = crate::panel::click_target(runtime.lua(), view, serial, 1).unwrap();
+        let args = [target.producer, target.row.to_string(), "0".to_owned()];
+        assert!(
+            crate::keymap::InputRouter::new()
+                .feed_command(
+                    runtime.lua(),
+                    &mut dispatcher,
+                    1,
+                    view,
+                    "panel-click",
+                    &args
+                )
+                .unwrap()
+        );
+        resolve_parked(&runtime, &mut dispatcher).await;
+        assert_eq!(text_of(&runtime, id), "fn fixed_3() {}\n");
+        assert_eq!(staged_counts(&runtime), (0, 0));
+        assert!(crate::panel::winner(runtime.lua(), view).is_none());
+        assert_eq!(view_state(&runtime, view), "insert");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_pick_ignores_unbound_keys_and_pastes() {
         let (runtime, mut dispatcher, _dir, root, id, mut peer) =
             ready_project(Duration::from_secs(60)).await;
@@ -6908,6 +7002,16 @@ mod tests {
                 format!("{main}  1 edit  open")
             ]
         );
+        let named: bool = runtime
+            .lua()
+            .load(
+                r#"for _, b in ipairs(iota.buffers()) do
+                     if iota.buffer.is_transient(b) then return b:name() == "Edit preview" end
+                   end"#,
+            )
+            .eval()
+            .unwrap();
+        assert!(named, "the preview window is called what it is");
         assert_eq!(
             text_of(&runtime, id),
             "fn main() {}\n",
@@ -7364,7 +7468,10 @@ mod tests {
         fs_err::write(lib.as_std_path(), "pub fn old_name() {}\n").unwrap();
         open_view(&runtime, id, "v1");
         rename_through_the_command(&runtime, &mut dispatcher, &mut peer, &root, &[&lib]).await;
-        answer_prompt(&runtime, &mut dispatcher, "y").await;
+        // Not `answer_prompt`: its pump resumes whatever has finished, which
+        // under load includes the save.
+        let (cid, _) = next_prompt(&runtime, &mut dispatcher).await;
+        dispatcher.resolve(cid, Some("y".to_owned()));
         pump_until_save_tail(&runtime, &mut dispatcher).await;
 
         let results = caret_on_row(&runtime, &lib);
@@ -7516,6 +7623,53 @@ mod tests {
             "pub fn old_name() {}\n"
         );
         assert_eq!(text_of(&runtime, id), "fn main() {}\n");
+    }
+
+    /// A file loaded for an edit is a buffer like any other to an extension,
+    /// which can decorate it before the edit is dropped.
+    #[tokio::test]
+    async fn the_buffer_of_a_dropped_edit_leaves_no_decorations() {
+        let (runtime, _dispatcher, _spawns) = setup(Duration::ZERO);
+        let lua = runtime.lua();
+        // The first render makes this store, before any command can run.
+        diagnostics::take_repaint(lua);
+        let never_loaded = || StagedFileEdits {
+            path: "/never-loaded".into(),
+            edits: vec![],
+            open: None,
+            disk: None,
+        };
+        let drops: [(&str, &dyn Fn()); 3] = [
+            ("the sweep", &|| clear_requests(lua)),
+            ("a discard", &|| discard_edit(lua, 1)),
+            ("a failed apply", &|| {
+                assert!(apply_staged_edit(lua, 1).unwrap().len() > 1);
+            }),
+        ];
+        for (what, drop_edit) in drops {
+            let id = lua
+                .app_data_mut::<Editor>()
+                .unwrap()
+                .create_buffer_from_text("text");
+            let edit = StagedEdit {
+                files: vec![never_loaded()],
+                utf16: true,
+                loaded: HashMap::new(),
+            };
+            lua.app_data_mut::<LspState>()
+                .unwrap()
+                .staged_edits
+                .insert(1, edit);
+            assert!(adopt_loaded(lua, 1, "/loaded".into(), id));
+            lua.globals().set("loaded", BufferHandle::new(id)).unwrap();
+            runtime
+                .exec(r#"loaded:set_decorations("test", { { line = 0, sign = { "+", "search.match" } } })"#)
+                .unwrap();
+            assert_ne!(crate::decorations::epoch(lua, id), 0);
+            drop_edit();
+            assert_eq!(buffer_count(&runtime), 0, "{what}");
+            assert_eq!(crate::decorations::epoch(lua, id), 0, "{what}");
+        }
     }
 
     /// LS-5's accepted bounded leak, pinned one stage later: C-g while the

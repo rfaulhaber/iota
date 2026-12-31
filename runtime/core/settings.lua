@@ -84,6 +84,7 @@ function iota.settings.define(spec)
     doc = spec.doc,
     scope = spec.scope or "buffer",
   }
+  iota.display.__touch()
 end
 
 local function require_def(name)
@@ -131,6 +132,7 @@ function iota.settings.set(name, value, opts)
   else
     error("cannot set '" .. name .. "' at scope '" .. tostring(scope) .. "'")
   end
+  iota.display.__touch()
   -- Consumers that cache a setting engine-side (completion's auto gate)
   -- subscribe here rather than polling per keystroke. Handler errors are
   -- isolated by the bus; a runtime without the hook module (load order,

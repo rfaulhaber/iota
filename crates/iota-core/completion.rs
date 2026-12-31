@@ -331,10 +331,13 @@ impl CandidateStore {
         self.clipped.insert(source.map(str::to_owned));
     }
 
-    /// Re-rank against `query` — the sweep's per-keystroke call. Prefixes
-    /// are word characters only (CP-3 kills a session on anything else), so
-    /// the pattern syntax `Pattern::parse` reserves (`^`/`$`/`!`/`'`,
-    /// whitespace atoms) is unreachable and the query is always literal.
+    /// Re-rank against `query` — the sweep's per-keystroke call. A prefix in
+    /// a buffer is word characters only (CP-3 kills a session on anything
+    /// else), so none of the syntax `Pattern::parse` reserves (`^`/`$`/`!`/`'`,
+    /// whitespace atoms) occurs in it and it is matched literally. One typed
+    /// at the command line may hold any character, a buffer's name spaces too:
+    /// there each word matches on its own, and the reserved characters keep
+    /// their meaning.
     pub fn set_query(&mut self, query: &str) {
         if query == self.query {
             return;

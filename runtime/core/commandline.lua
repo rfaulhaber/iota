@@ -50,9 +50,13 @@ end
 -- A read's prompted value is the whole line (docs/commands.org MX-4), so
 -- its completion prefix is the whole line too — except for a path, where
 -- the trailing segment after the last separator is what completes (MX-7).
+-- A buffer's name on the invocation line is what follows the command, spaces
+-- and separators included.
 local function prefix_for(session)
   local param = current_param(session)
   if param and (param.type or "string") ~= "path" then return session.line end
+  local name, rest = session.line:match("^%s*(%S+)%s+(.*)$")
+  if not param and name and iota.command.__takes_buffer(name) then return rest end
   return completion_prefix(session.line)
 end
 
@@ -167,12 +171,12 @@ local function show_prompt(ctx, session)
   local read = session.read
   local entry = read.pending[read.at]
   local sofar = iota.command.__sofar(read, entry.index)
-  local default, err = iota.command.__default(entry.param, read.ctx, sofar)
+  local default, err, value = iota.command.__default(entry.param, read.ctx, sofar)
   if err then
     cancel_read(ctx, read.command .. ": " .. err)
     return
   end
-  read.default = default
+  read.default, read.default_value = default, value
   session.prefix = prompt_prefix(entry.param, default)
   session.line = ""
   session.draft = nil
@@ -192,9 +196,12 @@ local function submit_read(ctx, session)
   local read = session.read
   local entry = read.pending[read.at]
   local raw = session.line
-  if raw == "" and read.default ~= nil then raw = read.default end
-  local sofar = iota.command.__sofar(read, entry.index)
-  local value, err = iota.command.__coerce(entry.param, raw, read.ctx, sofar)
+  local value, err
+  if raw == "" and read.default ~= nil then raw, value = read.default, read.default_value end
+  if value == nil then
+    local sofar = iota.command.__sofar(read, entry.index)
+    value, err = iota.command.__coerce(entry.param, raw, read.ctx, sofar)
+  end
   if err then
     iota.message(err)
     session.line = ""

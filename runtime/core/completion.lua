@@ -101,7 +101,7 @@ local function ensure_mode(view, buffer)
     end
   end
   table.insert(active, position, "completion")
-  iota.mode.__active[bufid] = active
+  iota.mode.__set_active(bufid, active)
   iota.mode.enter(view, buffer, "completion")
 end
 
@@ -659,6 +659,13 @@ function iota.completion.accept(view)
   return true
 end
 
+-- Select candidate `row` (0-based) and accept it: a click on its panel row.
+-- Returns false when there is no such candidate. May park, as accept does.
+function iota.completion.click(view, row)
+  if not iota.completion.__select_row(view, row) then return false end
+  return iota.completion.accept(view)
+end
+
 -- ── Commands and the keymap layer ────────────────────────────────────
 
 iota.command.define("completion-trigger", function(ctx)
@@ -856,8 +863,7 @@ iota.completion.register({
 -- ── The buffer source ────────────────────────────────────────────────────
 
 -- Open-buffer names for the command line's buffer commands (item 79):
--- serves the second token of `b`, `buffer`, `bd`, `bdelete`, `kill-buffer`.
-local BUFFER_COMMANDS = { b = true, buffer = true, bd = true, bdelete = true, ["kill-buffer"] = true }
+-- serves what follows a command whose first parameter is a buffer.
 iota.completion.register({
   name = "buffer",
   priority = 6,
@@ -865,7 +871,7 @@ iota.completion.register({
   complete = function(ctx)
     if ctx.param then return nil end
     local first = (ctx.text or ""):match("^%s*(%S+)%s+")
-    if not (first and BUFFER_COMMANDS[first]) then return nil end
+    if not (first and iota.command.__takes_buffer(first)) then return nil end
     local out = {}
     for _, e in ipairs(iota.buffer.list()) do
       out[#out + 1] = e.name

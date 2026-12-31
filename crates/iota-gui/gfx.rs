@@ -10,6 +10,7 @@ use glyphon::cosmic_text::fontdb;
 use winit::window::Window;
 
 use crate::GuiError;
+use crate::grid::{ClusterCache, GridFont};
 use crate::metrics::CellMetrics;
 
 /// Window background. Quad colors are written to an sRGB surface from a
@@ -206,6 +207,8 @@ pub(crate) struct Gfx {
     pub metrics: CellMetrics,
     /// Cells per tab stop (DP-15), handed to every shaped buffer.
     pub tab_width: u16,
+    /// What cell grids are drawn with, shaped at the current size.
+    pub clusters: ClusterCache,
 }
 
 impl Gfx {
@@ -279,7 +282,20 @@ impl Gfx {
             font_size,
             metrics,
             tab_width,
+            clusters: ClusterCache::new(),
         })
+    }
+
+    /// What to shape lines with, in a cell grid or not.
+    pub fn grid_font(&mut self) -> GridFont<'_> {
+        GridFont {
+            font_system: &mut self.font_system,
+            clusters: &mut self.clusters,
+            family: self.family.as_deref(),
+            font_size: self.font_size,
+            m: self.metrics,
+            tab_width: self.tab_width,
+        }
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -299,6 +315,7 @@ impl Gfx {
     /// stale.
     pub fn rescale(&mut self, scale: f32) -> Result<(), GuiError> {
         self.font_size = self.font_size_logical * scale;
+        self.clusters.clear();
         self.metrics = probe_metrics(
             &mut self.font_system,
             self.family.as_deref(),

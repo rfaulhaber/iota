@@ -1,11 +1,15 @@
 //! Views: a viewport into one buffer with its own cursor set.
 //!
 //! A [`View`] holds a `BufferId`, a non-empty ordered list of [`Cursor`]s with
-//! a designated primary, and a scroll position (DESIGN §2.1, §3.1). Cursors
-//! belong to views, never to buffers; two views of the same buffer have
-//! independent cursors and scroll. Because cursors are marks in the buffer,
-//! and the scroll position an anchor in it, every view's remap automatically
-//! when the buffer is edited — no matter which view drove the edit (§3.2).
+//! a designated primary, and what a client sees of it (DESIGN §2.1, §3.1).
+//! Cursors belong to views, never to buffers; two views of the same buffer have
+//! independent cursors. Because cursors are marks in the buffer, and the first
+//! visible line an anchor in it, every view's remap automatically when the
+//! buffer is edited — no matter which view drove the edit (§3.2).
+//!
+//! Where a window is scrolled to is not the view's: each client showing a view
+//! has a place of its own in the buffer, and the server keeps those
+//! (docs/display.org DV-13).
 //!
 //! A view references its buffer by id only. Operations that create, move, or
 //! remove cursors therefore take the owning [`Buffer`] so they can manage the
@@ -20,7 +24,7 @@ use crate::buffer::{Buffer, BufferId};
 use crate::cursor::{Cursor, CursorKind, CursorSnapshot, ResolvedCursor};
 use crate::edit::ByteRange;
 use crate::error::{Error, Result};
-use crate::mark::{Bias, MarkId};
+use crate::witness::CaretWitness;
 
 new_key_type! {
     /// Stable identifier for a view within the editor.
@@ -43,25 +47,46 @@ pub struct Overlay {
     pub spans: Vec<(ByteRange, u32)>,
 }
 
+/// What was last asked of a view's windows ([`View::show_from`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScrollRequest {
+    /// Which request of the view's it is, counted from 1.
+    pub number: u64,
+    /// Where the line to begin at starts.
+    pub top: usize,
+}
+
 /// A viewport into a buffer with an independent cursor set.
 #[derive(Debug)]
 pub struct View {
     buffer: BufferId,
     cursors: Vec<Cursor>,
     primary: usize,
-    /// The topmost visible line, anchored in the buffer so an edit made
-    /// elsewhere does not scroll the text under it.
+    /// The first line on screen in the window this view last described to
+    /// commands. Anchored in the buffer, so that it is still that line between
+    /// an edit and the next render.
     scroll_top: AnchorId,
-    /// Where the primary caret was when the view was last drawn, as a mark:
-    /// a caret still on it has been carried by edits and moved by nothing
-    /// else. `None` until the first draw, and from an edit made through this
-    /// view until the next.
-    drawn_caret: Option<MarkId>,
-    /// Visible text rows (G1-2). View-scoped because scroll is view-scoped:
-    /// mirrors at different terminal sizes share one viewport, so the last
-    /// reported size wins — the same rule scroll already follows. Written from
-    /// the client's `Resize`; read by the render clamp and Lua page motions.
+    /// How many lines that window shows.
     viewport_height: usize,
+    /// The line the windows were last asked to begin at. Anchored as well: a
+    /// command can edit between its request and the render that carries it out.
+    show_from: AnchorId,
+    /// How many requests there were.
+    requests: u64,
+    /// How many there were when a window last carried one out.
+    requests_taken: u64,
+    /// Where that window is taken to begin once the commands that ran since the
+    /// last render are drawn ([`View::settle`]). The next three are of the same
+    /// moment.
+    settled_top: AnchorId,
+    /// How many requests there were.
+    requests_settled: u64,
+    /// Whether the window was following the caret.
+    follows: bool,
+    /// Where the caret was.
+    witness: CaretWitness,
+    /// Counts the edits made through this view.
+    own_edits: u64,
     /// The editing state this view is in (`"insert"`, `"normal"`, …). Core
     /// stores it as an opaque per-view label and never interprets it; its
     /// meaning — keymaps, fallback, cursor shape — lives in Lua (keymap design
@@ -89,16 +114,31 @@ impl View {
     /// Create a view on `buffer_id`, with a single collapsed cursor at offset 0.
     ///
     /// `buffer` must be the buffer identified by `buffer_id` (it owns the
-    /// cursor's marks).
+    /// cursor's marks). The view belongs to no editor, so no edit counts as its
+    /// own; [`Editor::open_view`](crate::editor::Editor::open_view) makes one
+    /// that does.
     pub fn new(buffer_id: BufferId, buffer: &mut Buffer) -> Result<Self> {
+        Self::with_id(ViewId::default(), buffer_id, buffer)
+    }
+
+    /// [`new`](View::new) for the view an editor is about to hold as `id`,
+    /// under which its scroll anchor is kept.
+    pub(crate) fn with_id(id: ViewId, buffer_id: BufferId, buffer: &mut Buffer) -> Result<Self> {
         let cursor = Cursor::new(buffer, 0, CursorKind::CharWise)?;
         Ok(Self {
             buffer: buffer_id,
             cursors: vec![cursor],
             primary: 0,
-            scroll_top: buffer.create_scroll_anchor(),
-            drawn_caret: None,
+            scroll_top: buffer.create_scroll_anchor(id),
             viewport_height: DEFAULT_VIEWPORT_HEIGHT,
+            show_from: buffer.create_scroll_anchor(id),
+            requests: 0,
+            requests_taken: 0,
+            settled_top: buffer.create_scroll_anchor(id),
+            requests_settled: 0,
+            follows: true,
+            witness: CaretWitness::new(buffer, 0)?,
+            own_edits: 0,
             state: DEFAULT_STATE.to_owned(),
             overlays: HashMap::new(),
             overlay_epoch: 0,
@@ -296,11 +336,13 @@ impl View {
             .unwrap_or(self.cursors.len() - 1);
     }
 
-    /// Free the marks of every cursor and the scroll anchor — call before
+    /// Free the marks of every cursor and the scroll anchors — call before
     /// dropping the view so they don't linger in the buffer.
     pub fn release(&mut self, buffer: &mut Buffer) {
         buffer.remove_scroll_anchor(self.scroll_top);
-        self.forget_drawn_caret(buffer);
+        buffer.remove_scroll_anchor(self.show_from);
+        buffer.remove_scroll_anchor(self.settled_top);
+        self.witness.release(buffer);
         for cursor in &self.cursors {
             free_marks(buffer, cursor);
         }
@@ -355,61 +397,141 @@ impl View {
         Ok(())
     }
 
-    // ── Scroll ───────────────────────────────────────────────────────
+    // ── What is on screen ────────────────────────────────────────────
 
-    /// Byte offset of the topmost visible line: its start, or a place inside
-    /// it once a deletion has joined it onto the line before.
+    /// Say what a window shows of this view: its first line, by the byte offset
+    /// `top`, how many lines, and whether it `follows` the caret. This is what a
+    /// command is told (docs/display.org DV-16) and moves no window.
+    pub fn set_visible(&mut self, buffer: &mut Buffer, top: usize, rows: usize, follows: bool) {
+        // Putting an anchor where it is would lose what an undo needs to bring
+        // a deleted line back.
+        for anchor in [self.scroll_top, self.settled_top] {
+            if buffer.scroll_anchor(anchor) != Some(top) {
+                buffer.set_scroll_anchor(anchor, top);
+            }
+        }
+        self.viewport_height = rows.max(1);
+        self.settle_here(buffer, follows);
+    }
+
+    /// Byte offset of the first visible line: its start, or a place inside it
+    /// once a deletion has joined it onto the line before.
     pub fn scroll_top(&self, buffer: &Buffer) -> usize {
         buffer.scroll_anchor(self.scroll_top).unwrap_or(0)
     }
 
-    /// Put the line starting at `offset` at the top.
-    pub fn set_scroll_top(&mut self, buffer: &mut Buffer, offset: usize) {
-        buffer.set_scroll_anchor(self.scroll_top, offset);
-    }
-
-    /// The anchor behind [`scroll_top`](View::scroll_top).
-    pub(crate) fn scroll_anchor(&self) -> AnchorId {
-        self.scroll_top
-    }
-
-    /// Record the primary caret as drawn where it is.
-    pub fn set_drawn_caret(&mut self, buffer: &mut Buffer) {
-        let Some(head) = self.primary().head_offset(buffer) else {
-            return;
-        };
-        let kept = self
-            .drawn_caret
-            .is_some_and(|mark| buffer.set_mark(mark, head).unwrap_or(false));
-        if !kept {
-            // The caret's own gravity, so the two ride an insertion together.
-            self.drawn_caret = buffer.create_mark(head, Bias::After).ok();
-        }
-    }
-
-    /// Whether whatever moved the primary caret since it was last drawn was
-    /// edits made elsewhere, and nothing this view did.
-    pub fn caret_was_carried(&self, buffer: &Buffer) -> bool {
-        self.drawn_caret
-            .and_then(|mark| buffer.mark_offset(mark))
-            .is_some_and(|drawn| self.primary().head_offset(buffer) == Some(drawn))
-    }
-
-    /// This view edited its buffer: where its caret goes is its own doing.
-    pub(crate) fn forget_drawn_caret(&mut self, buffer: &mut Buffer) {
-        if let Some(mark) = self.drawn_caret.take() {
-            buffer.remove_mark(mark);
-        }
-    }
-
-    /// Visible text rows (G1-2): the last size a client reported, 24 until one
-    /// does. Read by the render's follow-caret clamp and Lua page motions.
+    /// Visible lines, 24 until a window says otherwise.
     pub fn viewport_height(&self) -> usize {
         self.viewport_height
     }
 
-    pub fn set_viewport_height(&mut self, rows: usize) {
-        self.viewport_height = rows.max(1);
+    /// Ask every window on this view to begin at `line`, or at the last line when
+    /// there is no such line. Each does when it is next rendered, and from there
+    /// goes the least distance that shows the caret (docs/display.org DV-13).
+    pub fn show_from(&mut self, buffer: &mut Buffer, line: usize) -> Result<()> {
+        let line = line.min(buffer.len_lines().saturating_sub(1));
+        let top = buffer.line_to_byte(line)?;
+        buffer.set_scroll_anchor(self.show_from, top);
+        self.requests += 1;
+        Ok(())
+    }
+
+    /// The last request made by [`show_from`](View::show_from), if any was.
+    pub fn scroll_request(&self, buffer: &Buffer) -> Option<ScrollRequest> {
+        (self.requests > 0).then(|| ScrollRequest {
+            number: self.requests,
+            top: buffer.scroll_anchor(self.show_from).unwrap_or(0),
+        })
+    }
+
+    /// The number of the last request a window has carried out, `0` before the
+    /// first. A window opened after that was not there to be asked.
+    pub fn scroll_requests_taken(&self) -> u64 {
+        self.requests_taken
+    }
+
+    /// Say that a window has carried out the last request, or that the user has
+    /// scrolled since.
+    pub fn take_scroll_request(&mut self) {
+        self.requests_taken = self.requests;
+    }
+
+    /// The first line on screen or, between the keys of a macro, the one that
+    /// [`settle`](View::settle) has taken to be.
+    pub fn top_line(&self, buffer: &Buffer) -> Result<usize> {
+        buffer.byte_to_line(buffer.scroll_anchor(self.settled_top).unwrap_or(0))
+    }
+
+    /// The first line the windows will have when they are next rendered, as far
+    /// as the server can tell, which is as if every line were one row high.
+    /// Several commands can run between two renders, and one that scrolls by what
+    /// is on screen has to go on from there.
+    pub fn next_top_line(&self, buffer: &Buffer) -> Result<usize> {
+        Ok(self.next_window(buffer)?.0)
+    }
+
+    /// Say that a command has run and another follows before the next render. The
+    /// windows are taken to be where a render would have put them, so that what
+    /// the next command does counts from there: after a page up and a few lines
+    /// up the caret is no longer at the bottom.
+    pub fn settle(&mut self, buffer: &mut Buffer) -> Result<()> {
+        let (line, follows) = self.next_window(buffer)?;
+        let caret = self.caret(buffer);
+        let moved = self.witness.moved(buffer, caret, self.own_edits)
+            || buffer.byte_to_line(caret)? != self.witness.line();
+        // A window that nothing has happened to is where it is, whatever the count
+        // of its lines says: in wrapped text that can be from before it was moved.
+        // As in a window, an anchor that is on the line already stays: an undo
+        // may have to bring the line back.
+        if self.asks() || (moved && line != self.top_line(buffer)?) {
+            buffer.set_scroll_anchor(self.settled_top, buffer.line_to_byte(line)?);
+        }
+        self.settle_here(buffer, follows);
+        Ok(())
+    }
+
+    /// The first line of the windows after a render of this moment, and whether
+    /// they follow the caret by then.
+    fn next_window(&self, buffer: &Buffer) -> Result<(usize, bool)> {
+        let top = match self.scroll_request(buffer) {
+            Some(request) if self.asks() => buffer.byte_to_line(request.top)?,
+            _ => self.top_line(buffer)?,
+        };
+        let caret = self.caret(buffer);
+        let moved = self.witness.moved(buffer, caret, self.own_edits);
+        if !(self.asks() || self.follows || moved) {
+            return Ok((top, false));
+        }
+        let caret = buffer.byte_to_line(caret)?;
+        let lowest = (caret + 1).saturating_sub(self.viewport_height);
+        Ok((top.max(lowest).min(caret), true))
+    }
+
+    /// Whether a request is waiting that was not settled yet.
+    fn asks(&self) -> bool {
+        self.requests != self.requests_settled
+    }
+
+    fn settle_here(&mut self, buffer: &mut Buffer, follows: bool) {
+        let caret = self.caret(buffer);
+        self.witness.look(buffer, caret, self.own_edits);
+        self.follows = follows;
+        self.requests_settled = self.requests;
+    }
+
+    fn caret(&self, buffer: &Buffer) -> usize {
+        self.primary().head_offset(buffer).unwrap_or(0)
+    }
+
+    /// How many edits were made through this view, undo and redo included.
+    /// Typing carries every mark at the caret along with it, so a caret still
+    /// on its mark can have moved all the same if this went up.
+    pub fn own_edits(&self) -> u64 {
+        self.own_edits
+    }
+
+    pub(crate) fn count_own_edit(&mut self) {
+        self.own_edits += 1;
     }
 }
 
@@ -456,11 +578,11 @@ mod tests {
             let (view, buffer) = ed.view_and_buffer_mut(v).unwrap();
             view.add_cursor(buffer, 6).unwrap();
             assert_eq!(view.cursor_count(), 2);
-            // 2 cursors × 2 marks
-            assert_eq!(buffer.mark_count(), 4);
+            // 2 cursors × 2 marks, and where the caret was last seen
+            assert_eq!(buffer.mark_count(), 5);
             view.remove_cursor(buffer, 1).unwrap();
             assert_eq!(view.cursor_count(), 1);
-            assert_eq!(buffer.mark_count(), 2);
+            assert_eq!(buffer.mark_count(), 3);
         }
         let _ = b;
     }
@@ -481,10 +603,10 @@ mod tests {
         let (view, buffer) = ed.view_and_buffer_mut(v).unwrap();
         view.add_cursor(buffer, 3).unwrap();
         view.add_cursor(buffer, 6).unwrap();
-        assert_eq!(buffer.mark_count(), 6);
+        assert_eq!(buffer.mark_count(), 7);
         view.collapse_to_primary(buffer);
         assert_eq!(view.cursor_count(), 1);
-        assert_eq!(buffer.mark_count(), 2);
+        assert_eq!(buffer.mark_count(), 3);
     }
 
     #[test]
@@ -503,8 +625,8 @@ mod tests {
             .map(|c| c.head)
             .collect();
         assert_eq!(offsets, vec![0, 6, 12]);
-        // the duplicate's marks were freed: 3 cursors × 2 marks
-        assert_eq!(buffer.mark_count(), 6);
+        // the duplicate's marks were freed: 3 cursors × 2 marks, and one more
+        assert_eq!(buffer.mark_count(), 7);
     }
 
     #[test]
@@ -515,12 +637,12 @@ mod tests {
         view.add_cursor(buffer, 12).unwrap();
         view.set_primary(1).unwrap();
         let snap = view.snapshot(buffer);
-        assert_eq!(buffer.mark_count(), 6);
+        assert_eq!(buffer.mark_count(), 7);
 
         // Move everything around, then restore.
         view.collapse_to_primary(buffer);
         view.primary().move_to(buffer, 0).unwrap();
-        assert_eq!(buffer.mark_count(), 2);
+        assert_eq!(buffer.mark_count(), 3);
 
         view.restore(buffer, &snap).unwrap();
         assert_eq!(view.cursor_count(), 3);
@@ -531,8 +653,8 @@ mod tests {
             .map(|c| c.head)
             .collect();
         assert_eq!(offsets, vec![0, 6, 12]);
-        // Old marks freed, new ones allocated: still 3 cursors × 2 marks.
-        assert_eq!(buffer.mark_count(), 6);
+        // Old marks freed, new ones allocated: still 3 cursors × 2 marks, and one more.
+        assert_eq!(buffer.mark_count(), 7);
     }
 
     #[test]
@@ -543,7 +665,7 @@ mod tests {
         let (mut ed, _b, v) = view_on("hello");
         let (view, buffer) = ed.view_and_buffer_mut(v).unwrap();
         let before = view.snapshot(buffer);
-        assert_eq!(buffer.mark_count(), 2);
+        assert_eq!(buffer.mark_count(), 3);
 
         let bad = CursorSnapshot {
             cursors: vec![ResolvedCursor {
@@ -557,7 +679,7 @@ mod tests {
 
         // View intact: original cursor, no leaked marks, primary still valid.
         assert_eq!(view.cursor_count(), 1);
-        assert_eq!(buffer.mark_count(), 2);
+        assert_eq!(buffer.mark_count(), 3);
         assert_eq!(view.snapshot(buffer), before);
         let _ = view.primary().head_offset(buffer); // would panic if empty
     }
@@ -672,5 +794,60 @@ mod tests {
         // Nothing left to drop: no bump.
         assert!(!view.drop_stale_overlays(1));
         assert_eq!(view.overlay_epoch(), epoch + 1);
+    }
+
+    /// Ten lines are on screen from line 20 on, and the caret is on line 25.
+    #[test]
+    fn the_next_first_line_is_known_before_the_render() {
+        let view_at = |caret: usize| {
+            let text: String = (0..100).map(|_| "text\n").collect();
+            let mut buffer = Buffer::from(text.as_str());
+            let mut view = View::new(BufferId::default(), &mut buffer).unwrap();
+            view.primary().move_to(&mut buffer, caret * 5).unwrap();
+            view.set_visible(&mut buffer, 20 * 5, 10, false);
+            (buffer, view)
+        };
+        for (line, next) in [(25, 20), (29, 20), (30, 21), (19, 19), (0, 0), (99, 90)] {
+            let (mut buffer, view) = view_at(25);
+            view.primary().move_to(&mut buffer, line * 5).unwrap();
+            assert_eq!(view.next_top_line(&buffer).unwrap(), next, "to {line}");
+        }
+        for (asked, next) in [(22, 22), (25, 25), (40, 25), (16, 16), (0, 16)] {
+            let (mut buffer, mut view) = view_at(25);
+            view.show_from(&mut buffer, asked).unwrap();
+            assert_eq!(view.next_top_line(&buffer).unwrap(), next, "from {asked}");
+            // The caret moves within what is on screen by then.
+            view.settle(&mut buffer).unwrap();
+            view.primary().move_to(&mut buffer, (next + 3) * 5).unwrap();
+            assert_eq!(view.next_top_line(&buffer).unwrap(), next, "from {asked}");
+        }
+        // The user has scrolled away from the caret, and it was not moved.
+        let (mut buffer, view) = view_at(70);
+        assert_eq!(view.next_top_line(&buffer).unwrap(), 20);
+        // Nor by an edit that carries it along.
+        buffer.insert(0, "one more\n").unwrap();
+        assert_eq!(view.next_top_line(&buffer).unwrap(), 21);
+    }
+
+    /// The window has the caret in it, but the count of its lines is from an
+    /// earlier one that had fewer.
+    #[test]
+    fn only_what_happens_moves_the_first_line() {
+        let text: String = (0..100).map(|_| "text\n").collect();
+        let mut buffer = Buffer::from(text.as_str());
+        let mut view = View::new(BufferId::default(), &mut buffer).unwrap();
+        view.primary().move_to(&mut buffer, 25 * 5).unwrap();
+        view.set_visible(&mut buffer, 20 * 5, 3, true);
+        view.settle(&mut buffer).unwrap();
+        assert_eq!(view.top_line(&buffer).unwrap(), 20);
+        // An edit that pushes the caret down can push it out of the window.
+        buffer.insert(22 * 5, "one more\n").unwrap();
+        assert_eq!(view.top_line(&buffer).unwrap(), 20);
+        view.settle(&mut buffer).unwrap();
+        assert_eq!(view.top_line(&buffer).unwrap(), 24);
+        view.show_from(&mut buffer, 25).unwrap();
+        assert_eq!(view.top_line(&buffer).unwrap(), 24);
+        view.settle(&mut buffer).unwrap();
+        assert_eq!(view.top_line(&buffer).unwrap(), 25);
     }
 }

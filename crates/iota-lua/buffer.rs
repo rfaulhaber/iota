@@ -400,6 +400,27 @@ impl UserData for BufferHandle {
             Ok(t)
         });
 
+        // Styling that belongs to the buffer (docs/display.org DV-17), as
+        // opposed to a view's overlays: it moves with its text, and every
+        // window on the buffer shows it.
+        methods.add_method(
+            "set_decorations",
+            |lua, this, (namespace, items): (String, Table)| {
+                crate::decorations::set(lua, this.id, namespace, &items)
+            },
+        );
+
+        methods.add_method(
+            "add_decorations",
+            |lua, this, (namespace, items): (String, Table)| {
+                crate::decorations::add(lua, this.id, namespace, &items)
+            },
+        );
+
+        methods.add_method("clear_decorations", |lua, this, namespace: String| {
+            crate::decorations::clear(lua, this.id, namespace)
+        });
+
         methods.add_method("byte_to_line", |lua, this, offset: usize| {
             this.with_buffer(lua, |buf| {
                 stale::check(lua, this.id, buf.version())?;
@@ -478,6 +499,26 @@ impl UserData for BufferHandle {
         methods.add_method("set_file_path", |lua, this, path: Option<String>| {
             this.with_buffer_mut(lua, |buf| {
                 buf.set_file_path(path.map(camino::Utf8PathBuf::from));
+                Ok(())
+            })
+        });
+
+        // The name given to the buffer, or nil (docs/display.org DV-19).
+        // `iota.buffer.name` falls back to the path.
+        methods.add_method("name", |lua, this, ()| {
+            this.with_buffer(lua, |buf| Ok(buf.display_name().map(str::to_owned)))
+        });
+
+        methods.add_method("set_name", |lua, this, name: Option<String>| {
+            this.with_buffer_mut(lua, |buf| {
+                buf.set_display_name(name);
+                Ok(())
+            })
+        });
+
+        methods.add_method("set_cell_grid", |lua, this, on: bool| {
+            this.with_buffer_mut(lua, |buf| {
+                buf.set_cell_grid(on);
                 Ok(())
             })
         });
@@ -612,18 +653,9 @@ impl UserData for BufferHandle {
             crate::view::commit_save(lua, token)
         });
 
-        // Close the buffer, discarding every view on it. Detaches from the
-        // LSP ledger first (didClose) when attached. Idempotent: closing a
+        // Close the buffer, discarding every view on it. Idempotent: closing a
         // dead handle is a no-op.
-        methods.add_method("close", |lua, this, ()| {
-            crate::lsp::buffer_closed(lua, this.id);
-            crate::syntax_jobs::forget(lua, this.id);
-            let mut editor = lua
-                .app_data_mut::<Editor>()
-                .ok_or_else(|| mlua::Error::external("editor not initialized"))?;
-            editor.close_buffer(this.id);
-            Ok(())
-        });
+        methods.add_method("close", |lua, this, ()| close(lua, this.id));
 
         // Every live view on the buffer, whichever client owns it, sorted by
         // id — the view set is a hash set, and a caller that walks it (a
@@ -1007,6 +1039,28 @@ impl UserData for BufferHandle {
             count.into_lua_multi(lua)
         });
     }
+}
+
+/// Close buffer `id` and drop what the engine keeps for it elsewhere. Windows
+/// that show it go on to something else first, while its views still say what
+/// they were doing. An attached one is detached from its language server
+/// (`didClose`), which still reads it. No app data may be borrowed.
+pub(crate) fn close(lua: &mlua::Lua, id: BufferId) -> mlua::Result<()> {
+    let is_open = lua
+        .app_data_ref::<Editor>()
+        .is_some_and(|editor| editor.buffer(id).is_some());
+    if is_open {
+        crate::view::leave_buffer(lua, id)?;
+    }
+    crate::lsp::buffer_closed(lua, id);
+    crate::syntax_jobs::forget(lua, id);
+    crate::decorations::remove(lua, id);
+    crate::display::forget(lua, id);
+    let mut editor = lua
+        .app_data_mut::<Editor>()
+        .ok_or_else(|| mlua::Error::external("editor not initialized"))?;
+    editor.close_buffer(id);
+    Ok(())
 }
 
 /// Parse a search spec table (docs/search.org §2.1). A query-builder object

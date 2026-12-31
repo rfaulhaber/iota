@@ -151,7 +151,7 @@ iota.command.define("lsp-diagnostics", function(ctx)
     lines[#lines + 1] = string.format("%s:%d:%d: %s", path, row.line, row.col,
       headline(row.severity, row.message))
   end
-  iota.project.results_fill(ctx, lines)
+  iota.project.results_fill(ctx, lines, { name = "Diagnostics" })
   iota.status(#rows .. (#rows == 1 and " diagnostic" or " diagnostics"))
 end, { desc = "List all diagnostics in the shared results window" })
 
@@ -347,14 +347,15 @@ end
 
 -- Location rows into the shared results window — `path:line:col: text`,
 -- the SR-6 grammar, so the existing jump parser and `search-results`
--- mode work unchanged.
-local function fill_locations(ctx, locations, what)
+-- mode work unchanged. `what` counts them in the status, `name` is what the
+-- window is called.
+local function fill_locations(ctx, locations, what, name)
   local lines = {}
   for _, loc in ipairs(locations) do
     lines[#lines + 1] = string.format("%s:%d:%d: %s",
       display_path(ctx, loc.path), loc.line, loc.col, loc.text)
   end
-  iota.project.results_fill(ctx, lines)
+  iota.project.results_fill(ctx, lines, { name = name })
   iota.status(#locations .. " " .. what)
 end
 
@@ -406,7 +407,7 @@ iota.command.define("lsp-hover-doc", function(ctx)
     iota.message("no hover to show")
     return
   end
-  iota.project.results_fill(ctx, { last_hover })
+  iota.project.results_fill(ctx, { last_hover }, { name = "Hover" })
 end, { desc = "Show the full text of the last hover" })
 
 iota.command.define("lsp-definition", function(ctx)
@@ -417,7 +418,7 @@ iota.command.define("lsp-definition", function(ctx)
     jump_to_location(ctx, result.locations[1], result.utf16)
   else
     -- Multiple targets fall through to the list (§7).
-    fill_locations(ctx, result.locations, "definitions")
+    fill_locations(ctx, result.locations, "definitions", "Definitions")
   end
 end, { desc = "Jump to the definition under the cursor" })
 
@@ -426,7 +427,7 @@ iota.command.define("lsp-references", function(ctx)
   if err then iota.message("lsp: " .. err.message); return end
   if not result then iota.message("no references"); return end
   fill_locations(ctx, result.locations,
-    #result.locations == 1 and "reference" or "references")
+    #result.locations == 1 and "reference" or "references", "References")
 end, { desc = "List references to the symbol under the cursor" })
 
 -- Workspace symbols: the query is read in the command line, rows into the
@@ -438,7 +439,7 @@ iota.command.define("lsp-symbols", function(ctx, query)
   if err then iota.message("lsp: " .. err.message); return end
   if not result then iota.message("no symbols found"); return end
   fill_locations(ctx, result.locations,
-    #result.locations == 1 and "symbol" or "symbols")
+    #result.locations == 1 and "symbol" or "symbols", "Symbols")
 end, {
   desc = "Search workspace symbols",
   params = { { "query", prompt = "Symbol: " } },
@@ -647,6 +648,7 @@ local function confirm_edit(ctx, summary)
     end
     local shown = { rows = rows, settled = false }
     local ok, session = pcall(iota.project.results_session, ctx, {
+      name = "Edit preview",
       on_select = function(sctx, s, line) open_row(sctx, s, shown, line) end,
     })
     if ok then
@@ -737,10 +739,18 @@ iota.hook.add("view-closed", function(ev)
 end, { id = "lsp.view-closed" })
 
 local function show_pick(view, pick)
+  local rows = {}
+  for i, title in ipairs(pick.titles) do
+    rows[i] = { { title, i == pick.selected + 1 and "panel.selected" or "panel.text" } }
+  end
   -- Sticky: the pick closes on accept or cancel, never by the DP-13 sweep.
   iota.panel.show(view, {
     producer = "pick", sticky = true, anchor = { offset = pick.head },
-    rows = pick.titles, selected = pick.selected,
+    rows = rows, selected = pick.selected,
+    on_click = function(ctx, row)
+      pick.selected = row
+      iota.command.run(ctx, "lsp-code-action-apply")
+    end,
   })
 end
 
@@ -749,6 +759,12 @@ local function leave_pick(ctx, pick)
   picks[ctx.view:id()] = nil
   iota.panel.close(ctx.view, "pick")
   ctx.view:set_state(pick.resting)
+end
+
+-- With no pick to leave, still leave the state: a window that goes on with
+-- another buffer keeps it. From any other state the commands change none.
+local function leave_without_pick(ctx)
+  if ctx.state == "pick" then ctx.view:set_state(iota.state.__default) end
 end
 
 iota.command.define("lsp-code-action", function(ctx)
@@ -814,7 +830,11 @@ end
 -- the resting state and owns the status line thereafter.
 iota.command.define("lsp-code-action-apply", function(ctx)
   local pick = picks[ctx.view:id()]
-  if not pick then iota.message("no code action to apply"); return end
+  if not pick then
+    leave_without_pick(ctx)
+    iota.message("no code action to apply")
+    return
+  end
   local index = tonumber(ctx.args and ctx.args[1]) or (pick.selected + 1)
   if not pick.titles[index] then iota.message("no such code action"); return end
   leave_pick(ctx, pick)
@@ -835,7 +855,7 @@ iota.command.define("lsp-code-action-prev", function(ctx) move_pick(ctx, -1) end
 
 iota.command.define("lsp-code-action-cancel", function(ctx)
   local pick = picks[ctx.view:id()]
-  if not pick then return end
+  if not pick then return leave_without_pick(ctx) end
   leave_pick(ctx, pick)
   iota.lsp.__action_discard(pick.token)
   iota.message("code action cancelled")

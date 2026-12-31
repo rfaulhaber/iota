@@ -167,6 +167,9 @@ buffer resources: free one when done.
 - ~Buffer:file_path()~ :: The path the buffer reads and writes, or nil
   for a scratch buffer.
 - ~Buffer:set_file_path(path)~ :: Set the path (nil to detach it).
+- ~Buffer:name()~ :: The name given to the buffer, or nil. =iota.buffer.name= is what to call any buffer.
+- ~Buffer:set_name(name)~ :: Name a buffer whose content is not simply a file, like a program's output. Windows show the name in place of the path; what is read and written stays the path's. A name may hold any text and need not be unique. nil or an empty name takes it away.
+- ~Buffer:set_cell_grid(on)~ :: Whether the buffer's text is laid out in cells, like a terminal's screen, so that each character is drawn exactly at the column the ones before it add up to, whatever font draws it. A window on such a buffer has no gutter: it shows neither line numbers nor signs, and its lines do not wrap, whatever the settings say.
 - ~Buffer:is_modified()~ :: Whether the text differs from what was last
   loaded or saved.
 - ~Buffer:is_lossy_load()~ :: Whether the file held bytes that were
@@ -179,8 +182,7 @@ buffer resources: free one when done.
   buffer last read or wrote: "in_sync", "changed" or "removed".
 - ~Buffer:views()~ :: Every live view on the buffer, whichever client
   owns it, sorted by id.
-- ~Buffer:close()~ :: Close the buffer, discarding every view on it and
-  telling its language server. Closing twice is a no-op.
+- ~Buffer:close()~ :: Close the buffer, unsaved changes included, discarding every view on it and telling its language server. In every client, a window of a split that shows it closes with it, and one that is alone switches to another buffer as it does for ~iota.buffer.kill~. The view a command runs on is among those discarded if it showed the buffer, so close it last. Closing twice is a no-op.
 
 ** Search
 A search takes a spec: a Query (below) or a plain table with the same fields, ~{ pattern, regex, case_insensitive, whole_word, in_range, first_per_line, by_line }~. In a regex ~^~ and ~$~ match at every line's start and end, before a =\r\n= as before a =\n=. ~first_per_line~ keeps only the first match starting on each line. ~by_line~ matches each line on its own, without its line ending, so nothing but a =\n= spelled in the pattern matches or crosses a newline, and a replacement never removes the buffer's final one: the rule =sed= and vim's =:s= follow.
@@ -195,6 +197,24 @@ A search takes a spec: a Query (below) or a plain table with the same fields, ~{
   ~replacement~ follow the Rust =regex= crate's syntax.
   ~iota.search.replace_all~ wraps this with the background path for
   large buffers.
+
+** Decorations
+A decoration styles a piece of the buffer in every window that shows it, and moves with its text. An item is a table of one of these forms:
+#+begin_src lua
+{ from = 0, to = 12, group = "keyword" }     -- the bytes [from, to)
+{ line = 3, fill = "diff.added" }            -- the background of a whole line
+{ line = 3, sign = { "+", "diff.added" } }   -- one cell in the gutter
+#+end_src
+A group is a theme group name; an unknown one paints nothing. Text typed at either edge of a range is not part of it. A line item follows its line, and is dropped when the line is deleted together with its newline or joined onto the one before it; a range is dropped once nothing of it is left. An undo does not bring a dropped item back. An empty buffer takes no line item.
+
+Decorations paint over syntax and under diagnostics, overlays and selections. Where two meet, the later namespace in name order wins, and within a namespace the later item. A malformed item, a line that does not exist or an offset outside the text raises, and then no item of the call takes effect.
+
+A reload from disk replaces the text and so drops every decoration of the buffer. It runs the =buffer-open= hook as the first load did, so a handler of that hook which decorates the buffer also does it after a reload.
+
+Every edit goes through all ranges of the buffer. With 230,000 items in 60,000 lines, a keystroke at the top takes 0.5 to 0.6 ms instead of about 25 µs.
+- ~Buffer:set_decorations(namespace, items)~ :: Replace what ~namespace~ holds with ~items~.
+- ~Buffer:add_decorations(namespace, items)~ :: Put ~items~ after what ~namespace~ holds: for output that arrives in pieces. When they come later in the text than the ones there, the cost depends on ~items~, except that the first call after an edit near the top of a buffer with many decorated lines takes longer, about 0.1 ms with 100,000 of them.
+- ~Buffer:clear_decorations(namespace)~ :: Remove what ~namespace~ holds.
 
 ** Diagnostics
 - ~Buffer:diagnostics(range)~ :: The language-server diagnostics on the
@@ -239,9 +259,10 @@ node.
 - ~View:set_state(name)~ :: Switch the view to state ~name~. The
   states' ~on_exit~ and ~on_enter~ hooks fire after the current command
   returns, never inside this call.
-- ~View:viewport()~ :: ~{ top_line, height }~: the first visible line
-  and the number of rows. There is no setter; scrolling follows the
-  caret.
+- ~View:viewport()~ :: ~{ top_line, next_top_line, height, wraps }~: the first visible line
+  and how many lines are visible, in the window of the client whose
+  input is running. ~wraps~ is whether a line wider than the window is broken into rows (=display.wrap=). The first and the last visible line can then be cut off. ~next_top_line~ is the first line after the next redraw, as far as it is known: it differs from ~top_line~ once a command has called ~View:show_from~ or moved the caret out of sight since the last one. In wrapped text it can also differ right after a page, before the client has laid out the window; it is then a guess at the line the window will begin with. No redraw comes between the keys of a macro, so for each of them ~top_line~ is what it would be after one, as far as it is known.
+- ~View:show_from(line)~ :: Scroll every window on the view so that ~line~ (0-based, clamped to the lines there are) is the first, at the next redraw. The caret stays in sight: when it would not be, the window goes on by the least distance that shows it. ~show_from(0)~ therefore puts a caret further down at the bottom of the window. Without a call, a window scrolls only to follow the caret.
 
 ** Cursors
 - ~View:cursors()~ :: The cursor set in display order, each
@@ -334,13 +355,10 @@ commands do it.
   refused unless ~force~. Returns true, or ~nil, message~.
 - ~iota.buffer.find(path)~ :: The open buffer whose file is ~path~
   (compared absolute and normalized), or nil.
-- ~iota.buffer.resolve(what)~ :: The open buffer ~what~ names: a
-  1-based index, an exact name, or a unique substring of a name;
-  ~nil, message~ otherwise.
+- ~iota.buffer.resolve(what)~ :: The open buffer ~what~ names, or ~nil, message~. Text is a 1-based index, a name or a path; only when no buffer is called that, it may be a part of one buffer's name or path. A results buffer (~iota.buffer.is_transient~) is found by its whole name or its index only. Text that fits several buffers is refused. A number is always an index, and a buffer is itself while it is open.
 - ~iota.buffer.list()~ :: Every open buffer in editor order as
   ~{ index, buffer, name, modified }~ rows.
-- ~iota.buffer.name(buf)~ :: The display name: the path, or
-  =[No Name]=.
+- ~iota.buffer.name(buf)~ :: What to call the buffer: the name given with ~Buffer:set_name~, else the path, else =[No Name]=. To read or write its file use ~Buffer:file_path~.
 - ~iota.buffer.alternate_of(ctx)~ :: The buffer the focused window
   showed before its current one, if still open.
 - ~iota.buffer.is_open(buf)~ :: Whether ~buf~ is still an open buffer.
@@ -395,7 +413,7 @@ Multi-cursor creation idioms over the view primitives.
 - ~iota.command.signature(name)~ :: The one-line signature the browsers
   render: the name, then each parameter as ~<name>~ or, when optional,
   ~[name]~.
-- ~iota.command.split_args(name, text, opts)~ :: The argument strings in ~text~, what was typed after ~name~ on a command line: split at whitespace, except that a command whose last parameter is a ~path~ gives it the rest of the text, spaces included. ~opts.unescape~ also reads ~\ ~ in that path as a space. For a package's own ~parse~.
+- ~iota.command.split_args(name, text, opts)~ :: The argument strings in ~text~, what was typed after ~name~ on a command line: split at whitespace, except that a parameter naming a file or a buffer takes the rest of the text, spaces included: a last one of type ~path~ or ~buffer~, or a ~buffer~ followed only by a ~choice~, which is split off the end when the last word is one. ~opts.unescape~ also reads ~\ ~ in a path as a space. For a package's own ~parse~.
 - ~iota.command.spawn(fn)~ :: Queue ~fn~ to run as its own command
   once the current one returns: a fresh coroutine with full yield
   rights, for synchronous code that must hand off work that parks. A
@@ -578,6 +596,7 @@ operator-pending pieces.
 - ~iota.op.extend(ctx, motion)~ :: Selection-extending movement: move
   every head to the motion's target, anchors in place; an inclusive
   motion grows the head one boundary past its last character.
+- ~iota.op.page_motion(ctx, down, opts)~ :: The motion that pages down, or up when ~down~ is false, through a view whose lines wrap, for ~iota.op.move~ and the like. It scrolls the windows too, so that the text goes on where the last page ended. nil when the view does not wrap: a page is then a number of lines, ~View:viewport().height~ or what the package prefers. ~opts~ is optional: ~lines~ scrolls by that many lines instead of a page, ~last(buf)~ returns the last line the caret may be on, and ~on_char~ puts the caret on the last character of a line rather than after it. With several cursors the primary one turns the page, and the motion has to be called once for each in turn, as ~iota.op.move~ does; ~head(buf, cursor)~ returns the offset it is called with for a cursor when that is not ~cursor.head~. The lines of a counted page after the first are estimated, so rows can be passed over.
 
 * Hooks: =iota.hook=
 Typed events with ordered, error-isolated handlers. The declared
@@ -718,11 +737,14 @@ space and word, punctuation counting as word).
 - ~iota.project.results_session(ctx, opts)~ :: This client's results
   window and its session, created on first use: one =search-results=
   window per client, shared by project search, the diagnostics list
-  and the help browsers. ~opts.on_select(ctx, session, line)~ makes
-  Enter a row selection instead of a location jump.
+  and the help browsers. It shows no line numbers. ~opts.name~ is what
+  it is called while this fill is in it (default =Results=), and
+  ~opts.on_select(ctx, session, line)~ makes Enter a row selection
+  instead of a location jump.
 - ~iota.project.results_fill(ctx, lines, opts)~ :: Fill the results
   window with ~lines~, caret at the top, under ~opts~ as above.
-  Returns the session.
+  Without an ~on_select~ handler, the =path:line:col:= at the start of
+  a line is styled, as the place Enter jumps to. Returns the session.
 
 * History: =iota.history=
 Bounded rings of accepted inputs with a walk cursor, one per name; the
@@ -776,6 +798,7 @@ carries them across runs.
 - ~iota.completion.accept(view)~ :: Insert the selected candidate at
   every cursor as one batch and undo node, replacing each cursor's
   prefix. May park on a server's resolve step [yields].
+- ~iota.completion.click(view, row)~ :: Select candidate ~row~ (0-based) and accept it, as a click on it does [yields]. Returns false when there is no such candidate.
 - ~iota.completion.dismiss(view)~ :: Close the session.
 
 * Panels: =iota.panel=
@@ -783,14 +806,22 @@ A panel is a transient box anchored to a text position or the echo
 line, drawn by the client: hover, signature help, picks and which-key
 go through it; completion has its own.
 - ~iota.panel.show(view, spec)~ :: Show ~spec.producer~'s panel on
-  ~view~, replacing its previous one. ~spec.anchor~ is
+  ~view~, replacing its previous one. The name "completion" is taken by
+  the completion popup and raises. ~spec.anchor~ is
   ~{ line, col }~, ~{ offset }~ or "echo"; ~spec.rows~ a list of
   strings or of ~{ text, group }~ span lists; ~selected~ the 0-based
-  row to mark; ~max_height~, ~max_width~; ~sticky = true~ to keep the
-  panel when the caret leaves the anchor line or the text changes
-  (otherwise it closes by itself); ~priority~ (default 50) decides
-  which producer's panel shows when several are live. Returns true, or
-  false when the view is gone.
+  row to mark, which is filled across the panel's width in the group
+  "panel.selected" beneath the backgrounds its spans have;
+  ~max_height~, ~max_width~; ~sticky = true~ to keep the panel
+  when the caret leaves the anchor line or the text changes
+  (otherwise it closes by itself); ~priority~ (0 to 255, default 50)
+  decides which producer's panel shows when several are live;
+  ~on_click(ctx, row, col)~ runs as a command when a row is clicked with
+  the left button, ~row~ being the 0-based index into ~rows~ and ~col~
+  the 0-based character in the row's text, or the text's length for a
+  click past it. All these positions count from 0. A negative or
+  fractional number in the spec raises.
+  Returns true, or false when the view is gone.
 - ~iota.panel.close(view, producer)~ :: Close ~producer~'s panel.
   Returns whether there was one.
 - ~iota.panel.active(view)~ :: The producer whose panel ~view~ shows,
@@ -803,7 +834,7 @@ indentation over the buffer's syntax methods and Node handles.
   name maps to: the exact name, else progressively dropping trailing
   =.segment=s; nil when nothing matches.
 - ~iota.syntax.style_for_group(group)~ :: The theme spec for a group
-  name, or nil: what ~View:set_overlay~ spans resolve through.
+  name, or nil: what ~View:set_overlay~ spans resolve through. A spec has any of ~fg~, ~bg~ and ~underline_color~ ("#rrggbb"), ~bold~, ~italic~, ~strikethrough~, ~dim~ and ~reverse~ (true), and ~underline~ (true, or "line", "curl", "dotted", "dashed" or "double"). ~reverse~ swaps text and background, the client's own colors included, and ~dim~ draws the text fainter.
 - ~iota.syntax.styles_for(captures)~ :: Theme specs for a list of
   capture names in bulk, omitting captures no group or theme covers.
 - ~iota.syntax.highlights_query(language)~ :: The bundled highlights

@@ -52,7 +52,7 @@ raw input events; all semantic meaning — what a keystroke does, what a
 mode is — lives on the server, behind the Lua layer. The terminal UI is
 a real client of the same protocol any other client would use, and a
 deliberately crude line-oriented debug client is kept alive as the
-scriptable protocol harness. The protocol is *frozen*: a golden-message corpus in CI turns any accidental wire change into a test failure. The wire is at version 2.1, having taken one breaking major bump and one additive minor bump since the 2026-07-09 freeze, both before 1.0 under the beta interoperability waiver, which 1.0 ends: an additive change still bumps the minor, and a major bump now ships with a migration. The wire version is a separate axis from the editor's release version.
+scriptable protocol harness. The protocol is *frozen*: a golden-message corpus in CI turns any accidental wire change into a test failure. The wire is at version 3.0, having taken two breaking major bumps and one additive minor bump since the 2026-07-09 freeze, all before 1.0 under the beta interoperability waiver, which 1.0 ends: an additive change still bumps the minor, and a major bump now ships with a migration. The wire version is a separate axis from the editor's release version.
 
 Client crates never link the core. =iota-client=, =iota-tui=,
 =iota-gui= and =iota-debug-client= depend only on =iota-protocol= and
@@ -141,6 +141,7 @@ is Lua; query execution is Rust. Design: =docs/treesitter.org=.
 | =docs/lsp.org=                       | LSP lifecycle, document sync, diagnostics, request effects, workspace edits    |
 | =docs/completion.org=                | Completion sessions, the anchored-panel protocol, candidate engine, sources    |
 | =docs/protocol.org=                  | The protocol's versioning and freeze, the socket transport, multi-client sessions, mirroring, connection lifecycle |
+| =docs/display.org=                   | What the server may ask a client to draw: hints, panels, wrapping, the place of each window |
 | =docs/tui.org=                       | The terminal client and window management                                      |
 | =docs/keybinding_packages.org=       | Explainable keys, the vim and emacs packages, parity, the jump list, macros    |
 | =docs/commands.org=                  | Command parameters, the interactive front door and the argument reader (M-x)   |

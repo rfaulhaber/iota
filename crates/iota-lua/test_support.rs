@@ -53,7 +53,8 @@ pub(crate) fn setup_package(
     let buffer = editor.create_buffer_from_text("");
     let view = editor.open_view(buffer).unwrap();
     if package == Package::Emacs {
-        editor.view_mut(view).unwrap().set_viewport_height(10);
+        let (view, buffer) = editor.view_and_buffer_mut(view).unwrap();
+        view.set_visible(buffer, 0, 10, true);
     }
 
     let runtime = LuaRuntime::new(editor).unwrap();

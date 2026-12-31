@@ -37,7 +37,9 @@ mod tests {
         ClientNotification, ClientRequest, FromClient, FromServer, HelloResult, ProtocolError,
         ServerResponse,
     };
-    use crate::render::{CursorMarker, LineUpdate, StyleId, StyledSpan, ViewDelta};
+    use crate::render::{
+        CursorMarker, LineHint, LineUpdate, Place, StyleId, StyledSpan, ViewDelta,
+    };
     use crate::version::{PROTOCOL_VERSION, ProtocolVersion};
 
     use super::*;
@@ -80,14 +82,20 @@ mod tests {
             FromServer::Notification(crate::message::ServerNotification::ViewDelta(ViewDelta {
                 view: ViewId(7),
                 version: 42,
-                scroll: None,
-                truncate: Some(3),
+                place: Place {
+                    top_line: 3,
+                    placement: 1,
+                    following: true,
+                    report: 2,
+                    lines: 9,
+                },
                 lines: vec![LineUpdate {
                     line: 0,
                     spans: vec![StyledSpan {
                         text: "hello".to_owned(),
                         style: StyleId(0),
                     }],
+                    hints: vec![LineHint::Fill(StyleId(4))],
                 }],
                 cursors: vec![CursorMarker {
                     line: 0,

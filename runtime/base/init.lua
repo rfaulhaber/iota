@@ -170,16 +170,16 @@ iota.keymap.base["<end>"]   = { run = function(ctx) ctx.view:move("line_end") en
 -- like a counted `<down>`) rather than a new engine seam — base has no
 -- operator/motion framework to compose with, so there is nothing to gain
 -- from the closure-motion seam the vim package's C-f/C-b/C-d/C-u use.
-iota.keymap.base["<pagedown>"] = { run = function(ctx)
+-- Where lines wrap, a page is not a number of them (`iota.op.page_motion`).
+local function page(ctx, down)
+  local turned = iota.op.page_motion(ctx, down)
+  if turned then return iota.op.move(ctx, turned) end
   for _ = 1, ctx.view:viewport().height do
-    if not ctx.view:move("down") then break end
+    if not ctx.view:move(down and "down" or "up") then break end
   end
-end, desc = "Move down a page" }
-iota.keymap.base["<pageup>"] = { run = function(ctx)
-  for _ = 1, ctx.view:viewport().height do
-    if not ctx.view:move("up") then break end
-  end
-end, desc = "Move up a page" }
+end
+iota.keymap.base["<pagedown>"] = { run = function(ctx) page(ctx, true) end, desc = "Move down a page" }
+iota.keymap.base["<pageup>"] = { run = function(ctx) page(ctx, false) end, desc = "Move up a page" }
 iota.keymap.base["C-s"]     = { run = "save" }
 -- Help is reachable with no package loaded (docs/documentation_and_polish.org
 -- DP-9): the key every platform's menus use for it.

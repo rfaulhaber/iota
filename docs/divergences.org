@@ -114,7 +114,7 @@ captures, and scroll anchors.
 - [ ] Consider migrating the invariant test to =proptest= for shrinking (the
   deterministic LCG covers the invariant today without a new dependency).
 
-** TODO D5 — View / Workspace / Client entities [5/8]
+** TODO D5 — View / Workspace / Client entities [6/8]
 /Status: largely resolved 2026-06-28; clients deferred to Phase 4./
 
 =DESIGN.org= §2.1: =Editor= owns =workspaces=, =buffers=, =views=, =clients=,
@@ -133,14 +133,16 @@ and a =buffer_views= reverse index. *Cursors live in views* (decision #4).
 - [X] =EditorState= → =Editor= (=crates/iota-core/editor.rs=): owns buffers,
   views, workspaces, and the =buffer_views= reverse index; created buffers
   join the default workspace; =iota-lua= updated to the new name.
-- [ ] =view-local highlights= / soft-wrap state on =View= — deferred to their
+- [X] =view-local highlights= / soft-wrap state on =View= — deferred to their
   feature phases (search highlights Phase 7, soft-wrap with the TUI).
   /Overlays landed with Phase 7 (=View::overlays=). Soft wrap: Phase 12
   ruled it post-1.0 and recorded the fork — server-side row layout
   cannot live on a =View= shared by mirrors of different widths, so the
   recommended shape is client-side wrap with a client-reported row
-  budget (=docs/documentation_and_polish.org= DP-17); this box waits
-  for that phase./
+  budget (=docs/documentation_and_polish.org= DP-17). Closed 2026-12-31:
+  soft wrap is built that way and leaves no state on =View=. Each client
+  breaks the lines and each window has a place of its own
+  (=docs/display.org= DV-13 and DV-14)./
 - [X] Shared-view attachment (mirroring, §3.2) and view GC after a grace period
   with cursor snapshotting (§3.2 / Phase 11). /Closed 2026-10-12 (PS-7) as
   superseded: the grace period is retired — a snapshot taken before the

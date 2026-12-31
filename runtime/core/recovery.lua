@@ -547,7 +547,7 @@ iota.command.define("recover-list", function(ctx)
   end
   local lines = {}
   for i, row in ipairs(rows) do lines[i] = row_line(i, row) end
-  iota.project.results_fill(ctx, lines, { on_select = function(sctx, s, line)
+  iota.project.results_fill(ctx, lines, { name = "Recovery journals", on_select = function(sctx, s, line)
     local row = rows[tonumber(line:match("^%s*(%d+)")) or 0]
     if not row then iota.message("no journal on this line"); return end
     recover_row(sctx, s, row)

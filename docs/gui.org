@@ -15,7 +15,7 @@ here is a sketch to be corrected by the GC slices when they run.
 ~70% quality per the standing timebox discipline; slice as-builts
 correct it.
 
-*At 1.0 (=docs/documentation_and_polish.org= DP-29):* the GUI ships in the release binary as *experimental* — present, exercised by its smoke recipes, outside the 1.x promise. Its flags may change, it draws no panels (completion, hover, signature help, which-key and the picks are terminal-only), and it is not in README's feature table. Completing it, starting with the panel, remains post-1.0 work.
+*At 1.0 (=docs/documentation_and_polish.org= DP-29):* the GUI ships in the release binary as *experimental* — present, exercised by its smoke recipes, outside the 1.x promise. Its flags may change, and it is not in README's feature table. It draws the server's panels (completion, hover, signature help, which-key and the picks) since =docs/display.org= DS-2; completing the rest remains post-1.0 work.
 #+end_quote
 
 * 1. Scope and stance
@@ -85,9 +85,11 @@ compressed to what the design leans on:
   compatibility window under the beta waiver. This is *not* a revisit of L-2:
   =DiagnosticsUpdate= stays unbuilt and diagnostics stay server-painted — the
   widening enriches the paint vocabulary the existing bake already emits
-  through. Considered and declined: =reverse=/=dim= (terminal-isms; reversed-
-  video chrome like G3-6's focused-window bar is client policy, and selections
-  paint as bg colors).
+  through. =reverse= and =dim= were declined here because no feature needed them;
+  the display vocabulary added both as bits (=docs/display.org= DV-4), since
+  terminal programs use them on text whose colors only the client knows.
+  Reversed-video chrome like G3-6's focused-window bar stays client policy, and
+  selections still paint as bg colors.
 
   /Rationale:/ The one protocol change with a *deadline*. Additive changes
   (new notification variants) stay cheap forever under minor negotiation —
@@ -294,13 +296,14 @@ the GUI path.
 
 *Paint.* A per-line shaped-layout cache keyed by (line text, style
 run vector, font revision); =ViewDelta.lines= invalidates exactly the
-damaged entries, =truncate= evicts the tail, =StyleTableUpdate= maps
+damaged entries, =Place.lines= evicts the tail, =StyleTableUpdate= maps
 palette ids to colors at paint time (so a table update alone
 invalidates nothing). Paint order per window rect: background, text
 glyphs, caret(s) per =CursorStyle= shape, then chrome. The smooth-
 scroll interpolator animates a pixel offset between the previous and
 current =top_line= (fed by =ViewDelta.scroll= when present, else the
 top-line difference), painting up to one extra line at each edge.
+/Superseded 2026-12-31: a =ViewDelta= has no =scroll= field. Every render carries the window's =Place= (=docs/display.org= DV-2), and the offset comes from how far the window's first row moved./
 
 *Chrome.* Status/message line at the bottom (TUI parity), =Prompt=
 as a real modal overlay — the affordance the TUI deferred at P4-23 —
@@ -331,7 +334,7 @@ through the window is worse than a cut. The decay law is exponential
 pixel): frame-rate independent, and retarget-friendly in a way
 fixed-duration easings are not. Touchpad pixel deltas are quantized
 to lines and re-smoothed by the same interpolator — a recorded
-roughness, acceptable until it isn't.
+roughness, acceptable until it isn't. /Superseded 2026-12-31: there is no =ViewDelta.scroll=. A window whose lines wrap moves and starts to slide at the turn of the wheel, because it holds the lines around it (=docs/display.org= DV-14); any other still waits for the answer. A window that follows its caret does not add up its slides, see "Sliding after the caret" below./
 
 While the offset is nonzero, paint extends the visible-line range
 past the grid edges (=y = (line − top) × line_h + offset=), reading
@@ -341,7 +344,62 @@ background for the few frames it is passing through. Content quads
 and text bounds clip to the text region so sliding lines never bleed
 into the status bar. During a mirror's concurrent edit an off-viewport
 cached line can be transiently stale mid-animation; accepted (sub-200
-ms exposure, corrected by the next delta touching it).
+ms exposure, corrected by the next delta touching it). /Superseded
+2026-12-31: a snapshot replaces the view's lines, so it takes the ones
+sliding out with it. The view's =ScrollAnim= keeps those, up to a window
+either side, and only paint reads them. They go when the animation ends. A
+new version under the same =placement= (=docs/display.org= DV-13) moved the
+text and not the window: its new =top_line= is not a scroll but renumbers the
+kept lines, and an animation on its way goes on. A kept line shows the text
+from before the edit until it is out of sight./
+
+*Sliding after the caret* (added 2026-12-31). A window that follows its caret scrolls by the shortest way, so it comes to rest with the caret on its first or last row, and while it slides there the caret is beyond the edge. With additive offsets a held =j= kept it there until the key was let go. Such a window therefore goes by =ScrollAnim::followed=:
+
+- A step, up to a quarter of the window's rows and at least three (=anim::longest_step=), is not animated. The caret is in its row in the first frame that has it, whether a held =j= moves it, Enter adds a line at the bottom, or a wrapped line takes three rows.
+- A longer way, a page or half of one or a search match within reach, slides over its own length. What is left of earlier slides is dropped, so a page key that is held never lags by more than one page.
+- One that comes within the time a slide takes after the one before is a cut, because the caret is beyond the edge until a slide is nearly over. A page slides, and so does the first of a page key that is held; the caret is then in its row for as long as the key is down. Two presses further apart than a slide, about a third of a second, both slide.
+- Past one window it is a cut, as for any scroll.
+
+A turn of the wheel ends the following and slides as before, with offsets that add up.
+
+*Settling once for all messages* (added 2026-12-31). A server message is applied when it arrives, and the windows are fitted to their text when all that have arrived are applied (=App::catch_up=, from =about_to_wait= and before any window event). To settle a window its caret's line has to be shaped, which takes 30 ms for one of 20 KB, so doing it for every message spent the time of whole frames on text that was never painted. What a slide needs to know, where each window was before and the lines the snapshots dropped, is kept from the first message on and carried along with every edit after it (=before_message=).
+
+*Lines that wrap* (=docs/display.org= DV-8 and DV-14, slice DS-6). A view with the =Wrap= hint and without =CellGrid= is shaped at the width of its text, and a line takes as many rows as cosmic-text breaks it into. Everything that turns a line into a y goes through one walk, =lines_in_sight=: it starts at the row =iota_client::layout::WindowLayout= holds for the window and gives each line a =LineBox=, the y of its first row and its number of rows. Text, fills, spans, carets, the IME rectangle and the accessibility tree are placed by that box; numbers and signs stand on its first row. A click and a panel's anchor go the other way, by =rows_at_rest=, the same rows without the animation's offset.
+
+- A scroll is as long as the rows it passes (=anim::rows_between=), so the interpolator does not know whether lines wrap. The lines it keeps are walked like the others, and a wrapped window slides without a blank row.
+- The wheel moves a wrapped window at once, over the lines it holds beyond its edges, and tells the server. An unwrapped window waits for the answer, which brings the lines.
+- The gutter's width decides where lines break, and which lines are in sight decides how wide the gutter is. The gutter therefore fits as many lines as the window has rows, counted from the first one and wherever they break, and =settle= goes to the caret with the gutter of the place it leads to.
+- A row's place in the text is that of its glyphs, not of its number: where text reads from the right, cosmic-text can put the end of a line on a row above its start, or leave a row empty.
+- A row breaks at a blank, which has no glyph on either row. A caret on it stands behind the word before it; behind a full row it is held inside the window, a bar on its right edge and a block over its last cell.
+- The composition is spliced into its line before the line is wrapped, and the window settles on the caret behind it.
+
+*Lines in a cell grid* (=docs/display.org= DV-9, slice DS-7). A view with the =CellGrid= hint is not shaped by the line. Each grapheme cluster is shaped alone and drawn as a =TextArea= of its own at the width of the clusters before it in cells (=iota_client::width=, the TUI's rule) times the cell's width, because cosmic-text does not let a client move the glyphs of a line it has laid out. =grid::GridLine= holds the places; the caret, a click, a span's background, the accessibility tree and the panel's anchor read it through the same functions as a shaped line (=grid::Laid=), so GU-7 holds there too.
+
+- A cluster is shaped once and drawn wherever it occurs (=grid::ClusterCache=). Its key is the text and whether it is bold or italic. The color is not part of it but goes with each area, so a screen that changes its colors shapes nothing. The cache is emptied when the font's size changes. Above 25,000 clusters it goes back to 20,000, dropping those that were laid out the longest ago and that no line holds. That is as many as two screens of 200×50 cells have when every one is different, so a program that goes back and forth between two screens shapes neither again.
+- cosmic-text looks for a character that no font has by shaping it with every installed font, and does so again for each cluster that is shaped alone. So =grid::GridFont= first asks the fonts' character maps, of every format the shaper reads, and shapes a cluster without a glyph anywhere with the grid's own font only, which draws the same box.
+- cosmic-text centers a row by the metrics of the font it is shaped in, so a cluster from a fallback font would stand higher or lower than its neighbors. Each is moved to the baseline of the grid's own font.
+- A glyph wider than its cells overlaps the next one. It is not cut or made smaller.
+- The hint can change without any line changing, so a =ViewInfo= that turns it on or off empties the line cache (=outdates_lines=).
+
+Measured with a grid of 200×50 cells in a release build, on a private X display with a real GPU (RTX 4080). This is the time to prepare a frame (=IOTA_GUI_STATS=), without the server's work or the GPU's. The text is ASCII in eight colors, some of it bold or reversed, so its clusters are soon all in the cache:
+
+| What changes       | Grid, p50 / p99  | The same text in an ordinary view |
+|--------------------+------------------+-----------------------------------|
+| every cell         | 1.9 / 2.8 ms     | 11.5 / 13.1 ms                    |
+| the cells of a row | 1.4 / 1.8–2.0 ms | 1.3 / 1.9 ms                      |
+
+A full repaint is cheaper in the grid because nothing is shaped again. About 1.4 of its 1.9 ms are spent whichever cells changed. Where in the frame they go was not measured.
+
+Characters that were not on screen before have to be shaped, which is where a grid is slower. The same setup, 100×50 wide characters or 20×50 narrow ones; the first screen after the start takes a little longer:
+
+| What is drawn                                     | Grid          | An ordinary view |
+|---------------------------------------------------+---------------+------------------|
+| 5,000 different characters, new                   | 384 to 523 ms | 308 to 440 ms    |
+| the same, back and forth between two such screens | 2.5 ms        | 255 ms           |
+| 1,000 new characters, each five times             | 76 to 108 ms  | 270 to 302 ms    |
+| 200 characters no font has, each five times       | 4.0 ms        | 65 ms            |
+
+What is left is cosmic-text's search for the font of each character that the first one lacks, about 0.08 ms. It cannot be skipped: which font it comes to depends on the script and on the order of the fallbacks. A cluster takes about 3.4 KB, so a full cache is 85 MB.
 
 *Caret blink* (GU-11) is deadline-driven, not frame-driven: a
 blinking caret costs two repaints per second, not a frame stream. The
@@ -576,7 +634,8 @@ derivation).
 *Declined for this slice, recorded:* the G4-3 line-number gutter
 is a TUI feature the GUI has never had — a real parity gap, but
 not a GC-4 deliverable; it touches caret x, click math, and text
-origins everywhere, and deserves its own small slice. Drag
+origins everywhere, and deserves its own small slice (built as part
+of DS-3, =docs/display.org= §8). Drag
 selection, middle/right buttons, and window borders beyond the
 status rows stay v1-dropped exactly as the TUI dropped them.
 
@@ -638,7 +697,7 @@ text is state).
 
 *Update discipline.* Apply-driven, not paint-driven: one push site
 after every applied server message (where redraw, title, and blink
-already hang), plus the prompt edges, resize/scale, and the
+already hang; since 2026-12-31 after all that arrived together), plus the prompt edges, resize/scale, and the
 adapter's initial-tree request. Everything funnels through
 =update_if_active(|| build(...))=, so a session with no AT pays one
 never-invoked closure per message. Building from apply rather than
@@ -649,7 +708,9 @@ on demand into the same =LineCache=, so the work is shared with the
 next paint, not duplicated. Bounds are settled-grid positions —
 animation offsets are presentation and never reach the AT — and
 node ids are pure functions of (window, line, chunk), so identity
-is stable across scrolls and full-tree pushes.
+is stable across scrolls and full-tree pushes. A line that wraps has a
+chunk for every row, with the row's own bounds, and only the rows in the
+window are in the tree.
 
 *Actions: read-only v1 (GU-13).* The no-op handler is
 contract-sanctioned ("if the requested action is not supported, this
@@ -873,7 +934,9 @@ Corrections to the §4 sketch, discovered by building it:
   clears the shaped cache iff an update /redefines/ one.
 - *Lines never wrap* (=set_size= width =None=; paint bounds clip),
   which also makes resizes invalidation-free: only scale/font changes
-  clear the cache.
+  clear the cache. /Superseded 2026-12-31 for a view with the =Wrap= hint:
+  its lines are shaped at the width of its text, and the cache keeps them by
+  that width too. The others are shaped as before./
 - *The block caret paints under the glyphs, with the covered cluster
   repainted in the background color on top* — the terminal's
   reverse-video cursor, done with paint (§4 said "caret after text";

@@ -398,6 +398,8 @@ transient-UI framework's business, post-1.0); a dynamic grammar loader
   under =--gui= the pick is unusable until it does; the GUI is
   experimental at 1.0 (DP-29), and the as-built records this.
 
+  /Superseded 2026-12-31:/ the GUI draws panels, and a click on a row of the pick runs that action in both clients (=docs/display.org= DV-11, DV-12).
+
   /(As built, RS-1: the pick is a =pick= *state*, not a mode — §12.)/
 
 ** Display polish
@@ -431,6 +433,8 @@ transient-UI framework's business, post-1.0); a dynamic grammar loader
   additive notification at a (2, 2) bump, built when a second
   client-local option asks for server authority. Not now.
 
+  /Superseded 2026-12-31:/ the line-number toggle is the setting =display.line_numbers=, which reaches a client as a hint on =ViewInfo= (=docs/display.org= DV-7, DV-18). There is no =ViewOptions= message, and the tab width is still each client's own.
+
   /Rationale:/ TU-7 — cells follow the painter. The client has the text
   and the width; the server has neither reason nor means to know a
   terminal's tab stops.
@@ -451,6 +455,8 @@ transient-UI framework's business, post-1.0); a dynamic grammar loader
   message carrying =left_col= and =width=, and a windowed line message
   — two additive arms at (2, 2), recorded as a trigger-gated revisit
   (the trigger: a dogfood complaint about a line over 100 KB).
+
+  /Superseded for wrapped views, 2026-12-31:/ a view that wraps has no horizontal scroll (=docs/display.org= DV-8 and DV-14). For every other view this decision stands, and so does the clip with its trigger.
 
   /Rationale:/ The client already holds the full logical line
   (=LineUpdate=, =crates/iota-protocol/render.rs:72-79=), so the
@@ -478,6 +484,8 @@ transient-UI framework's business, post-1.0); a dynamic grammar loader
   soft wrap is a month by itself and redefines a viewport row in two
   crates and the protocol. The D5 checkbox for soft-wrap state is
   pointed here.
+
+  /Superseded 2026-12-31:/ both clients wrap where =display.wrap= is on, by option (b). =docs/display.org= owns the design: DV-8 for where a line breaks, DV-13 to DV-16 for the place of each window and what a client reports of it, DV-18 for the setting. The default is still no wrap.
 
 - DP-18 :: *Known issues at 1.0: fix the two that are cheap and
   user-visible, re-ship the rest documented.* Fix: the buffer-word
@@ -691,6 +699,8 @@ transient-UI framework's business, post-1.0); a dynamic grammar loader
 
   /Rationale:/ Deleting shipped code to honour a scope line is worse
   than labelling it; promising it is worse still.
+
+  /Superseded 2026-12-31:/ the GUI draws panels, so completion, which-key and the pick work there too (=docs/display.org= DV-11). It is still experimental.
 
 - DP-30 :: *Release machinery: a tag-triggered workflow builds
   binaries; the flake is CI-tested.* =release.yml= on =v*= tags:

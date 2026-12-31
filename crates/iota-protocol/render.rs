@@ -51,6 +51,26 @@ pub struct Style {
     /// severity-colored squiggles under normally-colored text.
     pub underline_color: Option<Rgb>,
     pub strikethrough: bool,
+    /// Further on/off attributes, as bits: [`Style::DIM`], [`Style::REVERSE`].
+    /// A client ignores the bits it does not know, so one can be added without
+    /// breaking the wire.
+    pub attrs: u32,
+}
+
+impl Style {
+    /// Draw the foreground halfway to the background.
+    pub const DIM: u32 = 1;
+    /// Swap foreground and background. The client swaps after filling in its
+    /// own default colors, which the server does not know.
+    pub const REVERSE: u32 = 2;
+
+    pub fn dim(&self) -> bool {
+        self.attrs & Self::DIM != 0
+    }
+
+    pub fn reverse(&self) -> bool {
+        self.attrs & Self::REVERSE != 0
+    }
 }
 
 /// Replaces or extends the client's style palette (DESIGN §6.3).
@@ -69,6 +89,18 @@ pub struct StyledSpan {
     pub style: StyleId,
 }
 
+/// How a line may be drawn beyond its spans (docs/display.org DV-1). The line
+/// stays readable to a client that ignores every hint. Enum arms are
+/// name-keyed on the wire, so a later hint is an additive change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LineHint {
+    /// Paint this style's background across the whole width, beneath the
+    /// spans' own backgrounds.
+    Fill(StyleId),
+    /// One cell drawn in the gutter beside the line.
+    Sign(StyledSpan),
+}
+
 /// The full styled content of one logical line, replacing whatever the client
 /// had for that line index.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,6 +108,7 @@ pub struct LineUpdate {
     /// 0-based logical line index in the buffer.
     pub line: u64,
     pub spans: Vec<StyledSpan>,
+    pub hints: Vec<LineHint>,
 }
 
 /// One caret in a view, in logical (line, column) coordinates. `column` counts
@@ -89,23 +122,42 @@ pub struct CursorMarker {
     pub primary: bool,
 }
 
+/// Where one window is scrolled to. Carried by every [`ViewSnapshot`] and
+/// [`ViewDelta`] (docs/display.org DV-2).
+///
+/// A bare line number cannot say whether it changed because someone scrolled
+/// or because text arrived above it. The other fields let a client tell its
+/// own scroll, another client's and an edit apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Place {
+    /// Logical index of the topmost visible line.
+    pub top_line: u64,
+    /// Counts the times the server moved this window.
+    pub placement: u64,
+    /// Whether the window must show the caret.
+    pub following: bool,
+    /// The highest `ViewportMoved` serial handled for this view; `0` before
+    /// the first.
+    pub report: u64,
+    /// How many logical lines the whole buffer has at this render's version. A
+    /// newline at the end begins one more, which is empty, so a buffer without
+    /// text has one line. A client holds only the lines near the window, so
+    /// nothing else tells it where the text ends.
+    pub lines: u64,
+}
+
 /// Incremental update to a view's rendered content (DESIGN §6.3).
 ///
-/// Scoped to the client's declared viewport. Cursors ride in the same message
+/// Scoped to the lines of a [`ViewSnapshot`]. Cursors ride in the same message
 /// as the content they refer to, so content and caret never tear.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewDelta {
     pub view: ViewId,
     /// The buffer version this delta produces.
     pub version: u64,
-    /// Viewport shift in lines when the view scrolled (positive = toward the
-    /// end of the buffer), or `None` when content changed in place.
-    pub scroll: Option<i64>,
-    /// Total line count after this delta when the buffer may have shrunk: the
-    /// client evicts cached lines at or beyond it. `None` = no eviction
-    /// needed. A sparse line cache cannot otherwise learn that a tail line
-    /// disappeared (DESIGN §6.3).
-    pub truncate: Option<u64>,
+    /// The client drops the lines it holds at or past [`Place::lines`]; no
+    /// entry of `lines` names them.
+    pub place: Place,
     /// Damaged lines, by logical index — only the lines that changed.
     pub lines: Vec<LineUpdate>,
     /// The view's full cursor set after this delta is applied.
@@ -113,13 +165,14 @@ pub struct ViewDelta {
 }
 
 /// A full-viewport snapshot for attach, resize, or recovery after a client
-/// reports a damage gap (DESIGN §6.3).
+/// reports a damage gap (DESIGN §6.3). `lines` are the window's, from
+/// [`Place::top_line`] on. With [`ViewHint::Wrap`] there are as many again above
+/// it and below it, for the client to lay out (docs/display.org DV-14).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewSnapshot {
     pub view: ViewId,
     pub version: u64,
-    /// Logical index of the topmost visible line.
-    pub top_line: u64,
+    pub place: Place,
     pub lines: Vec<LineUpdate>,
     pub cursors: Vec<CursorMarker>,
 }
@@ -130,6 +183,7 @@ pub struct ViewSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PanelRow {
     pub spans: Vec<StyledSpan>,
+    pub hints: Vec<LineHint>,
 }
 
 /// Where a client places a panel. The anchor is logical — the client owns the
@@ -156,6 +210,9 @@ pub enum PanelAnchor {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Panel {
     pub view: ViewId,
+    /// Which state of the view's panel this is. `PanelClick` echoes it, so a
+    /// click on rows that have since been replaced can be told apart.
+    pub serial: u64,
     pub anchor: PanelAnchor,
     /// Rows in display order, selection already highlighted.
     pub rows: Vec<PanelRow>,

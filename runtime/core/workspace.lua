@@ -133,7 +133,7 @@ iota.command.define("workspace-list", function(ctx)
       ws == ctx.workspace and "*" or " ", ws:name(), #ws:buffers())
     lines[#lines] = lines[#lines] .. "  " .. (ws:root() or "")
   end
-  iota.project.results_fill(ctx, lines, { on_select = function(sctx, s, line)
+  iota.project.results_fill(ctx, lines, { name = "Workspaces", on_select = function(sctx, s, line)
     local index = tonumber(line:match("^%s*(%d+)"))
     local ws = index and iota.workspace.list()[index]
     if not ws then iota.message("no workspace on this line"); return end

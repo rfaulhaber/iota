@@ -203,11 +203,14 @@ impl TextStore for RopeyStore {
     }
 
     fn is_char_boundary(&self, byte: usize) -> bool {
-        // `byte_to_char` rounds a non-boundary byte down to the char that
-        // contains it; round-tripping back to a byte only matches when `byte`
-        // was itself a boundary.
-        byte <= self.rope.len_bytes()
-            && self.rope.char_to_byte(self.rope.byte_to_char(byte)) == byte
+        // A character never spans two chunks. Asking the one that holds `byte`
+        // takes a single descent, which a caller creating marks by the ten
+        // thousand notices.
+        if byte > self.rope.len_bytes() {
+            return false;
+        }
+        let (chunk, start, _, _) = self.rope.chunk_at_byte(byte);
+        chunk.is_char_boundary(byte - start)
     }
 
     fn chunk_at_byte(&self, byte: usize) -> (&str, usize) {

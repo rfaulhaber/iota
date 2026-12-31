@@ -87,10 +87,11 @@ end
 -- Highlight group → style spec. Like `capture_groups`, this is policy data:
 -- users and packages override entries by assigning into the table. Specs are
 -- `{ fg = "#rrggbb", bg = "#rrggbb", bold = true, italic = true,
--- underline = true, underline_color = "#rrggbb", strikethrough = true }`;
--- `underline` also takes a kind string ("line", "curl", "dotted", "dashed",
--- "double"), with `true` meaning "line". Changes take effect on the next
--- `set-language`.
+-- underline = true, underline_color = "#rrggbb", strikethrough = true,
+-- dim = true, reverse = true }`; `underline` also takes a kind string ("line",
+-- "curl", "dotted", "dashed", "double"), with `true` meaning "line". `reverse`
+-- swaps fg and bg, and `dim` then draws the text halfway to its background.
+-- Changes take effect on the next `set-language`.
 iota.syntax.theme = {
   attribute   = { fg = "#d19a66" },
   comment     = { fg = "#5c6370", italic = true },
@@ -129,6 +130,12 @@ iota.syntax.theme = {
   ["diagnostic.warning"] = { underline = "curl", underline_color = "#e5c07b" },
   ["diagnostic.info"]    = { underline = "curl", underline_color = "#56b6c2" },
   ["diagnostic.hint"]    = { underline = "dotted", underline_color = "#5c6370" },
+  -- Change groups (docs/display.org DV-17): the fill of a changed line and
+  -- the sign beside it. The background stays dark enough to read syntax color
+  -- on, and only the sign takes the foreground.
+  ["diff.added"]   = { fg = "#98c379", bg = "#2c3b2e" },
+  ["diff.removed"] = { fg = "#e06c75", bg = "#43292e" },
+  ["diff.changed"] = { fg = "#e5c07b", bg = "#3b3727" },
   -- Completion panel groups (docs/completion.org §4): resolved by name once
   -- per session open. Backgrounds, so panel rows read as a floating surface
   -- over the buffer; the selected row inverts to the accent, `matched` bolds
@@ -137,14 +144,14 @@ iota.syntax.theme = {
   ["completion.selected"] = { fg = "#282c34", bg = "#61afef" },
   ["completion.matched"]  = { fg = "#61afef", bg = "#3e4452", bold = true },
   ["completion.kind"]     = { fg = "#c678dd", bg = "#3e4452" },
-  ["completion.detail"]   = { fg = "#5c6370", bg = "#3e4452" },
+  ["completion.detail"]   = { fg = "#979fad", bg = "#3e4452" },
   -- Generic panel groups (docs/documentation_and_polish.org DP-12): hover,
   -- signature help, the code-action pick and which-key paint through
   -- these. The engine falls back to the completion group each one shadows
   -- (text→label, selected, detail, key→kind) when a theme leaves them out.
   ["panel.text"]          = { fg = "#abb2bf", bg = "#3e4452" },
   ["panel.selected"]      = { fg = "#282c34", bg = "#61afef" },
-  ["panel.detail"]        = { fg = "#5c6370", bg = "#3e4452" },
+  ["panel.detail"]        = { fg = "#979fad", bg = "#3e4452" },
   ["panel.key"]           = { fg = "#c678dd", bg = "#3e4452" },
 }
 

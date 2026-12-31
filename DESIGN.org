@@ -40,9 +40,7 @@ pub struct Editor {
   metadata (path, encoding, =lossy_load=, modified flag, version counter),
   attached modes, buffer-local settings, marks (§4.3). *Buffers do not own
   cursors.*
-- *View* — a viewport into exactly one buffer plus all per-observation
-  state: the *cursor list* (§3), scroll position, view-local search
-  highlights, soft-wrap state. Views reference buffers by =BufferId= only.
+- *View* — a viewport into exactly one buffer plus all per-observation state: the *cursor list* (§3), view-local search highlights. Views reference buffers by =BufferId= only. Where a window is scrolled to belongs to the client's window on the view (§3.2), and whether lines wrap is a setting of the buffer.
 - *ClientConn* — one protocol connection: its window layout (a tree of
   windows, each displaying a =ViewId=), negotiated protocol version,
   capabilities, and per-client UI state.
@@ -98,12 +96,13 @@ to views.
   selections — like two Emacs windows sharing a buffer, each with its own
   point.
 - *Shared views (mirroring):* a client may attach a window to an existing
-  =ViewId= (explicit request). Both clients then see identical cursors and
-  scroll — tmux-style pairing. Input from either client dispatches against
-  the same view.
+  =ViewId= (explicit request). Both clients then see identical cursors —
+  tmux-style pairing. Input from either client dispatches against the same
+  view. Each window has its own place in the text, so mirrors of different
+  heights all show the caret; a scroll in one takes the others to the same line.
 - Edits are buffer-level: every view of a buffer sees an edit immediately;
   non-acting views' cursors remap via marks.
-- A view's top line is a /scroll anchor/ in the buffer (=iota-core/anchor.rs=), stepped through every change beside the marks: an edit above it in another window, by a language server, a reload or an undo moves its line number and not the text in the window. A line opened at the top line's start shows at the top of the window it was typed in and goes above the top line of any other. Replaced text keeps the top at the same line number within it. A caret an edit elsewhere leaves outside a viewport it was inside of is scrolled back into sight; one that was already outside (a wheel peek) is left there.
+- A window's top line is a /scroll anchor/ in the buffer (=iota-core/anchor.rs=), stepped through every change beside the marks: an edit above it in another window, by a language server, a reload or an undo moves its line number and not the text in the window. A line opened at the top line's start shows at the top of the window it was typed in and goes above the top line of any other. Replaced text keeps the top at the same line number within it. A window follows its caret, wherever an edit elsewhere carries it, until a user scrolls the window; then it stays at its text until the caret moves (=docs/display.org= DV-13).
 - View lifecycle: a view closes with its last window. Its cursor set is
   snapshotted first and kept per path by the session layer, so a window that
   returns to the buffer — or a restored session — gets the cursors back
@@ -259,28 +258,31 @@ in-memory channel in-process. Both standard message kinds are used:
   (clipboard read, confirmation prompts when the client owns the modal UI
   affordance), and attach/detach of views.
 
-** 6.2 Message Catalog (initial)
-Client → Server (notifications unless noted):
-=Hello= (request), =KeyEvent=, =MouseEvent=, =TextInput=, =Resize=,
-=ViewportMoved= (client-driven scroll), =ExecuteCommand=, =AttachView=
-(request), =DetachView=, =ClipboardData= (response), =Goodbye=.
+** 6.2 Message Catalog
+The types are in =crates/iota-protocol/message.rs=.
+
+Client → Server:
+- Requests :: =Hello=, =AttachView=.
+- Notifications :: =Key=, =Mouse=, =TextInput=, =Resize=, =ViewportMoved=, =PanelClick=, =ExecuteCommand=, =DetachView=, =Goodbye=.
+- Responses :: =Clipboard=, =Prompt=, and =Ack= for a request that asks for nothing back.
 
 Server → Client:
-=HelloResult= (response), =ViewDelta=, =StatusUpdate=, =MessageAreaUpdate=,
-=ModeChanged=, =CursorStyle=, =LayoutUpdate=, =DiagnosticsUpdate= (Phase 9),
-=ClipboardRead=/=ClipboardWrite= (requests), =Prompt= (request), =Shutdown=.
+- Notifications :: =ViewDelta=, =ViewSnapshot=, =StyleTable=, =StatusUpdate=, =MessageArea=, =ModeChanged=, =CursorStyle=, =LayoutUpdate=, =ViewInfo=, =PanelUpdate=, =PanelClose=, =Shutdown=.
+- Requests :: =ClipboardRead=, =ClipboardWrite=, =Prompt=.
+- Responses :: =Hello=, =AttachView=.
+
+=ViewportMoved= says where a window is after a turn of the wheel or, in a view that wraps, after the client laid it out. It carries a serial, the first line and how many lines the window shows, whether the user scrolled, and the buffer version and placement it was laid out from, by which the server ignores a layout that is out of date (=docs/display.org= DV-15). =PanelClick= names a row and a column of a view's panel and the serial of the panel that was on screen (DV-12). =ViewInfo= carries a view's path, its name and its hints. Diagnostics have no message of their own: they are painted into the lines (=docs/lsp.org= L-2).
 
 ** 6.3 ViewDelta: Render Granularity
 The single most latency-sensitive message. Design rules, learned from
 Neovim's UI-protocol history:
 
-- Deltas are *per view*, scoped to the client-declared viewport, and
-  *line-based*: a =ViewDelta= carries the buffer version it produces, a
-  scroll operation (shift viewport by N lines) when applicable, a list of
-  =(line_index, styled_spans)= replacements for damaged lines only, and a
-  =truncate= line count when the buffer shrank (the client evicts cached
-  lines at or beyond it — a sparse line cache can't otherwise learn that a
-  tail line disappeared).
+- Deltas are *per view*, scoped to the lines the view was sent, and
+  *line-based*: a =ViewDelta= carries the buffer version it produces, the
+  window's =Place=, a list of
+  =(line_index, styled_spans, hints)= replacements for damaged lines only. The
+  client drops the cached lines at or past =Place.lines= (a sparse line cache
+  can't otherwise learn that a tail line disappeared).
 - Damage is tracked in the core, on the buffer's single mutation path, so
   undo/redo replays damage lines exactly like forward edits. Non-structural
   edits damage the line they touch; a structural edit (the line count
@@ -289,6 +291,8 @@ Neovim's UI-protocol history:
 - Styles are palette indices into a server-pushed style table
   (=StyleTableUpdate=), not inline color values — keeps per-keystroke
   messages small.
+- Anything drawn beyond styled text is a *hint* (=docs/display.org= DV-1): a =LineHint= on a line or panel row (a fill across the width, a sign in the gutter), a =ViewHint= on =ViewInfo= (no line numbers, wrap, cell grid). A client that ignores every hint still shows usable text. Hints are lists of enum arms, so a later one is additive on the wire. A line with none costs one byte for the empty list.
+- =Place= says where the window is: its top line, how many times the server has moved it, whether it must show the caret, the highest =ViewportMoved= serial handled, and how many lines the buffer has. A bare line number cannot tell a scroll from text inserted above, the serial tells a client that its own scroll has been answered, and the line count tells it where the text ends, of which it holds only a part. That part is the lines in the window, and for a view that wraps one window height more above them and one below, because only the client knows how many lines fit. Every render carries it, and a window whose report changed nothing renders again to carry the acknowledgment.
 - Cursor positions ride in the same =ViewDelta= (atomic with the content they
   refer to — no cursor/content tearing).
 - The protocol uses logical lines and char-scalar columns: a column counts
@@ -303,10 +307,11 @@ Neovim's UI-protocol history:
   discrete viewport states (GU-2, =docs/gui.org=), so no fractional scroll
   offset exists in the view model — pixel geometry is per-client (two
   mirrors at different fonts disagree on it) and stays on the client side
-  of the boundary.
+  of the boundary. A click likewise names a line and a column, since only the
+  client knows which line it drew on a row.
 - Full-view snapshots exist (=ViewSnapshot=) for attach, resize, and recovery
-  after a client reports a damage gap. The skeleton server also snapshots on
-  scroll (a =scroll=-carrying delta is a later optimization) and otherwise
+  after a client reports a damage gap. The server also snapshots on
+  scroll and otherwise
   sends exactly one delta per handled input — possibly line-less, carrying
   only cursors — so "one render message per input" stays the client's
   deterministic sync point.

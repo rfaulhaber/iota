@@ -129,14 +129,20 @@ local function touch_session()
   if iota.session then iota.session.__touch() end
 end
 
--- Recompute `client`'s fractional layout and hand it to the server (G3-3).
+-- Recompute `client`'s fractional layout and hand it to the server (G3-3). Used
+-- by itself for windows whose buffer closes, which does not make their client the
+-- one laid out most recently.
+local function send_layout(client, t)
+  iota.window.__emit(client, t.focus.view, layout_windows(t.root, 0, 0, 1, 1, {}))
+end
+
 -- Called after every mutation; the server diffs visibility, closes orphaned
 -- views, and paints.
 local function emit_tree(client, t)
   layout_sequence = layout_sequence + 1
   laid_out[client] = layout_sequence
   touch_session()
-  iota.window.__emit(client, t.focus.view, layout_windows(t.root, 0, 0, 1, 1, {}))
+  send_layout(client, t)
 end
 
 local function emit(ctx, t)
@@ -317,25 +323,19 @@ function iota.window.focus_view(ctx, view_id)
   return false
 end
 
--- Close the focused window, refocusing a neighbour. A sole window is a no-op
--- with a message (there is nothing to fall back to). Lua never closes the view
--- itself (G3-4): dropping it from the layout is the whole of the close — the
--- server reaps the now-invisible view.
-function iota.window.close(ctx)
-  local t = tree_for(ctx)
-  local leaves = collect_leaves(t.root)
-  if #leaves <= 1 then
-    iota.message("cannot close the last window")
-    return
+-- Take `leaf`, one of several, out of the tree. A neighbour gets the focus if
+-- `leaf` had it.
+local function drop_leaf(t, leaf)
+  if leaf == t.focus then
+    local leaves = collect_leaves(t.root)
+    local i = 1
+    for j, other in ipairs(leaves) do
+      if other == leaf then i = j break end
+    end
+    t.focus = leaves[i - 1] or leaves[i + 1]
   end
-  local i = 1
-  for j, leaf in ipairs(leaves) do
-    if leaf == t.focus then i = j break end
-  end
-  local neighbour = leaves[i - 1] or leaves[i + 1]
-  remember_position(t.focus.view)
 
-  local parent, idx = find_parent(t.root, t.focus)
+  local parent, idx = find_parent(t.root, leaf)
   table.remove(parent.children, idx)
   if parent.weights then table.remove(parent.weights, idx) end
   -- The dropped weight simply leaves the sum: survivors renormalize, so the
@@ -349,7 +349,20 @@ function iota.window.close(ctx)
     local grand, gidx = find_parent(t.root, parent)
     if grand then grand.children[gidx] = only else t.root = only end
   end
-  t.focus = neighbour
+end
+
+-- Close the focused window, refocusing a neighbour. A sole window is a no-op
+-- with a message (there is nothing to fall back to). Lua never closes the view
+-- itself (G3-4): dropping it from the layout is the whole of the close — the
+-- server reaps the now-invisible view.
+function iota.window.close(ctx)
+  local t = tree_for(ctx)
+  if t.root == t.focus then
+    iota.message("cannot close the last window")
+    return
+  end
+  remember_position(t.focus.view)
+  drop_leaf(t, t.focus)
   emit(ctx, t)
 end
 
@@ -615,7 +628,9 @@ end
 -- Click-to-caret (G4-4). The server resolves the wire `view` from the mouse
 -- event and feeds this through the ordinary command seam, so `ctx.view` IS
 -- the clicked view (not necessarily the tree's current focus) and the usual
--- fresh-coroutine/undo-boundary/render machinery applies for free.
+-- fresh-coroutine/undo-boundary/render machinery applies for free. `ctx.args`
+-- is the clicked buffer line and character column, both 0-based; which line
+-- a window row shows is the client's to know.
 --
 -- Focus follows the click, but only when it actually changes a window: a
 -- click in the already-focused window must not emit a layout (no layout
@@ -623,7 +638,7 @@ end
 -- clicked view outside the tree entirely (e.g. a mirrored view no window
 -- here shows) skips the focus step but still places the caret.
 function iota.window.mouse_click(ctx)
-  local row, col = tonumber(ctx.args and ctx.args[1]) or 0, tonumber(ctx.args and ctx.args[2]) or 0
+  local line, col = tonumber(ctx.args and ctx.args[1]) or 0, tonumber(ctx.args and ctx.args[2]) or 0
 
   local t = tree_for(ctx)
   local clicked
@@ -640,12 +655,10 @@ function iota.window.mouse_click(ctx)
     emit(ctx, t)
   end
 
-  -- The viewport's top_line is the server-authoritative scroll (G1-2), not a
-  -- client-cached guess — row is relative to it. position_to_offset (G4-5)
-  -- clamps rather than raising, since a click is a gesture at wherever the
-  -- user aimed. set_selections both breaks undo coalescing and normalizes.
-  local vp = ctx.view:viewport()
-  local off = ctx.buffer:position_to_offset(vp.top_line + row, col)
+  -- position_to_offset (G4-5) clamps rather than raising, since a click is a
+  -- gesture at wherever the user aimed. set_selections both breaks undo
+  -- coalescing and normalizes.
+  local off = ctx.buffer:position_to_offset(line, col)
   ctx.view:set_selections({ { anchor = off, head = off } })
 end
 
@@ -721,9 +734,10 @@ function iota.buffer.is_transient(buf)
   return false
 end
 
--- A buffer's display name: its path, or `[No Name]`.
+-- What to call a buffer when talking about it: the name it was given, its
+-- path, or `[No Name]`. Not a path to open: that is `buf:file_path()`.
 function iota.buffer.name(buf)
-  return buf:file_path() or "[No Name]"
+  return buf:name() or buf:file_path() or "[No Name]"
 end
 
 local function resolve(path)
@@ -927,26 +941,70 @@ function iota.buffer.list()
   return out
 end
 
--- Resolve `what` — a 1-based index, an exact name, or a unique substring of
--- a name — to an open buffer; `nil, message` otherwise.
+-- The buffers in `entries` that `test(name, path)` accepts, each tried with
+-- both of what it may be called.
+local function called(entries, test)
+  local hits = {}
+  for _, e in ipairs(entries) do
+    local path = e.buffer:file_path()
+    if test(e.name) or (path and test(path)) then hits[#hits + 1] = e.buffer end
+  end
+  return hits
+end
+
+local function trimmed(text) return text:match("^%s*(.-)%s*$") end
+
+-- The buffers whose whole name or path is `text`. Blanks around either do not
+-- tell two apart, since a command line drops the ones typed.
+local function named(entries, text)
+  local want = trimmed(text)
+  return called(entries, function(name) return trimmed(name) == want end)
+end
+
+-- The buffers with `text` in their name or path.
+local function containing(entries, text)
+  return called(entries, function(name) return name:find(text, 1, true) ~= nil end)
+end
+
+local function ambiguous(what)
+  return nil, "more than one buffer matches " .. tostring(what)
+end
+
+-- Resolve `what` to an open buffer; `nil, message` otherwise. A buffer handle
+-- or a number is that buffer. Text is a 1-based index, a name or a path, and
+-- only when no buffer is called that, a part of one buffer's name or path.
+-- Text that fits several buffers is refused rather than guessed at. A results
+-- buffer is found by all of its name only: the name repeats what the user
+-- asked about, and the buffer outlives its window, so a part of it would come
+-- between the user and the file they mean.
 function iota.buffer.resolve(what)
+  if type(what) == "userdata" then
+    if is_open(what) then return what end
+    return nil, "the buffer was closed"
+  end
   local entries = iota.buffer.list()
-  local n = tonumber(what)
-  if n then
-    local e = entries[n]
+  if type(what) == "number" then
+    local e = entries[what]
     if e then return e.buffer end
     return nil, "no buffer " .. tostring(what)
   end
-  for _, e in ipairs(entries) do
-    if e.name == what then return e.buffer end
+  local index = tonumber(what:match("^%s*(%d+)%s*$") or "")
+  local hits = named(entries, what)
+  local indexed = index and entries[index]
+  if indexed and not (#hits == 1 and hits[1]:id() == indexed.buffer:id()) then
+    hits[#hits + 1] = indexed.buffer
   end
-  local hits = {}
-  for _, e in ipairs(entries) do
-    if e.name:find(what, 1, true) then hits[#hits + 1] = e end
+  if #hits == 0 and index then return nil, "no buffer " .. what end
+  if #hits == 0 then
+    local lasting = {}
+    for _, e in ipairs(entries) do
+      if not iota.buffer.is_transient(e.buffer) then lasting[#lasting + 1] = e end
+    end
+    hits = containing(lasting, what)
   end
-  if #hits == 1 then return hits[1].buffer end
-  if #hits == 0 then return nil, "no buffer matches " .. tostring(what) end
-  return nil, "more than one buffer matches " .. tostring(what)
+  if #hits == 0 then return nil, "no buffer matches " .. what end
+  if #hits > 1 then return ambiguous(what) end
+  return hits[1]
 end
 
 -- The buffer after/before `buf` in editor order, wrapping.
@@ -961,6 +1019,45 @@ local function neighbour(buf, step)
   return all[1]
 end
 
+-- Whether `leaf` shows the buffer with `id`. A departed client's tree outlives
+-- its views until `client-detach` prunes it, so a view that raises shows nothing.
+local function shows(leaf, id)
+  local alive, shown = pcall(function() return leaf.view:buffer():id() end)
+  return alive and shown == id
+end
+
+-- For the windows that show `buf`, which is about to close: a function from the
+-- view of one to the view it goes on with, on the window's alternate buffer,
+-- else the next open one, else a fresh scratch buffer. `replaced` (view id ->
+-- view) holds the answers, so clients that mirror one view go on mirroring the
+-- one that replaces it.
+local function successors(buf, replaced)
+  local id = buf:id()
+  local scratch
+  local function target_for(view)
+    local alt = alternate[view:id()]
+    if is_open(alt) and alt:id() ~= id then return alt end
+    local next_buf = neighbour(buf, 1)
+    if next_buf and next_buf:id() ~= id then return next_buf end
+    if not scratch then
+      scratch = iota.create_buffer("", { workspace = iota.workspace.of(buf) })
+    end
+    return scratch
+  end
+  return function(old)
+    local view = replaced[old:id()]
+    if not view then
+      local target = target_for(old)
+      remember_position(old)
+      view = iota.open_view(target)
+      view:set_state(old:state())
+      restore_position(view, target)
+      replaced[old:id()] = view
+    end
+    return view
+  end
+end
+
 -- Close `buf` (item 79's `kill-buffer`): every window in every client that
 -- shows it first switches to that window's alternate, else the next open
 -- buffer, else a fresh scratch buffer — a window never shows a dead view.
@@ -971,47 +1068,67 @@ function iota.buffer.kill(ctx, buf, force)
     return nil, "E89: No write since last change for buffer " .. iota.buffer.name(buf)
   end
   local id = buf:id()
-  local fallback
-  local function fallback_for(view)
-    local alt = alternate[view:id()]
-    if is_open(alt) and alt:id() ~= id then return alt end
-    local next_buf = neighbour(buf, 1)
-    if next_buf and next_buf:id() ~= id then return next_buf end
-    if not fallback then
-      fallback = iota.create_buffer("", { workspace = iota.workspace.of(buf) })
-    end
-    return fallback
-  end
-  -- Clients that mirror one view go on mirroring the one that replaces it.
-  local replaced = {}
+  local successor = successors(buf, {})
   for client, t in pairs(trees) do
     local changed = false
     for _, leaf in ipairs(collect_leaves(t.root)) do
-      -- A departed client's tree outlives its views until `client-detach`
-      -- prunes it: a leaf whose view raises is left alone rather than taking
-      -- the kill down with it.
-      local alive, shown = pcall(function() return leaf.view:buffer():id() end)
-      if alive and shown == id then
-        local old = leaf.view
-        local view = replaced[old:id()]
-        if not view then
-          local target = fallback_for(old)
-          remember_position(old)
-          view = iota.open_view(target)
-          view:set_state(old:state())
-          restore_position(view, target)
-          replaced[old:id()] = view
-        end
-        leaf.view = view
+      if shows(leaf, id) then
+        leaf.view = successor(leaf.view)
         changed = true
       end
     end
-    if changed then
-      -- Not `emit_tree`: a kill re-lays-out every client that showed the
-      -- buffer, which says nothing about which was laid out most recently.
-      iota.window.__emit(client, t.focus.view, layout_windows(t.root, 0, 0, 1, 1, {}))
-    end
+    if changed then send_layout(client, t) end
   end
+  touch_session()
+  buf:close()
+  return true
+end
+
+-- `Buffer:close` calls this while `buf` is still open. After a `kill` no window
+-- shows it. A script can close any buffer, though, and a client whose window
+-- lost its view could do nothing more, not even quit. A split gives such a
+-- window's space to the rest of it, and a window that is alone goes on to
+-- another buffer.
+function iota.window.__closing(buf)
+  local id = buf:id()
+  local replaced = {}
+  local successor = successors(buf, replaced)
+  local clients, alone = {}, {}
+  for client in pairs(trees) do clients[#clients + 1] = client end
+  table.sort(clients)
+  for _, client in ipairs(clients) do
+    local t = trees[client]
+    local dropped = {}
+    local function drop(leaf)
+      remember_position(leaf.view)
+      dropped[#dropped + 1] = leaf.view
+      drop_leaf(t, leaf)
+    end
+    -- The focused window comes last: it stays if they all show the buffer.
+    for _, leaf in ipairs(collect_leaves(t.root)) do
+      if leaf ~= t.focus and shows(leaf, id) then drop(leaf) end
+    end
+    if shows(t.focus, id) then
+      if t.root ~= t.focus then
+        drop(t.focus)
+      elseif #dropped > 0 then
+        t.focus.view = successor(t.focus.view)
+      else
+        alone[#alone + 1] = client
+      end
+    end
+    for _, view in ipairs(dropped) do replaced[view:id()] = t.focus.view end
+    if #dropped > 0 then send_layout(client, t) end
+  end
+  -- After the splits, so that a client mirroring a window of one goes where the
+  -- split's client looks.
+  for _, client in ipairs(alone) do
+    local t = trees[client]
+    t.focus.view = successor(t.focus.view)
+    send_layout(client, t)
+  end
+  if next(replaced) then touch_session() end
+
   -- The buffer's marks die with it, so a file's cursors leave as offsets the
   -- session keeps by path: reopening the file starts from them.
   local held = last_pos[id]
@@ -1021,9 +1138,6 @@ function iota.buffer.kill(ctx, buf, force)
     free_held(held)
     if rows and path and iota.session then iota.session.positions.record_cursors(path, rows) end
   end
-  touch_session()
-  buf:close()
-  return true
 end
 
 -- ── Commands ────────────────────────────────────────────────────────────────
@@ -1042,7 +1156,7 @@ end, {
     { "name", type = "buffer", prompt = "Buffer: ",
       default = function(ctx)
         local alt = iota.buffer.alternate_of(ctx)
-        return alt and iota.buffer.name(alt) or nil
+        if alt then return iota.buffer.name(alt), alt end
       end },
   },
 })
@@ -1066,15 +1180,26 @@ iota.command.define("buffer-prev", function(ctx)
   if prev_buf then iota.buffer.show(ctx, prev_buf); iota.status(iota.buffer.name(prev_buf)) end
 end, { desc = "Show the previous buffer" })
 
--- `kill-buffer [name] [!]`: both parameters are declared for the signature
--- only — nothing is prompted, the focused buffer being what closes when no
--- name is given, and vim's `:bd!` passes `!` in the name's place.
+-- `kill-buffer [name] [!]`: nothing is prompted, the focused buffer being what
+-- closes when no name is given, and vim's `:bd!` passes `!` in the name's
+-- place.
 iota.command.define("kill-buffer", function(ctx, what, bang)
   local buf, err
   if what == nil or what == "!" then
     buf = tree_for(ctx).focus.view:buffer()
   else
     buf, err = iota.buffer.resolve(what)
+    -- `git !` may also be a name, or a part of one. If another buffer is
+    -- called that, the line reads two ways. If the one found has it, none of
+    -- the text asks to discard changes.
+    if buf and bang == "!" and type(what) == "string" then
+      local text = trimmed(what) .. " !"
+      local found = { { name = iota.buffer.name(buf), buffer = buf } }
+      if #containing(found, text) > 0 then bang = nil end
+      if #named(iota.buffer.list(), text) > #named(found, text) then
+        buf, err = ambiguous(what)
+      end
+    end
     if not buf then iota.message(err); return end
   end
   local force = what == "!" or bang == "!"
@@ -1086,19 +1211,24 @@ end, {
   desc = "Close a buffer, its windows showing another",
   params = {
     { "name", type = "buffer", optional = true },
-    { "force", optional = true },
+    { "force", type = "choice", choices = { "!" }, optional = true },
   },
 })
 
 -- `list-buffers`: one row per buffer in the results window — index, a `+`
 -- for unsaved changes, name; `<cr>` shows that buffer in the window the list
--- came from.
+-- came from. The buffer that the list is about to fill has no row.
 iota.command.define("list-buffers", function(ctx)
+  local results = iota.project.__results_buffer(ctx)
   local lines = {}
   for _, e in ipairs(iota.buffer.list()) do
-    lines[#lines + 1] = string.format("%3d %s %s", e.index, e.modified and "+" or " ", e.name)
+    if not (results and results:id() == e.buffer:id()) then
+      -- A given name may hold a newline, and `<cr>` reads the index off its row.
+      local name = e.name:gsub("%c", " ")
+      lines[#lines + 1] = string.format("%3d %s %s", e.index, e.modified and "+" or " ", name)
+    end
   end
-  iota.project.results_fill(ctx, lines, { on_select = function(sctx, s, line)
+  iota.project.results_fill(ctx, lines, { name = "Buffers", on_select = function(sctx, s, line)
     local index = tonumber(line:match("^%s*(%d+)"))
     local buf = index and iota.buffer.list()[index] and iota.buffer.list()[index].buffer
     if not buf then iota.message("no buffer on this line"); return end

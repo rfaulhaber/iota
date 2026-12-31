@@ -149,6 +149,5 @@ so redirect them: =iota 2> iota.log=.
 Linux and macOS are supported and daily-driven. Windows builds and
 passes the full test suite in CI; it is tested in CI, not daily-driven.
 The terminal client is the editor; =iota --gui= opens the experimental
-GUI client, the same editor in a window without the completion, help
-and which-key panels, which is outside the 1.0 promise and whose flags
-may change.
+GUI client, the same editor in a window, which is outside the 1.0
+promise and whose flags may change.

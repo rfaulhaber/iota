@@ -2,6 +2,9 @@
 //! transport against the real server, headlessly (decision #17).
 #![allow(clippy::unwrap_used)]
 
+use std::cell::RefCell;
+use std::io;
+use std::rc::Rc;
 use std::thread;
 
 use iota_client::Client;
@@ -73,4 +76,61 @@ fn newline_then_edit_spans_two_lines() {
 
     client.goodbye().unwrap();
     server.join().unwrap().unwrap();
+}
+
+/// The output of a debug client, kept for a look at it afterwards.
+#[derive(Clone, Default)]
+struct Printed(Rc<RefCell<Vec<u8>>>);
+
+impl io::Write for Printed {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.borrow_mut().write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Detaching puts the client's own view in front of it alone, also when that
+/// was half of the split it leaves.
+#[test]
+fn a_debug_client_that_detaches_from_a_split_prints_its_whole_window() {
+    let (client_transport, server_transport) = in_process();
+    let server = thread::spawn(move || {
+        let server = Server::new().unwrap();
+        server
+            .load_config(
+                r#"iota.command.define("fill", function(ctx)
+                     ctx.view:buffer():insert(0, ("text\n"):rep(200))
+                     ctx.view:set_selections({ { anchor = 0, head = 0 } })
+                   end)"#,
+            )
+            .unwrap();
+        server.run(server_transport)
+    });
+
+    let mut client = Client::connect(client_transport, "test").unwrap();
+    let script = format!(
+        ":cmd fill\n:cmd split\n:detach\n{}:q\n",
+        ":down\n".repeat(15)
+    );
+    let printed = Printed::default();
+    iota_debug_client::run(&mut client, io::Cursor::new(script), printed.clone()).unwrap();
+    server.join().unwrap().unwrap();
+
+    let printed = String::from_utf8(printed.0.borrow().clone()).unwrap();
+    // How many lines each print shows, and whether the caret's is among them.
+    let frames: Vec<(usize, bool)> = printed
+        .split("── iota")
+        .skip(1)
+        .map(|frame| {
+            let lines = || frame.lines().filter(|line| line.contains('│'));
+            (lines().count(), lines().any(|line| line.starts_with('>')))
+        })
+        .collect();
+    assert_eq!((frames[1], frames[2]), ((24, true), (11, true)));
+    // A split sends two renders, and the second can still be in the queue when
+    // the detach waits for its own, so the frame it prints is left out.
+    assert_eq!(frames[4..], [(24, true); 16]);
 }

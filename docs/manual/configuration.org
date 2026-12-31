@@ -71,6 +71,8 @@ globally. A /Default/ in braces is a Lua table literal.
 | =completion.max_height=     | integer            | =10=                                | buffer    | Completion panel page height, in rows.                                                                            |
 | =completion.max_width=      | integer            | =60=                                | buffer    | Completion panel width cap, in cells.                                                                             |
 | =completion.path_hidden=    | boolean            | =false=                             | buffer    | Offer dotfiles in path completion.                                                                                |
+| =display.line_numbers=      | boolean            | =true=                              | buffer    | Show line numbers beside the text; signs keep their place without them                                            |
+| =display.wrap=              | boolean            | =false=                             | buffer    | Break a line wider than the window into rows instead of scrolling sideways                                        |
 | =file.autoread=             | boolean            | =true=                              | buffer    | Reload a buffer without unsaved changes when its file changes on disk                                             |
 | =indent.use_tabs=           | boolean            | =false=                             | buffer    | indent with one tab per level instead of indent_width spaces                                                      |
 | =indent_width=              | integer            | =nil=                               | buffer    | spaces per indent level; overrides the language default                                                           |
@@ -166,6 +168,17 @@ iota.mode.define("markdown", {
 
 Redefining a shipped mode replaces it, keymap and hooks included; a
 new mode with its own name and the same =activate= sits beside it.
+That is the way to add to what a shipped mode does. This one breaks the long lines of Markdown files into rows at the window's edge, and leaves the bundled =markdown= mode with its highlighting alone:
+
+#+begin_src lua
+iota.mode.define("wrapped-prose", {
+  category = "language",
+  activate = { extensions = { "md", "markdown" } },
+  settings = { ["display.wrap"] = true },
+})
+#+end_src
+
+=set-option display.wrap true= does the same for the current buffer only.
 
 * Hooks
 A hook event carries a payload table whose fields are listed below;

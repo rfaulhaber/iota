@@ -79,6 +79,7 @@ tree-sitter-md = "0.5"
 tree-sitter-toml-ng = "0.7"
 tree-sitter-json = "0.24"
 unicode-segmentation = "1.13"
+unicode-width = "0.2"
 wgpu = "30.0"
 winit = "0.30.13"
 

@@ -61,9 +61,9 @@ local function origin_ctx(ctx, session)
   return ctx
 end
 
--- Fill the results window with `lines`, and route `<cr>` through `rows`:
--- line text → `{ kind, name }`, resolved in the origin window.
-local function show(ctx, lines, rows)
+-- Fill the results window, called `name`, with `lines`, and route `<cr>`
+-- through `rows`: line text → `{ kind, name }`, resolved in the origin window.
+local function show(ctx, name, lines, rows)
   local select = rows and function(sctx, session, line)
     -- The row handler gets the buffer line, newline and all.
     local row = rows[(line:gsub("\n$", ""))]
@@ -73,7 +73,7 @@ local function show(ctx, lines, rows)
     end
     iota.help.__select(origin_ctx(sctx, session), row)
   end
-  return iota.project.results_fill(ctx, lines, { on_select = select })
+  return iota.project.results_fill(ctx, lines, { name = name, on_select = select })
 end
 
 -- A binding's description: its own, else its command's (the K-3 rule).
@@ -199,7 +199,7 @@ iota.command.define("describe-command", function(ctx, name)
     iota.message("unknown command: " .. tostring(name))
     return
   end
-  show(ctx, lines, rows)
+  show(ctx, "Command: " .. name, lines, rows)
   iota.status(name)
 end, {
   desc = "Describe a command: what it does, where it comes from, the keys that run it",
@@ -302,7 +302,7 @@ iota.command.define("describe-mode", function(ctx, name)
     end
     for _, n in ipairs(active) do mode_lines(n, lines, rows) end
   end
-  show(ctx, lines, rows)
+  show(ctx, name and "Mode: " .. name or "Active modes", lines, rows)
   iota.status(name or (#lines .. " lines"))
 end, {
   desc = "Describe the modes active on this buffer, or one mode by name",
@@ -324,7 +324,7 @@ iota.command.define("list-modes", function(ctx)
     iota.message("no modes are defined")
     return
   end
-  show(ctx, lines, rows)
+  show(ctx, "Modes", lines, rows)
   iota.status(#lines .. (#lines == 1 and " mode" or " modes") .. " (* active here)")
 end, { desc = "List the modes; <cr> describes one" })
 
@@ -353,7 +353,7 @@ iota.command.define("list-hooks", function(ctx)
     lines[#lines + 1] = line
     rows[line] = { kind = "hook", name = name }
   end
-  show(ctx, lines, rows)
+  show(ctx, "Hooks", lines, rows)
   iota.status(#lines .. (#lines == 1 and " hook" or " hooks"))
 end, { desc = "List the hook events, their payloads and handler counts" })
 
@@ -384,7 +384,7 @@ iota.command.define("list-bindings", function(ctx)
     iota.message("no key is bound in this view")
     return
   end
-  show(ctx, lines, rows)
+  show(ctx, "Bindings", lines, rows)
   iota.status(count .. (count == 1 and " binding" or " bindings") .. " in state " .. tostring(ctx.view:state()))
 end, { desc = "List every key reachable in this view, by origin; <cr> explains one" })
 
@@ -534,7 +534,7 @@ iota.command.define("help", function(ctx, query)
   if query ~= nil and #words == 0 then words[1] = query end
   if #words == 0 then
     local lines, rows = index(ctx)
-    show(ctx, lines, rows)
+    show(ctx, "Help", lines, rows)
     iota.status("help: <cr> on a row opens it, q closes")
     return
   end
@@ -544,7 +544,7 @@ iota.command.define("help", function(ctx, query)
     iota.message("help: nothing matches " .. q)
     return
   end
-  show(ctx, lines, rows)
+  show(ctx, "Help: " .. q, lines, rows)
   iota.status(found .. (found == 1 and " match for " or " matches for ") .. q)
 end, {
   desc = "Open the help index, or search help for a word",

@@ -282,9 +282,12 @@ local function paragraph_backward(buf, head, count)
   return buf:line_to_byte(line), false
 end
 
--- Pages: the view's height (a closure over `ctx.view`, the vim page seam).
-local function page(view, down)
-  return function(buf, head, count)
+-- Pages: the view's height (a closure over `ctx.view`, the vim page seam), less
+-- two lines to read on from. Where lines wrap, the shared motion turns the page,
+-- and the line that is on both is what there is to read on from.
+local function page(ctx, down)
+  local view = ctx.view
+  return iota.op.page_motion(ctx, down) or function(buf, head, count)
     local height = math.max(view:viewport().height - 2, 1)
     return vertical(down)(buf, head, height * count)
   end
@@ -734,8 +737,8 @@ local keymaps = {
   ["M->"]       = motion("end-of-buffer", buffer_end, { desc = "Move to the end of the buffer" }),
   ["M-{"]       = motion("backward-paragraph", paragraph_backward, { desc = "Move back a paragraph" }),
   ["M-}"]       = motion("forward-paragraph", paragraph_forward, { desc = "Move forward a paragraph" }),
-  ["C-v"]       = motion("scroll-up-command", function(ctx) return page(ctx.view, true) end, { factory = true, desc = "Move down a page" }),
-  ["M-v"]       = motion("scroll-down-command", function(ctx) return page(ctx.view, false) end, { factory = true, desc = "Move up a page" }),
+  ["C-v"]       = motion("scroll-up-command", function(ctx) return page(ctx, true) end, { factory = true, desc = "Move down a page" }),
+  ["M-v"]       = motion("scroll-down-command", function(ctx) return page(ctx, false) end, { factory = true, desc = "Move up a page" }),
   ["<left>"]    = motion("left-char", char_left, { desc = "Move left a character" }),
   ["<right>"]   = motion("right-char", char_right, { desc = "Move right a character" }),
   ["<up>"]      = motion("previous-line", vertical(false)),

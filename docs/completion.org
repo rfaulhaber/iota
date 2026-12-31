@@ -657,7 +657,7 @@ Deviations and named gaps:
   splits on the same predicate — =naïve= is offered whole./
 - *The GUI ignores panels* (cache-level support only via
   =iota-client=); TUI and debug client render them, per the CS-1
-  proof line.
+  proof line. /Superseded 2026-12-31: the GUI draws them, by the TUI's placement rules (=docs/display.org= DV-11)./
 - Base binds =C-n=/=C-p= as trigger-or-cycle commands
   (=completion-next=/=completion-prev=); cua leaves all four popup
   keys to fall through, so the layer works under the default config

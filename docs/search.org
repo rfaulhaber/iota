@@ -466,7 +466,7 @@ the job token, and a =clear=-style sweep drops orphaned accumulators
 userdata (results are snapshots by design, so there is nothing to go
 stale — =E_STALE= doesn't apply).
 
-*Results UX.* A =*search*= scratch buffer in a =search-results= mode
+*Results UX.* A scratch buffer named =Search results=, in a =search-results= mode
 (the E-slice mode framework): one =path:line:col: text= line per entry,
 =<cr>= jumps — parse the line, =iota.io.edit= (the AL-2 async open), move
 cursor, follow-caret reveals. Neutral grep-buffer shape; packages restyle

@@ -112,7 +112,9 @@ impl UserData for WorkspaceHandle {
             let mut editor = lua.app_data_mut::<Editor>().ok_or_else(editor_missing)?;
             editor
                 .move_buffer(buffer.id(), this.id)
-                .map_err(mlua::Error::external)
+                .map_err(mlua::Error::external)?;
+            crate::display::touch(lua);
+            Ok(())
         });
 
         // Remove the workspace. Refused as `nil, err` while it has buffers

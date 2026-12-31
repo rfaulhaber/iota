@@ -457,6 +457,7 @@ with =~= past-EOF markers, and messages that clear themselves.
   a fixed dim style; a toggle awaits settings-on-the-wire. Cursor math and
   click mapping both offset by the same =gutter_width= function. A window
   too narrow for the gutter plus one text cell drops the gutter entirely.
+  /Superseded 2026-12-31 (=docs/display.org= DV-6, DV-7, DV-9): the setting =display.line_numbers= takes the numbers and the =~= away and leaves the last column, which shows signs. A buffer in a cell grid has no gutter./
 
 - *G4-4 (click-to-caret routes through the command seam as a neutral
   command).* =MouseEvent= gains a =view: ViewId= field (protocol change,
@@ -482,6 +483,7 @@ with =~= past-EOF markers, and messages that clear themselves.
   normalizes). A clicked view absent from the tree (e.g. a mirror) skips
   the focus step but still moves the caret. Click = collapse to a single
   caret; ctrl-click-adds-a-cursor and drag selections are deferred.
+  /Superseded 2026-12-31 (=docs/display.org= DV-2): a mouse event names a line of the buffer, and =mouse-click= takes ={line, col}= and adds no =top_line=, because only the client knows which line it drew on a row./
 
 - *G4-5 (=buffer:position_to_offset(line, col)= — the clamping
   conversion).* The existing =line_col_to_byte= takes a /byte/ column and
@@ -619,7 +621,7 @@ idle frames, =C-w q= collapsing to the full drawable height, =:q= exit 0.
 ** Deferred (G-4 gaps)
 Drag selections and ctrl-click cursor addition; middle-click paste;
 status-row clicks (focus or resize); a line-number toggle/relative
-numbers (wants settings on the wire); tab-width handling in display
+numbers (wants settings on the wire — the toggle landed 2026-12-30, slice DS-4); tab-width handling in display
 columns (tabs render as ratatui gives them, pre-existing — landed
 2026-10-15, Phase 12 RS-4); grapheme-exact
 columns in core (scalar approximation stands); prompt history/completion;
@@ -780,7 +782,9 @@ and gives both packages page motions.
   viewport back on the very next render — including the mirror broadcast —
   before the user saw anything. Paradigm-neutral, package-free. A
   =scrolloff= margin is policy and waits for a settings read on the render
-  path (deferred, noted); margin 0 for now.
+  path (deferred, noted); margin 0 for now. /Superseded 2026-12-30
+  (=docs/display.org= DV-13): each window has its own place, and follows the
+  caret from when the caret moves until the user scrolls./
 
 - *G1-2 (the view carries its viewport height).* Page motions and the
   clamp need a height, and the view is the shared unit (mirrors at
@@ -790,7 +794,9 @@ and gives both packages page motions.
   render in place of the per-connection height. Lua reads
   =view:viewport()= → ={ top_line, height }= — enough for any package to
   build paging policy; no Lua setter (scroll intent flows through motions
-  or =ViewportMoved=).
+  or =ViewportMoved=). /Superseded 2026-12-30 (=docs/display.org= DV-16):
+  mirrors no longer share a height, and =view:viewport()= answers for the client
+  whose input is running./
 
 - *G1-3 (page motions are package policy over the motion-closure seam).*
   vim: =C-f=/=C-b= move the caret a full page (count = pages), =C-d=/=C-u=

@@ -11,6 +11,7 @@ use crate::edit::{AppliedEdits, ByteRange, Edit, EditOp};
 use crate::encoding::Encoding;
 use crate::error::{Error, Result};
 use crate::io::FileIdentity;
+use crate::line_anchor::{LineAnchorId, LineAnchors};
 use crate::mark::{Bias, MarkId, MarkStore};
 use crate::search::{MATCH_CAP, Matches, SearchQuery, SearchSpec};
 use crate::syntax::{EditPoint, SyntaxDrain, SyntaxEdit, SyntaxLog};
@@ -67,6 +68,8 @@ pub struct Buffer {
     /// The top lines of the views on this buffer, stepped through every
     /// change beside the marks.
     scroll_anchors: ScrollAnchors,
+    /// Lines that something is attached to, stepped in the same way.
+    line_anchors: LineAnchors,
     /// Tree-structured edit history (§7). [`apply`](Buffer::apply) records into
     /// its pending group; callers form undo steps via
     /// [`commit_undo`](Buffer::commit_undo) (the [`Editor`](crate::editor::Editor)
@@ -84,6 +87,10 @@ pub struct Buffer {
     /// [`take_syntax_edits`](Buffer::take_syntax_edits).
     syntax_edits: SyntaxLog,
     file_path: Option<Utf8PathBuf>,
+    /// What to call the buffer when its path does not say it. Never empty.
+    display_name: Option<String>,
+    /// Whether its text is laid out in cells, like a terminal's screen.
+    cell_grid: bool,
     modified: bool,
     /// The encoding the buffer saves in, and whether its text was loaded from
     /// a file holding invalid byte sequences for it. Save is refused while it
@@ -104,11 +111,14 @@ impl Default for Buffer {
             version: 0,
             marks: MarkStore::new(),
             scroll_anchors: ScrollAnchors::default(),
+            line_anchors: LineAnchors::default(),
             undo: UndoTree::new(),
             undo_pending_at: None,
             damage: Damage::default(),
             syntax_edits: SyntaxLog::default(),
             file_path: None,
+            display_name: None,
+            cell_grid: false,
             modified: false,
             provenance: Provenance {
                 encoding: Encoding::default(),
@@ -127,11 +137,14 @@ impl From<&str> for Buffer {
             version: 0,
             marks: MarkStore::new(),
             scroll_anchors: ScrollAnchors::default(),
+            line_anchors: LineAnchors::default(),
             undo: UndoTree::new(),
             undo_pending_at: None,
             damage: Damage::default(),
             syntax_edits: SyntaxLog::default(),
             file_path: None,
+            display_name: None,
+            cell_grid: false,
             modified: false,
             provenance: Provenance {
                 encoding: Encoding::default(),
@@ -228,7 +241,7 @@ impl Buffer {
     }
 
     /// Mutate the store by `changes` (in the given order), remap marks and
-    /// scroll anchors, and bump the version once — without recording undo.
+    /// anchors, and bump the version once — without recording undo.
     ///
     /// Shared by [`apply`](Buffer::apply) (after normalization) and by
     /// [`undo`](Buffer::undo)/[`redo`](Buffer::redo), which replay recorded
@@ -256,11 +269,16 @@ impl Buffer {
                     });
                     self.scroll_anchors
                         .after_insert(&*self.store, *pos, text.len(), replacing);
+                    self.line_anchors
+                        .after_insert(&*self.store, *pos, text.len());
                 }
                 Edit::Delete { pos, text } => {
                     self.scroll_anchors
                         .before_delete(&*self.store, *pos, text.len());
+                    self.line_anchors
+                        .before_delete(&*self.store, *pos, text.len());
                     self.store.remove(*pos..*pos + text.len());
+                    self.line_anchors.after_delete(&*self.store, *pos);
                 }
             }
             if self.store.len_lines() == lines_before {
@@ -348,6 +366,13 @@ impl Buffer {
 
     /// Return the byte range `start..end` as a `String`.
     pub fn slice(&self, start: usize, end: usize) -> Result<String> {
+        self.check_range(start, end)?;
+        Ok(self.store.slice(start..end))
+    }
+
+    /// Whether `start..end` names text: the errors [`slice`](Buffer::slice)
+    /// gives, without building the text.
+    pub fn check_range(&self, start: usize, end: usize) -> Result<()> {
         if start > end {
             return Err(Error::InvalidRange { start, end });
         }
@@ -361,7 +386,7 @@ impl Buffer {
         if !self.store.is_char_boundary(end) {
             return Err(Error::NotCharBoundary { offset: end });
         }
-        Ok(self.store.slice(start..end))
+        Ok(())
     }
 
     // ── Search (docs/search.org §3–4) ─────────────────────────────────
@@ -849,7 +874,7 @@ impl Buffer {
         let cursors = self.undo.current_cursors().cloned();
         self.undo.cross(&mut self.provenance);
         let edits = self.undo.undo()?;
-        self.commit_changes_to_store(&edits);
+        self.replay_changes(&edits);
         Some(UndoStep { edits, cursors })
     }
 
@@ -862,8 +887,16 @@ impl Buffer {
         let cursors = self.undo.redo_target_cursors().cloned();
         let edits = self.undo.redo()?;
         self.undo.cross(&mut self.provenance);
-        self.commit_changes_to_store(&edits);
+        self.replay_changes(&edits);
         Some(UndoStep { edits, cursors })
+    }
+
+    /// Apply changes the undo tree recorded, which the scroll anchors may have
+    /// a deletion to take back for.
+    fn replay_changes(&mut self, changes: &[Edit]) {
+        self.scroll_anchors.set_replaying(true);
+        self.commit_changes_to_store(changes);
+        self.scroll_anchors.set_replaying(false);
     }
 
     /// Whether an undo is possible (pending edits or a non-root position).
@@ -901,6 +934,35 @@ impl Buffer {
         Ok(self.marks.insert(offset, bias))
     }
 
+    /// Create a mark at each offset, or none if one of them is not usable.
+    ///
+    /// Neighboring offsets are checked against the same piece of the text, so
+    /// a sorted set costs far less than [`create_mark`](Buffer::create_mark)
+    /// for each.
+    pub fn create_marks(
+        &mut self,
+        marks: impl Iterator<Item = (usize, Bias)> + Clone,
+    ) -> Result<Vec<MarkId>> {
+        let (mut chunk, mut start) = ("", 0);
+        let mut count = 0;
+        for (offset, _) in marks.clone() {
+            if offset > self.store.len_bytes() {
+                self.validate_offset(offset)?;
+            }
+            if !(start..=start + chunk.len()).contains(&offset) {
+                (chunk, start) = self.store.chunk_at_byte(offset);
+            }
+            if !chunk.is_char_boundary(offset - start) {
+                return Err(Error::NotCharBoundary { offset });
+            }
+            count += 1;
+        }
+        self.marks.reserve(count);
+        let mut created = Vec::with_capacity(count);
+        created.extend(marks.map(|(offset, bias)| self.marks.insert(offset, bias)));
+        Ok(created)
+    }
+
     /// Resolve a mark to its current byte offset, or `None` if it was removed.
     pub fn mark_offset(&self, id: MarkId) -> Option<usize> {
         self.marks.offset(id)
@@ -931,10 +993,12 @@ impl Buffer {
 
     // ── Scroll anchors ───────────────────────────────────────────────
 
-    /// Create the anchor a view keeps its top line with. Like a mark it is
-    /// freed explicitly, by the view ([`View::release`](crate::view::View::release)).
-    pub fn create_scroll_anchor(&mut self) -> AnchorId {
-        self.scroll_anchors.insert(0)
+    /// Create an anchor for a top line of `view`, at the start of the text.
+    /// Like a mark it is freed explicitly: the view's own by the view
+    /// ([`View::release`](crate::view::View::release)), any other by whoever
+    /// created it.
+    pub fn create_scroll_anchor(&mut self, view: ViewId) -> AnchorId {
+        self.scroll_anchors.insert(view, 0)
     }
 
     /// The anchored offset, or `None` if the anchor was removed.
@@ -952,16 +1016,54 @@ impl Buffer {
         self.scroll_anchors.remove(id);
     }
 
-    /// Number of live scroll anchors: one per view on this buffer.
+    /// Number of live scroll anchors.
     pub fn scroll_anchor_count(&self) -> usize {
         self.scroll_anchors.len()
     }
 
-    /// Name the view whose edits follow, by its anchor; `None` once they are
-    /// done. A line opened at the top of the acting view's window shows there,
-    /// where in any other window it goes above the top line.
-    pub(crate) fn set_acting_anchor(&mut self, id: Option<AnchorId>) {
-        self.scroll_anchors.set_acting(id);
+    /// Name the view whose edits follow; `None` once they are done. A line
+    /// opened at the top of a window of the acting view shows there, where in
+    /// any other window it goes above the top line.
+    pub(crate) fn set_acting_view(&mut self, view: Option<ViewId>) {
+        self.scroll_anchors.set_acting(view);
+    }
+
+    // ── Line anchors ─────────────────────────────────────────────────
+
+    /// Anchor each of `lines`, or none if one of them does not exist.
+    ///
+    /// An anchor dies with its line, at which point its id finds nothing.
+    /// Until then it is freed explicitly, like a mark.
+    pub fn create_line_anchors(&mut self, lines: &[usize]) -> Result<Vec<LineAnchorId>> {
+        let offsets = lines
+            .iter()
+            .map(|&line| self.line_to_byte(line))
+            .collect::<Result<Vec<usize>>>()?;
+        Ok(self.line_anchors.insert(&offsets))
+    }
+
+    /// The offset the anchored line starts at, or `None` once it is gone.
+    pub fn line_anchor(&self, id: LineAnchorId) -> Option<usize> {
+        self.line_anchors.offset(id)
+    }
+
+    /// The anchors whose lines start at `offsets`, in text order, each with
+    /// its own offset.
+    pub fn line_anchors_within(
+        &self,
+        offsets: RangeInclusive<usize>,
+    ) -> impl Iterator<Item = (usize, LineAnchorId)> {
+        self.line_anchors.within(offsets)
+    }
+
+    /// Free `ids`; those whose line is gone already are passed over.
+    pub fn remove_line_anchors(&mut self, ids: impl IntoIterator<Item = LineAnchorId>) {
+        self.line_anchors.remove(ids);
+    }
+
+    /// Number of live line anchors in this buffer.
+    pub fn line_anchor_count(&self) -> usize {
+        self.line_anchors.len()
     }
 
     /// Validate that `offset` is a usable mark/position: in bounds and on a
@@ -990,6 +1092,29 @@ impl Buffer {
             self.disk_state = DiskState::InSync;
         }
         self.file_path = path;
+    }
+
+    /// The name given to the buffer, for one whose content is not simply a
+    /// file (docs/display.org DV-19). It is only ever shown: it may hold any
+    /// text, and two buffers may share one.
+    pub fn display_name(&self) -> Option<&str> {
+        self.display_name.as_deref()
+    }
+
+    /// Name the buffer. An empty name is none.
+    pub fn set_display_name(&mut self, name: Option<String>) {
+        self.display_name = name.filter(|name| !name.is_empty());
+    }
+
+    /// Whether every character is to be drawn at the cell the widths before
+    /// it add up to (docs/display.org DV-9), as whatever filled the buffer
+    /// laid it out.
+    pub fn cell_grid(&self) -> bool {
+        self.cell_grid
+    }
+
+    pub fn set_cell_grid(&mut self, on: bool) {
+        self.cell_grid = on;
     }
 
     pub fn is_modified(&self) -> bool {
@@ -1084,11 +1209,14 @@ impl Buffer {
             version: 0,
             marks: MarkStore::new(),
             scroll_anchors: ScrollAnchors::default(),
+            line_anchors: LineAnchors::default(),
             undo: UndoTree::new(),
             undo_pending_at: None,
             damage: Damage::default(),
             syntax_edits: SyntaxLog::default(),
             file_path,
+            display_name: None,
+            cell_grid: false,
             modified: false,
             provenance: Provenance {
                 encoding,
@@ -1895,6 +2023,25 @@ mod tests {
     }
 
     #[test]
+    fn a_display_name_is_kept_apart_from_the_path() {
+        let mut buf = Buffer::new();
+        assert_eq!(buf.display_name(), None);
+        buf.set_display_name(Some("git: iota".to_owned()));
+        assert_eq!(buf.display_name(), Some("git: iota"));
+        assert_eq!(buf.file_path(), None);
+        buf.set_display_name(None);
+        assert_eq!(buf.display_name(), None);
+    }
+
+    #[test]
+    fn an_empty_display_name_is_none() {
+        let mut buf = Buffer::new();
+        buf.set_display_name(Some("notes".to_owned()));
+        buf.set_display_name(Some(String::new()));
+        assert_eq!(buf.display_name(), None);
+    }
+
+    #[test]
     fn set_file_path_to_another_path_drops_the_disk_identity() {
         let mut buf = Buffer::from("x");
         buf.set_file_path(Some(Utf8PathBuf::from("/tmp/a.txt")));
@@ -2092,6 +2239,34 @@ mod tests {
             Error::NotCharBoundary { offset: 4 }
         ));
         assert_eq!(buf.mark_count(), 0);
+    }
+
+    #[test]
+    fn create_marks_makes_all_or_none() {
+        // Long enough for the store to keep it in several pieces, with a
+        // character of two bytes at every third.
+        let text = "a\u{f6}".repeat(5000);
+        let mut buf = Buffer::from(text.as_str());
+        let offsets: Vec<usize> = (0..=text.len()).filter(|at| at % 3 != 2).collect();
+        let wanted: Vec<(usize, Bias)> = offsets.iter().map(|&at| (at, Bias::After)).collect();
+        for bad in [text.len() + 1, 2, 9002] {
+            let mut wanted = wanted.clone();
+            wanted.push((bad, Bias::Before));
+            assert_eq!(
+                buf.create_marks(wanted.iter().copied())
+                    .unwrap_err()
+                    .to_string(),
+                buf.create_mark(bad, Bias::Before).unwrap_err().to_string()
+            );
+            assert_eq!(buf.mark_count(), 0);
+        }
+        let marks = buf.create_marks(wanted.iter().copied()).unwrap();
+        let held: Vec<usize> = marks
+            .iter()
+            .map(|&mark| buf.mark_offset(mark).unwrap())
+            .collect();
+        assert_eq!(held, offsets);
+        assert_eq!(buf.mark_bias(marks[0]), Some(Bias::After));
     }
 
     #[test]

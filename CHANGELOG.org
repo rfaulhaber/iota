@@ -4,7 +4,7 @@ Notable changes to iota, newest first.
 
 *What 1.x promises.* This file backs these five; a change that breaks one is a major release, listed under *Breaking*.
 
-1. The client/server wire protocol is frozen. An additive change bumps its minor version and older clients keep working; a breaking change bumps the major and ships with a migration. A golden-message corpus in CI turns any accidental change into a test failure.
+1. From the 1.0 tag on, the client/server wire protocol is frozen. An additive change bumps its minor version and older clients keep working; a breaking change bumps the major and ships with a migration. A golden-message corpus in CI turns any accidental change into a test failure.
 2. The Lua API documented as stable in =docs/manual/lua_api.org= changes additively within 1.x. Entries marked otherwise there, its effect plumbing, and names beginning with =__= are outside the promise.
 3. The command-line flags, the environment variables (=IOTA_CONFIG=, =IOTA_STATE=, =IOTA_SOCKET=, =IOTA_STATS=) and the layouts of the config and state directories are stable. The GUI client is experimental and outside the promise, its flags included.
 4. Session and crash-recovery journal files are read forward: a 1.x iota reads any file an earlier 1.x wrote.
@@ -39,6 +39,7 @@ A whole-project review for bugs, security and performance ran before the tag. Wh
 - /emacs and cua./ A kill followed by a yank restores the exact text, =C-k= with a number counts lines from point, and the case commands handle accented letters. In cua, Enter and Tab replace the selection. A huge count or argument ends at the edge of the text instead of freezing the editor, in vim too.
 - /Language servers./ Lines end only at LF, CRLF and a lone CR, as the protocol defines, so a form feed or a Unicode separator no longer shifts a server's edits. Relative paths, unusual file names and save-as keep the server and the buffer on the same file.
 - /Speed./ Long lines and slow parses no longer freeze typing: a parse that takes more than a few milliseconds finishes in the background, and syntax color stops after the first 32 KiB of one line. Visual block and the bracket and quote commands stay fast on large blocks and long files.
+- /Closed buffers./ A buffer closed from Lua with =buffer:close()= while a window shows it no longer leaves that client dead to every key. The window closes if it is part of a split and goes on to another buffer if it is alone.
 - /The daemon./ Closing a buffer that another client shows moves that client to another buffer, and clients can still connect after the buffer they start on was closed. A second daemon refuses to take over a running one's socket, running out of file descriptors no longer makes a daemon unreachable, and a client checks who owns the socket directory before it connects.
 - /Errors./ A command that raises shows its error in the message area. =require= no longer looks in the working directory.
 - /Lua./ New: =iota.state.resting=, =iota.command.split_args=, =buffer:snap_to_boundary=, =buffer:row_spans= and =buffer:find_unmatched=. =view:move= returns whether the caret moved. A refused =iota.io.save= carries =err.seen=, which =opts.seen= accepts back.
@@ -79,7 +80,7 @@ A whole-project review for bugs, security and performance ran before the tag. Wh
   =docs/protocol.org= row, the Phase 12 status) and CONTRIBUTING (the
   wire reference is the golden corpus and the rustdoc; the manual's
   prose checks) are current, and =docs/protocol.org='s versioning
-  section records both bumps and the 37 pins.
+  section records the bumps and the golden pins.
 - The test suite holds the manual and the root documents to the
   tree: every =file:= link and repository path set in code resolves,
   every environment variable and flag named exists in the binary
@@ -150,6 +151,20 @@ A whole-project review for bugs, security and performance ran before the tag. Wh
   and replace-state keys, emacs's arrow, =<home>=, =<end>= and =<del>=
   keys and its in-search =C-s= / =C-r= said nothing before.
 
+** Soft wrap, decorations and panels in the GUI (DS-1 to DS-7)
+- Soft wrap, in both clients. With =display.wrap= on, a line wider than the window breaks at the last space that fits and goes on in the next row, whose line-number column is blank. It is off by default and can be set for everything, a workspace, a mode or one buffer; the configuration page of the manual turns it on for Markdown. The wheel scrolls by rows, and =j=, =k= and the arrows still move by line.
+- Page keys in a wrapped window, in every package, go on where the last page ended: a page down begins with the line that was last on screen, and a page up ends with the one that was first, because either can have been cut off. =KNOWN-ISSUES.org= has the exception, a paragraph taller than the window.
+- The GUI draws panels: completion, hover, signature help, the code-action pick and which-key. A screen reader finds each as a list with its rows and the selected one.
+- A left click on a row of a panel accepts that candidate or runs that code action, in both clients.
+- The GUI has the line-number column that the terminal client has. =display.line_numbers= set to false takes the numbers away in both, for everything, a workspace, a mode or one buffer.
+- The results window says what it shows: =Search results=, =Diagnostics=, =Buffers=, =Help: wrap=. It has no line numbers, and the paths and positions in it are colored.
+- =buffer= and =kill-buffer= take names with spaces, find a buffer by its name or its path, and refuse a text that fits several.
+- The GUI slides to where a page, a search or the wheel takes it when that is no more than a window away, and goes there at once when it is further. Following the caret by a few lines is at once too, and so is every page after the first while a page key is held, so the caret stays in sight. No row is blank during a slide, and text stays still when lines are added or removed above the window.
+- Two clients that show the same view no longer share one height. Each scrolls to the caret, and pages, by the height of its own window. Scrolling one still scrolls the others.
+- Scrolling past the end of a buffer stops on its last line. A scroll that would have gone past it used to be ignored.
+- The details beside a completion candidate and the notes in a panel are lighter, so that they can be read on the panel's background.
+- For extensions: a buffer can color ranges of its text, fill whole lines and put a sign beside a line, and all of it moves with the text. It can have a name of its own, and it can be laid out in cells like a terminal's screen. A theme group can be dim or reversed. =examples/display_gallery= shows it: start =IOTA_CONFIG=examples/display_gallery iota= and run =:gallery=, or =:gallery-grid= for a buffer laid out in cells. The functions are listed under *Changed* below.
+
 ** Display (Phase 12, RS-4 and RS-5)
 - Tabs render at a tab stop. A tab-indented file — a Makefile, Go —
   used to garble in the terminal client: the raw tab moved the terminal
@@ -165,8 +180,7 @@ A whole-project review for bugs, security and performance ran before the tag. Wh
   tab or a wide character cut by the left edge shows its remaining
   cells. The scroll is per window and per client — two clients
   mirroring one view scroll independently — and nothing changed on the
-  wire. Soft wrap is not in 1.0; the design records the fork
-  (=docs/documentation_and_polish.org= DP-17).
+  wire. A buffer with =display.wrap= on wraps instead (above).
 - Settings =tab_width= (integer, default 8, buffer scope: the width a
   buffer's tabs are written for, what =describe-indent= reports) and
   =indent.use_tabs= (boolean, default false: one tab per indent level
@@ -302,7 +316,7 @@ A whole-project review for bugs, security and performance ran before the tag. Wh
 
 ** Completion
 - A completion framework: per-view sessions anchored by a mark, an
-  anchored panel rendered by the TUI and debug client, a
+  anchored panel rendered by every client, a
   =nucleo-matcher=-backed candidate store with ranking and
   match-position highlighting.
 - Four sources: buffer-word, path, command, and LSP (park-aware,
@@ -526,7 +540,7 @@ A whole-project review for bugs, security and performance ran before the tag. Wh
 - The debug client shows the server's last words — a quit's report —
   before it exits.
 - Phase 11 closed 2026-10-12 (=docs/workspaces_sessions.org= PS-7)
-  with no wire change: the protocol stays at 2.1.
+  with no wire change.
 
 ** Protocol
 - Wire 1.x → 2.0 (GC-P), breaking: the GU-1 =Style= widening
@@ -535,10 +549,9 @@ A whole-project review for bugs, security and performance ran before the tag. Wh
 - Wire 2.0 → 2.1 (CS-1), additive: the anchored-panel vocabulary
   (=PanelUpdate=/=PanelClose=, =Panel=/=PanelAnchor=/=PanelRow=) backing
   completion's popup. Enum arms are name-keyed, so the addition is
-  additive; the server suppresses panel messages on connections that
-  negotiated (2, 0).
-- Both bumps done under the beta interoperability waiver and re-pinned
-  in the golden-message corpus; neither is a Lua-surface break.
+  additive.
+- Wire 2.1 → 3.0 (DS-1), breaking: the display vocabulary. Lines, panel rows and views carry lists of drawing hints, a view can carry a name, and a style has bits for dim and reverse. Every render says where its window is scrolled to, how many lines the buffer has and which of the client's scroll reports it answers. A mouse event names a line of the buffer instead of a row of the window, and there is a message for a click on a panel row. A delta no longer carries a separate line count for the lines to drop, and =AttachView= and =DetachView= no longer name a view, which the server ignored. A (2, x) client is refused when it connects.
+- All three bumps done under the beta interoperability waiver, which ends when 1.0 is tagged, and re-pinned in the golden-message corpus.
 
 ** Fixed (2026-11-03 CI — macOS and Windows, round 5)
 - On Windows, a workspace root written with =/= (=ROOT .. "/a/b"= in Lua, as a config builds one) now contains its files: =iota.workspace.create= and =ws:set_root= store the root resolved — absolute, normalized, native separators — the spelling buffer paths are compared in. On every platform a relative root, a =./= segment or a trailing separator no longer leaves a workspace that holds nothing.
@@ -829,6 +842,7 @@ bounds they called for, and I4 — landed as slices RR-1 to RR-6.
   once from Lua's =package.config=, so the Unix source is unchanged.
 
 ** Breaking (Lua surface)
+- The =mouse-click= command takes a line of the buffer and a column, both 0-based, where it took a row of the window and a column. A binding or an extension that runs it with a row has to add the window's first line (=view:viewport().top_line=).
 - =ws:root()= returns the root resolved — absolute, normalized, with the platform's separators — rather than as given to =iota.workspace.create= or =ws:set_root=, so a config comparing it with the string it passed (a relative root, a trailing separator, =/= on Windows) sees the resolved form. Compare against =iota.io.resolve(path)=.
 - =buffer:next_boundary(offset)= / =prev_boundary(offset)=, =view:move=,
   =view:delete_backward= and =view:delete_forward= step one /grapheme
@@ -845,6 +859,14 @@ bounds they called for, and I4 — landed as slices RR-1 to RR-6.
   (=docs/workspaces_sessions.org= WS-17).
 
 ** Changed (Lua surface — additive, nothing breaks)
+- =buffer:set_decorations(namespace, items)=, =add_decorations= and =clear_decorations=: styled ranges, line fills and gutter signs that move with the text. The theme groups =diff.added=, =diff.removed= and =diff.changed= are there for them, and a theme spec takes =dim= and =reverse=.
+- =buffer:set_name(name)= and =buffer:name()=. =iota.buffer.name(buf)= returns a name given this way before the path, so use =buffer:file_path()= for a path to open.
+- =buffer:set_cell_grid(on)= lays the text out in cells, without a gutter and without wrapping.
+- The settings =display.line_numbers= (default true) and =display.wrap= (default false), at buffer scope.
+- =view:viewport()= also returns =wraps= and =next_top_line=. It describes the window of the client whose input is running, and in a wrapped view =height= is the number of lines shown and not of rows. =view:show_from(line)= scrolls so that a line is the first. =iota.op.page_motion(ctx, down, opts)= is the page motion of a wrapped view.
+- =iota.panel.show= takes =on_click(ctx, row, col)= and refuses the producer name =completion=. It fills the selected row across the panel. =iota.completion.click(view, row)= accepts a candidate.
+- =iota.project.results_fill= and =results_session= take =opts.name=, what the results window is called.
+- A command's last parameter takes the rest of the line when its type is =buffer=, as it does for =path=. A parameter's =default= function can return the value its text stands for as a second result. =iota.buffer.resolve= accepts a buffer or a path besides an index and a name.
 - =iota.paths.config= / =iota.paths.state= (directories or =nil=) and
   =iota.paths.key(text)= (a stable sixteen-hex-digit hash);
   =iota.fs.read(path)=, =iota.fs.write(path, text)= and

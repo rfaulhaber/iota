@@ -56,6 +56,7 @@ function iota.mode.define(name, spec)
   iota.mode.__order = iota.mode.__order + 1
   spec.__order = iota.mode.__order
   iota.mode.__defs[name] = spec
+  iota.display.__touch()
   iota.hook.run("mode-defined", { name = name, spec = spec })
 end
 
@@ -127,7 +128,8 @@ local function run_mode_hook(spec, which, payload)
 end
 
 -- Activate mode `name` on `buffer` (visible in `view`): its `enter` hook, then
--- the `mode-enter` event. Callers maintain `__active`; this is the transition.
+-- the `mode-enter` event. Callers maintain the active set through
+-- `__set_active`; this is the transition.
 function iota.mode.enter(view, buffer, name)
   local spec = iota.mode.__defs[name]
   if not spec then return end
@@ -147,6 +149,14 @@ end
 -- Introspection: the active mode names for a buffer, in candidate order.
 function iota.mode.active(buffer)
   return iota.mode.__active[buffer:id()] or {}
+end
+
+-- Store the ordered active mode names of the buffer with id `bufid`. The only
+-- writer of `__active`: a buffer's settings resolve through its modes, so what
+-- the renderer keeps of them ends here.
+function iota.mode.__set_active(bufid, names)
+  iota.mode.__active[bufid] = names
+  iota.display.__touch()
 end
 
 -- Build the detection `info` from a `buffer-open` payload — path + extension,
@@ -189,7 +199,7 @@ function iota.mode.__redetect(payload)
     if not current_set[n] then iota.mode.enter(view, buffer, n) end
   end
 
-  iota.mode.__active[bufid] = desired
+  iota.mode.__set_active(bufid, desired)
 end
 
 iota.hook.add("buffer-open", iota.mode.__redetect, { id = "mode-activation" })

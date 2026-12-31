@@ -114,6 +114,9 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     // the `iota` global (and `iota.message` for error isolation, from
     // ui::install). Load it before BASE, whose `edit` command fires `buffer-open`.
     load_runtime_file(lua, "core/hook.lua", CORE_HOOK)?;
+    // `iota.display.__touch` (docs/display.org DV-18), which the mode and
+    // settings modules below call on every change.
+    crate::display::install(lua)?;
     // The mode framework subscribes to `buffer-open` and fires `mode-enter`/
     // `mode-exit`, so it needs the hook bus loaded above; its bundled language
     // modes (BASE_MODES) load after BASE.
@@ -121,6 +124,8 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     // The settings hierarchy: resolution reads active modes (CORE_MODE), and
     // CORE_SYNTAX below defines the `indent_width` setting through it.
     load_runtime_file(lua, "core/settings.lua", CORE_SETTINGS)?;
+    // The two settings a window's hints come from, over the registry above.
+    load_runtime_file(lua, "core/display.lua", CORE_DISPLAY)?;
     // The input-history rings (docs/search.org §10): a dependency-free
     // primitive the command line and the search state both consume, so it
     // loads before either.
@@ -139,9 +144,9 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     // layouts through `iota.window.__emit` (installed by ui::install, run earlier).
     load_runtime_file(lua, "core/window.lua", CORE_WINDOW)?;
     // Project-wide search (docs/search.org §9): the streaming consumer command,
-    // the `*search*` results buffer, and the `search-results` mode. Needs the
-    // mode framework (CORE_MODE), the search config (CORE_SEARCH), and the
-    // window tree (CORE_WINDOW) above.
+    // the results window, and the `search-results` mode. Needs the mode
+    // framework (CORE_MODE), the search config (CORE_SEARCH), and the window
+    // tree (CORE_WINDOW) above.
     load_runtime_file(lua, "core/project.lua", CORE_PROJECT)?;
     // Workspace policy (docs/workspaces_sessions.org §3): placement,
     // detection and the command family, over the settings registry, the
@@ -383,6 +388,19 @@ fn router_state(lua: &Lua) -> mlua::Result<mlua::AppDataRefMut<'_, RouterState>>
         .ok_or_else(|| mlua::Error::external("router state not installed"))
 }
 
+/// The view whose pending sequence has the earliest deadline of those past at
+/// `now`, and the connection that armed it.
+fn next_due(lua: &Lua, now: Instant) -> mlua::Result<Option<(ViewId, u64)>> {
+    let router = router_state(lua)?;
+    let due = router
+        .pending
+        .iter()
+        .filter(|(_, p)| p.deadline.is_some_and(|d| d <= now))
+        .min_by_key(|(_, p)| p.deadline)
+        .map(|(&view, p)| (view, p.client));
+    Ok(due)
+}
+
 /// The panel producer which-key paints as (DP-7, DP-12).
 const WHICH_KEY: &str = "which-key";
 
@@ -502,6 +520,14 @@ impl InputRouter {
                 return Ok(fed);
             }
             fed += 1;
+            // No render comes between these keys, and the ones that page need to
+            // know where the last one left the windows.
+            if let Some(mut editor) = lua.app_data_mut::<Editor>()
+                && let Some((view, buffer)) = editor.view_and_buffer_mut(view)
+                && let Err(err) = view.settle(buffer)
+            {
+                log::warn!("cannot tell where a window is after a replayed key: {err}");
+            }
             let text = token_text(&token);
             if let Err(err) = self.resolve_key(lua, dispatcher, client, view, &token, text) {
                 log::warn!("macro replay aborted at key {fed} ({token}): {err}");
@@ -1010,6 +1036,12 @@ impl InputRouter {
         })
     }
 
+    /// The connection [`Self::fire_next_due`] would fire for as of `now`, for a
+    /// caller that has to prepare what the binding sees.
+    pub fn next_due_client(&self, lua: &Lua, now: Instant) -> Option<u64> {
+        next_due(lua, now).ok().flatten().map(|(_, client)| client)
+    }
+
     /// Fire the single earliest-due pending sequence as of `now`, returning the
     /// connection that armed it. `None` when nothing is due. A binding that
     /// raises is reported to that connection here; `Err` is a sequence whose
@@ -1023,16 +1055,7 @@ impl InputRouter {
         dispatcher: &mut Dispatcher,
         now: Instant,
     ) -> mlua::Result<Option<u64>> {
-        let next = {
-            let router = router_state(lua)?;
-            router
-                .pending
-                .iter()
-                .filter(|(_, p)| p.deadline.is_some_and(|d| d <= now))
-                .min_by_key(|(_, p)| p.deadline)
-                .map(|(&view, p)| (view, p.client))
-        };
-        let Some((view, client)) = next else {
+        let Some((view, client)) = next_due(lua, now)? else {
             return Ok(None);
         };
         if let Err(err) = self.resolve_on_timeout(lua, dispatcher, view) {
@@ -1511,6 +1534,7 @@ const CORE_SERIALIZE: &str = include_str!("../../runtime/core/serialize.lua");
 const CORE_HOOK: &str = include_str!("../../runtime/core/hook.lua");
 const CORE_MODE: &str = include_str!("../../runtime/core/mode.lua");
 const CORE_SETTINGS: &str = include_str!("../../runtime/core/settings.lua");
+const CORE_DISPLAY: &str = include_str!("../../runtime/core/display.lua");
 const CORE_COMMANDLINE: &str = include_str!("../../runtime/core/commandline.lua");
 const CORE_OPERATOR: &str = include_str!("../../runtime/core/operator.lua");
 const CORE_CURSORS: &str = include_str!("../../runtime/core/cursors.lua");
@@ -2770,6 +2794,262 @@ pub(crate) mod tests {
 
             assert_eq!(view_text(&rt, results_view), "mine now");
         }
+    }
+
+    /// The decorated text of `view`'s buffer, in order: `(line, text, style)`.
+    fn decorated(rt: &LuaRuntime, view: ViewId) -> Vec<(usize, String, u32)> {
+        let editor = rt.lua().app_data_ref::<Editor>().unwrap();
+        let id = editor.view(view).unwrap().buffer_id();
+        let buffer = editor.buffer(id).unwrap();
+        let lines: Vec<usize> = (0..buffer.len_lines()).collect();
+        let spans =
+            crate::decorations::merge_spans(rt.lua(), buffer, id, None, &lines).unwrap_or_default();
+        let mut out = Vec::new();
+        for line in lines {
+            let text = buffer.line(line).unwrap();
+            for span in spans.get(&line).into_iter().flatten() {
+                out.push((line, text[span.start..span.end].to_owned(), span.style));
+            }
+        }
+        out
+    }
+
+    /// What [`decorated`] gives for results of which the rows from `first` on
+    /// are at `places`, each `(path, line:col)`.
+    fn styled_places(
+        rt: &LuaRuntime,
+        first: usize,
+        places: &[(&str, &str)],
+    ) -> Vec<(usize, String, u32)> {
+        let style = |group| {
+            crate::highlight::style_for_group(rt.lua(), group)
+                .unwrap()
+                .unwrap()
+        };
+        let (path_style, place_style) = (style("function"), style("number"));
+        places
+            .iter()
+            .enumerate()
+            .flat_map(|(row, (path, place))| {
+                [
+                    (first + row, (*path).to_owned(), path_style),
+                    (first + row, (*place).to_owned(), place_style),
+                ]
+            })
+            .collect()
+    }
+
+    /// What `view`'s buffer is called, and whether it shows line numbers.
+    fn name_and_numbers(rt: &LuaRuntime, view: ViewId) -> (Option<String>, bool) {
+        let (id, name) = {
+            let editor = rt.lua().app_data_ref::<Editor>().unwrap();
+            let id = editor.view(view).unwrap().buffer_id();
+            let name = editor.buffer(id).unwrap().display_name();
+            (id, name.map(str::to_owned))
+        };
+        (name, crate::display::hints(rt.lua(), id).line_numbers)
+    }
+
+    #[tokio::test]
+    async fn results_are_styled_and_a_reused_window_starts_clean() {
+        let (rt, mut d, mut r, v) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let root = fixture_root(&dir);
+        fs_err::write(root.join("a.txt"), "no match\ncat food\ncat 7:8: cat").unwrap();
+        fs_err::write(root.join("béta.txt"), "another cat\none dog").unwrap();
+        install_project_search(&rt, v, &root);
+
+        cmd(&mut r, &rt, &mut d, v, "project-search", &["cat"]);
+        drive_io(&rt, &mut d).await;
+        let (_, results, _) = last_layout(&rt);
+        let named = (Some("Search results".to_owned()), false);
+        assert_eq!(name_and_numbers(&rt, results), named);
+        let mut rows = decorated(&rt, results);
+        // The walk visits the files in no fixed order.
+        if view_text(&rt, results).starts_with('b') {
+            rows = rows
+                .into_iter()
+                .map(|(row, text, style)| ((row + 2) % 3, text, style))
+                .collect();
+            rows.sort_by_key(|&(row, ..)| row);
+        }
+        assert_eq!(
+            rows,
+            styled_places(
+                &rt,
+                0,
+                &[("a.txt", "2:1"), ("a.txt", "3:1"), ("béta.txt", "1:9")]
+            )
+        );
+
+        cmd(&mut r, &rt, &mut d, v, "project-search", &["dog"]);
+        drive_io(&rt, &mut d).await;
+        assert_eq!(view_text(&rt, results), "béta.txt:2:5: one dog\n");
+        assert_eq!(name_and_numbers(&rt, results), named);
+        assert_eq!(
+            decorated(&rt, results),
+            styled_places(&rt, 0, &[("béta.txt", "2:5")])
+        );
+
+        cmd(&mut r, &rt, &mut d, v, "project-search", &["no such text"]);
+        drive_io(&rt, &mut d).await;
+        assert_eq!(decorated(&rt, results), []);
+        let editor = rt.lua().app_data_ref::<Editor>().unwrap();
+        let id = editor.view(results).unwrap().buffer_id();
+        let held = editor.buffer(id).unwrap().mark_count();
+        assert_eq!(held, 3, "the view holds the only marks left");
+    }
+
+    /// A batch is styled where it lands, below what the window holds already.
+    #[tokio::test]
+    async fn a_later_batch_of_results_is_styled_where_it_lands() {
+        let (rt, mut d, mut r, v) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let root = fixture_root(&dir);
+        fs_err::write(root.join("a.txt"), "cat").unwrap();
+        install_project_search(&rt, v, &root);
+        cmd(&mut r, &rt, &mut d, v, "project-search", &["cat"]);
+        assert_eq!(d.parked_count(), 1, "the walk has not reported yet");
+        let (_, results, _) = last_layout(&rt);
+        rt.exec("local b = iota.buffers()[#iota.buffers()]; b:sync(); b:insert(0, 'a note\\n')")
+            .unwrap();
+
+        drive_io(&rt, &mut d).await;
+
+        assert_eq!(view_text(&rt, results), "a note\na.txt:1:1: cat\n");
+        assert_eq!(
+            decorated(&rt, results),
+            styled_places(&rt, 1, &[("a.txt", "1:1")])
+        );
+    }
+
+    /// The window is called after what fills it, and one fill leaves nothing
+    /// of its look to the next: rows that are no locations are plain.
+    #[tokio::test]
+    async fn each_fill_of_the_results_window_has_its_own_name_and_look() {
+        let (rt, mut d, mut r, v) = setup();
+        let ctx = format!(
+            "local v = iota.buffers()[1]:views()[1]
+             local ctx = {{ view = v, buffer = v:buffer(), client = {TEST_CLIENT} }}"
+        );
+        rt.exec(&format!(
+            "{ctx} iota.project.results_fill(ctx,
+               {{ 'a b.rs:3:14: error: x\\nsecond line', '1:2: no path', 'c.rs:5:6: y' }},
+               {{ name = 'Diagnostics' }})"
+        ))
+        .unwrap();
+        let (_, results, _) = last_layout(&rt);
+        assert_eq!(
+            name_and_numbers(&rt, results),
+            (Some("Diagnostics".to_owned()), false)
+        );
+        let mut places = styled_places(&rt, 0, &[("a b.rs", "3:14")]);
+        places.extend(styled_places(&rt, 3, &[("c.rs", "5:6")]));
+        assert_eq!(decorated(&rt, results), places);
+
+        for (command, args, name) in [
+            ("list-commands", vec![], "Commands"),
+            ("list-settings", vec![], "Settings"),
+            ("describe-key", vec!["i"], "Key: i"),
+            ("help", vec![], "Help"),
+            ("help", vec!["window"], "Help: window"),
+            ("describe-command", vec!["split"], "Command: split"),
+            (
+                "describe-mode",
+                vec!["search-results"],
+                "Mode: search-results",
+            ),
+            ("list-modes", vec![], "Modes"),
+            ("list-hooks", vec![], "Hooks"),
+            ("list-bindings", vec![], "Bindings"),
+            ("list-buffers", vec![], "Buffers"),
+            ("workspace-list", vec![], "Workspaces"),
+        ] {
+            cmd(&mut r, &rt, &mut d, v, command, &args);
+            assert_eq!(
+                name_and_numbers(&rt, results),
+                (Some(name.to_owned()), false),
+                "{command}"
+            );
+            assert_eq!(decorated(&rt, results), [], "{command}");
+        }
+
+        // A fill that gives no name does not keep the one before it.
+        rt.exec(&format!("{ctx} iota.project.results_fill(ctx, {{ 'x' }})"))
+            .unwrap();
+        assert_eq!(
+            name_and_numbers(&rt, results),
+            (Some("Results".to_owned()), false)
+        );
+    }
+
+    /// The rows a language server fills in are locations, styled like a
+    /// search's, under the name of what was asked for.
+    #[tokio::test]
+    async fn the_lists_of_a_language_server_are_named_and_styled() {
+        let (rt, mut d, mut r, v) = setup();
+        rt.exec(
+            "local place = { path = 'a.rs', line = 1, col = 2, text = 'x' }
+             local found = function() return { locations = { place, place } } end
+             iota.lsp.definition, iota.lsp.references, iota.lsp.symbols = found, found, found
+             iota.lsp.__diagnostics = function()
+               local row = { path = 'a.rs', line = 1, col = 2, severity = 'error', message = 'x' }
+               return { row, row }
+             end",
+        )
+        .unwrap();
+        cmd(&mut r, &rt, &mut d, v, "lsp-definition", &[]);
+        let (_, results, _) = last_layout(&rt);
+        for (command, args, name) in [
+            ("lsp-definition", vec![], "Definitions"),
+            ("lsp-references", vec![], "References"),
+            ("lsp-symbols", vec!["x"], "Symbols"),
+            ("lsp-diagnostics", vec![], "Diagnostics"),
+        ] {
+            cmd(&mut r, &rt, &mut d, v, command, &args);
+            assert_eq!(
+                name_and_numbers(&rt, results),
+                (Some(name.to_owned()), false),
+                "{command}"
+            );
+            assert_eq!(
+                decorated(&rt, results),
+                styled_places(&rt, 0, &[("a.rs", "1:2"), ("a.rs", "1:2")]),
+                "{command}"
+            );
+        }
+    }
+
+    /// Results saved to a file look like that file from then on, and line
+    /// numbers a user turned on in the window outlast the next fill.
+    #[tokio::test]
+    async fn results_that_became_a_file_lose_the_look_of_results() {
+        let (rt, _d, _r, _v) = setup();
+        let fill = "local v = iota.buffers()[1]:views()[1]
+                    iota.project.results_fill({ view = v, buffer = v:buffer(), client = 1 },
+                      { 'a.rs:1:2: x' }, { name = 'Definitions' })";
+        rt.exec(fill).unwrap();
+        let (_, results, _) = last_layout(&rt);
+        rt.exec(
+            "B = iota.buffers()[#iota.buffers()]
+             iota.settings.set('display.line_numbers', true, { buffer = B })",
+        )
+        .unwrap();
+        rt.exec(fill).unwrap();
+        assert_eq!(
+            name_and_numbers(&rt, results),
+            (Some("Definitions".to_owned()), true)
+        );
+
+        rt.exec(
+            "iota.settings.set('display.line_numbers', false, { buffer = B })
+             B:set_file_path('/tmp/kept.txt')
+             iota.hook.run('buffer-save', { buffer = B, path = B:file_path() })",
+        )
+        .unwrap();
+        assert_eq!(name_and_numbers(&rt, results), (None, true));
+        assert_eq!(decorated(&rt, results), []);
+        assert_eq!(view_text(&rt, results), "a.rs:1:2: x\n");
     }
 
     #[tokio::test]
@@ -7312,6 +7592,322 @@ pub(crate) mod tests {
         assert_eq!(caret_line(&rt, v), 24);
         key(&mut r, &rt, &mut d, v, "<pageup>");
         assert_eq!(caret_line(&rt, v), 0);
+    }
+
+    /// A view of a hundred lines, `row 0` to `row 99`, in a window that shows
+    /// `height` of them from line `top` on.
+    struct Paged {
+        rt: LuaRuntime,
+        dispatcher: Dispatcher,
+        router: InputRouter,
+        view: ViewId,
+    }
+
+    impl Paged {
+        fn new(package: &str, top: usize, height: usize) -> Self {
+            let (rt, dispatcher, router, view) = match package {
+                "emacs" => setup_emacs(),
+                "cua" => setup_cua(),
+                _ => setup(),
+            };
+            if package == "vim" {
+                set_state(&rt, view, "normal");
+            }
+            rt.exec(r#"iota.settings.set("display.wrap", true)"#)
+                .unwrap();
+            let text: Vec<String> = (0..100).map(|line| format!("row {line}")).collect();
+            {
+                let mut editor = rt.lua().app_data_mut::<Editor>().unwrap();
+                let (view, buffer) = editor.view_and_buffer_mut(view).unwrap();
+                buffer.insert(0, &text.join("\n")).unwrap();
+                let top = buffer.line_to_byte(top).unwrap();
+                view.set_visible(buffer, top, height, false);
+            }
+            Self {
+                rt,
+                dispatcher,
+                router,
+                view,
+            }
+        }
+
+        fn press(&mut self, keys: &str) {
+            for token in keys.split(' ') {
+                let (router, rt) = (&mut self.router, &self.rt);
+                key(router, rt, &mut self.dispatcher, self.view, token);
+            }
+        }
+
+        /// Put a caret at each `(line, column)`, the first one primary.
+        fn put(&mut self, carets: &[(usize, usize)]) {
+            let mut editor = self.rt.lua().app_data_mut::<Editor>().unwrap();
+            let (view, buffer) = editor.view_and_buffer_mut(self.view).unwrap();
+            for (i, &(line, column)) in carets.iter().enumerate() {
+                let at = buffer.line_col_to_byte(line, column).unwrap();
+                match i {
+                    0 => view.primary().move_to(buffer, at).unwrap(),
+                    _ => view.add_cursor(buffer, at).unwrap(),
+                }
+            }
+            let (top, height) = (view.scroll_top(buffer), view.viewport_height());
+            view.set_visible(buffer, top, height, false);
+        }
+
+        fn carets(&self) -> Vec<(usize, usize)> {
+            let editor = self.rt.lua().app_data_ref::<Editor>().unwrap();
+            let view = editor.view(self.view).unwrap();
+            let buffer = editor.buffer(view.buffer_id()).unwrap();
+            let at = |head| buffer.byte_to_line_col(head).unwrap();
+            let heads = view.cursors().iter();
+            heads.map(|c| at(c.head_offset(buffer).unwrap())).collect()
+        }
+
+        fn at(&self, offset: usize) -> (usize, usize) {
+            let editor = self.rt.lua().app_data_ref::<Editor>().unwrap();
+            let view = editor.view(self.view).unwrap();
+            let buffer = editor.buffer(view.buffer_id()).unwrap();
+            buffer.byte_to_line_col(offset).unwrap()
+        }
+
+        fn lines<const N: usize>(&self, lines: [usize; N]) -> [String; N] {
+            let text = view_text(&self.rt, self.view);
+            lines.map(|line| text.lines().nth(line).unwrap().to_owned())
+        }
+
+        fn requests(&self) -> u64 {
+            let editor = self.rt.lua().app_data_ref::<Editor>().unwrap();
+            let view = editor.view(self.view).unwrap();
+            let buffer = editor.buffer(view.buffer_id()).unwrap();
+            view.scroll_request(buffer).map_or(0, |last| last.number)
+        }
+
+        /// The line the windows were asked to begin at.
+        fn asked(&self) -> Option<usize> {
+            let editor = self.rt.lua().app_data_ref::<Editor>().unwrap();
+            let view = editor.view(self.view).unwrap();
+            let buffer = editor.buffer(view.buffer_id()).unwrap();
+            let request = view.scroll_request(buffer)?;
+            Some(buffer.byte_to_line(request.top).unwrap())
+        }
+    }
+
+    /// Down, the last line shown comes first. Up, the first one comes last: the
+    /// caret goes to its end, and from line 0 a window goes just far enough down
+    /// to show that.
+    #[tokio::test]
+    async fn a_page_in_a_wrapped_view_begins_with_a_line_that_was_shown() {
+        // The package and keys, the first line and how many are shown, and the
+        // caret. Then where that is after and the line asked for.
+        type Case = (
+            &'static str,
+            &'static str,
+            (usize, usize),
+            (usize, usize),
+            (usize, usize),
+            usize,
+        );
+        let cases: &[Case] = &[
+            ("", "<pagedown>", (10, 5), (12, 3), (14, 0), 14),
+            ("vim", "C-f", (10, 5), (12, 3), (14, 0), 14),
+            ("emacs", "C-v", (10, 5), (12, 3), (14, 0), 14),
+            ("cua", "<pagedown>", (10, 5), (12, 3), (14, 0), 14),
+            // One line that fills the window, and a caret out of sight.
+            ("vim", "C-f", (10, 1), (10, 3), (11, 0), 11),
+            ("vim", "C-f", (50, 5), (12, 3), (54, 0), 54),
+            // The last line is shown, whole or not.
+            ("", "<pagedown>", (96, 4), (97, 3), (99, 6), 96),
+            ("vim", "C-f", (96, 4), (97, 3), (99, 5), 96),
+            ("vim", "3 C-f", (10, 5), (12, 3), (22, 0), 22),
+            ("vim", "9 C-f", (90, 5), (92, 3), (99, 5), 98),
+            ("emacs", "C-u 3 C-v", (10, 5), (12, 3), (22, 0), 22),
+            ("", "<pageup>", (10, 5), (12, 3), (10, 6), 0),
+            ("vim", "C-b", (10, 5), (12, 3), (10, 5), 0),
+            ("emacs", "M-v", (10, 5), (12, 3), (10, 6), 0),
+            ("cua", "<pageup>", (10, 5), (12, 3), (10, 6), 0),
+            ("vim", "C-b", (10, 1), (10, 3), (9, 4), 0),
+            ("vim", "C-b", (50, 5), (12, 3), (50, 5), 0),
+            ("vim", "C-b", (0, 5), (3, 3), (0, 0), 0),
+            ("vim", "3 C-b", (10, 5), (12, 3), (2, 4), 0),
+            // Half of the six lines shown.
+            ("vim", "C-d", (10, 6), (11, 3), (14, 3), 13),
+            ("vim", "C-d", (10, 6), (10, 3), (13, 0), 13),
+            ("vim", "C-d", (10, 6), (15, 3), (15, 3), 13),
+            ("vim", "2 0 C-d", (10, 6), (11, 3), (15, 0), 15),
+            ("vim", "C-d", (94, 6), (95, 3), (98, 3), 94),
+            ("vim", "C-u", (10, 6), (14, 3), (11, 3), 7),
+            ("vim", "C-u", (10, 6), (12, 3), (10, 5), 7),
+            ("vim", "2 0 C-u", (30, 6), (32, 3), (30, 5), 10),
+            ("vim", "C-u", (0, 6), (5, 3), (2, 3), 0),
+        ];
+        for &(package, keys, (top, height), caret, to, from) in cases {
+            let mut paged = Paged::new(package, top, height);
+            paged.put(&[caret]);
+            paged.press(keys);
+            let name = format!("{package} {keys} at {caret:?} in {height} from {top}");
+            assert_eq!(paged.carets(), [to], "{name}");
+            assert_eq!(paged.asked(), Some(from), "{name}");
+        }
+    }
+
+    /// An operator takes the text up to where the caret would go. The caret is
+    /// not on that page, so the window is not asked to turn it.
+    #[tokio::test]
+    async fn a_page_as_an_operators_motion_scrolls_no_wrapped_window() {
+        let mut paged = Paged::new("vim", 10, 5);
+        paged.put(&[(12, 0)]);
+        paged.press("y C-f");
+        assert_eq!((paged.carets(), paged.asked()), (vec![(12, 0)], None));
+        paged.press("d C-f");
+        assert_eq!((paged.carets(), paged.asked()), (vec![(12, 0)], None));
+        let text = view_text(&paged.rt, paged.view);
+        assert!(text.contains("row 11\nrow 14\n"), "{text}");
+        // Up, to the start of the first line shown, and to the end of the text.
+        for (keys, caret, left) in [
+            ("d C-b", (12, 0), "row 9\nrow 12\n"),
+            ("d C-b", (12, 4), "row 9\n12\n"),
+            // The caret is where that would go, so the line above is taken.
+            ("d C-b", (10, 0), "row 8\nrow 10\n"),
+            ("d C-u", (10, 0), "row 8\nrow 10\n"),
+            ("c C-b", (10, 0), "row 8\n\nrow 10\n"),
+            ("d C-u", (12, 4), "row 9\n12\n"),
+            ("c C-b", (12, 4), "row 9\n12\n"),
+            ("d 2 C-b", (12, 4), "row 5\n12\n"),
+            ("d C-f", (97, 0), "row 96"),
+        ] {
+            let mut paged = Paged::new("vim", if caret.0 > 90 { 95 } else { 10 }, 5);
+            paged.put(&[caret]);
+            paged.press(keys);
+            assert_eq!(paged.asked(), None, "{keys}");
+            let text = view_text(&paged.rt, paged.view);
+            let whole = text.contains(left) && (caret.0 < 90 || text.ends_with(left));
+            assert!(whole, "{keys} at {caret:?}: {text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_page_extends_a_selection_in_a_wrapped_view() {
+        for (package, keys) in [("vim", "v C-f"), ("emacs", "C-@ C-v")] {
+            let mut paged = Paged::new(package, 10, 5);
+            paged.put(&[(12, 3)]);
+            paged.press(keys);
+            let (anchor, head) = primary_selection(&paged.rt, paged.view);
+            let text = view_text(&paged.rt, paged.view);
+            assert!(text[anchor..].starts_with(" 12\n"), "{package}");
+            // Vim's selection holds the character its caret is on.
+            let head = if package == "vim" { head - 1 } else { head };
+            assert!(text[head..].starts_with("row 14\n"), "{package}");
+            assert_eq!(paged.asked(), Some(14), "{package}");
+        }
+    }
+
+    /// The head of a selection of whole lines is on the line before its caret,
+    /// which is all else there is on screen here.
+    #[tokio::test]
+    async fn a_page_up_with_whole_lines_selected_goes_past_a_line_that_fills_the_window() {
+        let mut paged = Paged::new("vim", 20, 2);
+        paged.put(&[(15, 0)]);
+        paged.press("V 5 j");
+        assert_eq!(paged.carets(), [(21, 0)]);
+        paged.press("C-b");
+        assert_eq!((paged.carets(), paged.asked()), (vec![(20, 0)], Some(0)));
+        // The caret's line can fill the window as well.
+        let mut paged = Paged::new("vim", 21, 1);
+        paged.put(&[(15, 0)]);
+        paged.press("V 5 j");
+        paged.press("C-b");
+        assert_eq!((paged.carets(), paged.asked()), (vec![(20, 0)], Some(0)));
+    }
+
+    #[tokio::test]
+    async fn every_caret_moves_as_far_as_the_one_that_turns_a_wrapped_page() {
+        let mut paged = Paged::new("vim", 10, 5);
+        paged.put(&[(12, 3), (20, 5), (98, 1)]);
+        paged.press("C-f");
+        assert_eq!(paged.carets(), [(14, 0), (22, 5), (99, 1)]);
+        assert_eq!(paged.asked(), Some(14));
+    }
+
+    /// Vim gives a motion the character the caret is on, which in visual is not
+    /// where the selection ends.
+    #[tokio::test]
+    async fn the_primary_caret_turns_a_wrapped_page_among_others_in_visual() {
+        for (keys, to) in [("v C-f", (14, 0)), ("v C-b", (10, 5)), ("v 9 C-d", (14, 0))] {
+            for others in [&[][..], &[(20, 1)], &[(5, 1), (20, 1)]] {
+                let mut paged = Paged::new("vim", 10, 5);
+                paged.put(&[&[(12, 3)], others].concat());
+                paged.press(keys);
+                let (anchor, head) = primary_selection(&paged.rt, paged.view);
+                // Forward, the selection holds the character its caret is on.
+                let caret = if head > anchor { head - 1 } else { head };
+                assert_eq!(paged.at(caret), to, "{keys} beside {others:?}");
+            }
+        }
+    }
+
+    /// One request for all of them. The next press is another one, also when it
+    /// runs the same motion again.
+    #[tokio::test]
+    async fn a_wrapped_page_is_turned_once_for_all_carets() {
+        let mut paged = Paged::new("", 10, 5);
+        paged
+            .rt
+            .exec(
+                r#"iota.keymap.base["<f9>"] = function(ctx)
+                     local page = iota.op.page_motion(ctx, true)
+                     iota.op.move(ctx, page)
+                     iota.op.move(ctx, page)
+                   end"#,
+            )
+            .unwrap();
+        paged.put(&[(12, 3), (20, 5), (30, 1)]);
+        paged.press("<pagedown>");
+        assert_eq!(paged.carets(), [(14, 0), (22, 5), (32, 1)]);
+        assert_eq!(paged.requests(), 1);
+        paged.press("<f9>");
+        assert_eq!(paged.carets(), [(22, 0), (30, 5), (40, 1)]);
+        assert_eq!(paged.requests(), 3);
+    }
+
+    #[tokio::test]
+    async fn dot_takes_a_page_from_where_each_caret_is_in_a_wrapped_view() {
+        let mut paged = Paged::new("vim", 10, 5);
+        paged.put(&[(12, 0), (30, 0), (50, 0)]);
+        paged.press("d C-f");
+        // Two lines each, from the caret to the last line shown.
+        assert_eq!(paged.lines([12, 28, 46]), ["row 14", "row 32", "row 52"]);
+        paged.press("j");
+        paged.press(".");
+        // One each: the last line shown is the next one.
+        let after = paged.lines([12, 13, 27, 28, 44, 45]);
+        let rows = [14, 16, 32, 34, 52, 54].map(|row| format!("row {row}"));
+        assert_eq!(after, rows);
+    }
+
+    #[tokio::test]
+    async fn show_from_takes_any_number_for_a_line() {
+        let paged = Paged::new("vim", 10, 5);
+        for (line, asked) in [(-3, 0), (0, 0), (42, 42), (99, 99), (1_000, 99)] {
+            paged
+                .rt
+                .exec(&format!("iota.buffers()[1]:views()[1]:show_from({line})"))
+                .unwrap();
+            assert_eq!(paged.asked(), Some(asked));
+        }
+    }
+
+    #[tokio::test]
+    async fn viewport_says_whether_lines_wrap() {
+        let paged = Paged::new("vim", 10, 5);
+        let wraps = || -> bool {
+            let ask = "return iota.buffers()[1]:views()[1]:viewport().wraps";
+            paged.rt.eval(ask).unwrap()
+        };
+        assert!(wraps());
+        paged
+            .rt
+            .exec("iota.buffers()[1]:set_cell_grid(true)")
+            .unwrap();
+        assert!(!wraps(), "a cell grid does not");
     }
 
     // ── The cua package (Slice G-2) ───────────────────────────────────

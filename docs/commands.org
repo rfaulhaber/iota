@@ -142,7 +142,7 @@ Rust changes. No wire change.
 - MX-4 :: *The invocation line's parse is unchanged; a prompted value
   is the whole line.* =M-x replace-interactive foo bar= still splits on
   whitespace (or through vim's ex grammar) into two raw arguments, and
-  nothing is prompted. The exception is a last parameter of type =path=, which takes the rest of the line, since file names contain spaces (=iota.command.split_args=). =M-x replace-interactive= alone prompts twice,
+  nothing is prompted. The exception is a parameter that names a file or a buffer, which takes the rest of the line, since those names contain spaces (=iota.command.split_args=): a last parameter of type =path= or =buffer=, or a =buffer= with only a =choice= after it, like =kill-buffer='s =!=, which is split off the end first. =M-x replace-interactive= alone prompts twice,
   and =Replace: foo bar= is the one value =foo bar=.
 
   /Rationale:/ Tokenizing the invocation line is package policy
@@ -276,7 +276,7 @@ optional fields:
 | =choices=  | array of strings (=type = "choice"=)                      | The candidates and the validation set                                |
 | =prompt=   | string; default =name .. ": "=                            | The prompt prefix; a default shows as =(default X)= before the =: = (MX-6) |
 | =optional= | boolean or =fn(ctx) → boolean=; default =false=           | Never prompted; =nil= to the body when missing                       |
-| =default=  | string or =fn(ctx, sofar) → string?=                      | Shown in the prompt, taken on an empty submit                        |
+| =default=  | string or =fn(ctx, sofar) → string?, value?=              | Taken on an empty submit: =value= if given, else the text shown      |
 | =complete= | =fn(ctx, prefix, sofar) → array of strings?=              | Replaces the type's candidates                                       |
 | =validate= | =fn(raw, ctx, sofar) → value \vert nil, message=          | Replaces the type's coercion                                         |
 | =history=  | string; default the type name                             | The =iota.history= ring the prompt walks                             |
@@ -392,8 +392,8 @@ prompt; "keep" means the command reads =ctx.args= as today.
 | =describe-setting=       | =name: setting=                                                                          | MXS-1 |                                                                 |
 | =replace-interactive=    | =pattern "Replace: "=; =replacement "With: "=                                            | MXS-1 |                                                                 |
 | =replace=                | =pattern "Replace all: "=; =replacement "With: "=                                        | MXS-1 |                                                                 |
-| =buffer=                 | =name: buffer "Buffer: " default = the alternate buffer's name=                          | MXS-1 | the emacs =C-x b= body becomes a call with no args              |
-| =kill-buffer=            | =name: buffer optional=; =force: string optional=                                        | MXS-2 | declare for the signature; no prompt                            |
+| =buffer=                 | =name: buffer "Buffer: " default = the alternate buffer, by identity=                    | MXS-1 | the emacs =C-x b= body becomes a call with no args              |
+| =kill-buffer=            | =name: buffer optional=; =force: choice "!" optional=                                    | MXS-2 | declare for the signature; no prompt                            |
 | =set-language=           | =name: string=                                                                           | MXS-2 | no grammar list accessor today; =complete= when one exists      |
 | =project-search=         | =pattern "Project search: "=                                                             | MXS-2 | today joins every token; the whole prompted line is one pattern |
 | =workspace-open=         | =dir: path "Workspace: "=                                                                | MXS-2 |                                                                 |
@@ -666,7 +666,9 @@ particulars:
   default.
 - /Descriptions./ Every usage tail went; the signature renders it.
   =describe-key=, =goto-line= and vim's =b=/=bd=/=bdelete= keep reading
-  =ctx.args= (§7's "keep" rows) and lost only the tail; =describe-key=
+  =ctx.args= (§7's "keep" rows) and lost only the tail (vim's three have
+  since declared the buffer they take, so that its name may hold spaces);
+  =describe-key=
   declares nothing because its arguments are a key sequence of any
   length, which no single parameter renders. Vim's =s= keeps its
   grammar in the description (=[range]s/…/…/[flags]=): a delimiter

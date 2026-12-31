@@ -12,31 +12,35 @@
 //! Each [`Buffer`](crate::buffer::Buffer) owns one `ScrollAnchors` and steps
 //! it through every change on its single mutation path; a
 //! [`View`](crate::view::View) holds the id of its own and frees it when it
-//! closes.
+//! closes, and so does each window that shows the view at a place of its own.
 
 use slotmap::{SlotMap, new_key_type};
 
 use crate::textstore::TextStore;
+use crate::view::ViewId;
 
 new_key_type! {
     /// Stable identifier for an anchor within a buffer's [`ScrollAnchors`].
     pub struct AnchorId;
 }
 
-/// What the last deletion took the anchor's line with, so the text that takes
-/// its place — a replacement, or an undo — can put the anchor back.
+/// What the last deletion to reach the anchor took, so the text that takes its
+/// place — a replacement, or an undo — can put the anchor back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Cut {
-    /// Lines between the start of the deleted text and the anchor.
-    lines: usize,
-    /// Bytes and line breaks deleted. An insertion of as much at the same
-    /// place is the deletion undone.
+    /// Lines between the start of the deleted text and the anchor, or `None` if
+    /// the text ended there and the anchor's own line is still in place.
+    lines: Option<usize>,
+    /// Bytes and line breaks deleted. An undo or redo that inserts as much at
+    /// the same place is the deletion taken back.
     len: usize,
     breaks: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Anchor {
+    /// The view whose top line this is.
+    view: ViewId,
     /// A line start, except where a deletion joined the anchored line onto
     /// the one before it: there it stays at the join, which is where an undo
     /// splits the two again.
@@ -48,13 +52,21 @@ struct Anchor {
 #[derive(Debug, Default)]
 pub struct ScrollAnchors {
     anchors: SlotMap<AnchorId, Anchor>,
-    /// The anchor of the view making the current edit, if a view is.
-    acting: Option<AnchorId>,
+    /// The view making the current edit, if a view is. All its anchors count
+    /// as acting: windows that mirror a view are typed in alike.
+    acting: Option<ViewId>,
+    /// Whether the changes are an undo or a redo. Only then can an insertion be
+    /// a deletion taken back: what is typed later can have the size of one too.
+    replaying: bool,
 }
 
 impl ScrollAnchors {
-    pub fn insert(&mut self, offset: usize) -> AnchorId {
-        self.anchors.insert(Anchor { offset, cut: None })
+    pub fn insert(&mut self, view: ViewId, offset: usize) -> AnchorId {
+        self.anchors.insert(Anchor {
+            view,
+            offset,
+            cut: None,
+        })
     }
 
     pub fn remove(&mut self, id: AnchorId) {
@@ -67,12 +79,17 @@ impl ScrollAnchors {
 
     pub fn set_offset(&mut self, id: AnchorId, offset: usize) {
         if let Some(anchor) = self.anchors.get_mut(id) {
-            *anchor = Anchor { offset, cut: None };
+            anchor.offset = offset;
+            anchor.cut = None;
         }
     }
 
-    pub fn set_acting(&mut self, id: Option<AnchorId>) {
-        self.acting = id;
+    pub fn set_acting(&mut self, view: Option<ViewId>) {
+        self.acting = view;
+    }
+
+    pub fn set_replaying(&mut self, replaying: bool) {
+        self.replaying = replaying;
     }
 
     pub fn len(&self) -> usize {
@@ -98,8 +115,8 @@ impl ScrollAnchors {
             }
             let first = store.byte_to_line(pos);
             anchor.offset = pos;
-            anchor.cut = (offset < end).then(|| Cut {
-                lines: store.byte_to_line(offset) - first,
+            anchor.cut = Some(Cut {
+                lines: (offset < end).then(|| store.byte_to_line(offset) - first),
                 len,
                 breaks: store.byte_to_line(end) - first,
             });
@@ -112,7 +129,7 @@ impl ScrollAnchors {
     /// deletion at `pos`: the two are one replacement.
     pub fn after_insert(&mut self, store: &dyn TextStore, pos: usize, len: usize, replacing: bool) {
         let end = pos + len;
-        for (id, anchor) in &mut self.anchors {
+        for anchor in self.anchors.values_mut() {
             if anchor.offset < pos {
                 continue;
             }
@@ -122,19 +139,28 @@ impl ScrollAnchors {
             }
             // The insertion is exactly at the anchor.
             let (first, last) = (store.byte_to_line(pos), store.byte_to_line(end));
-            let undone = |cut: &Cut| cut.len == len && cut.breaks == last - first;
-            let cut = anchor.cut.take().filter(|cut| replacing || undone(cut));
-            if let Some(cut) = cut {
-                anchor.offset = store.line_to_byte((first + cut.lines).min(last));
-                continue;
+            if let Some(cut) = anchor.cut.take() {
+                let undone = self.replaying && cut.len == len && cut.breaks == last - first;
+                let back = match cut.lines {
+                    Some(lines) if replacing || undone => {
+                        Some(store.line_to_byte((first + lines).min(last)))
+                    }
+                    None if undone && !replacing => Some(end),
+                    _ => None,
+                };
+                if let Some(offset) = back {
+                    anchor.offset = offset;
+                    continue;
+                }
             }
             // Text put above the top line, which starts wherever its own text
             // went: by another window, or as the replacement of what ended
             // there. The exceptions are the window doing the typing, whose top
-            // line stays where it is, and the end of the buffer, where the top
-            // line has no text to keep and what arrives is what it was empty
-            // for.
-            let above = replacing || (self.acting != Some(id) && end < store.len_bytes());
+            // line stays where it is, and the two ends of the buffer: at its
+            // end the top line has no text to keep and what arrives is what it
+            // was empty for, and a window at the very top shows the top.
+            let inside = pos > 0 && end < store.len_bytes();
+            let above = replacing || (self.acting != Some(anchor.view) && inside);
             if above {
                 let at_start = store.line_to_byte(first) == pos;
                 anchor.offset = if at_start {
@@ -169,7 +195,8 @@ mod tests {
     fn scroll_to(ed: &mut Editor, view: ViewId, line: usize) {
         let (view, buffer) = ed.view_and_buffer_mut(view).unwrap();
         let offset = buffer.line_to_byte(line).unwrap();
-        view.set_scroll_top(buffer, offset);
+        let rows = view.viewport_height();
+        view.set_visible(buffer, offset, rows, false);
     }
 
     /// The text of the view's top line, and its number.
@@ -255,6 +282,53 @@ mod tests {
     }
 
     #[test]
+    fn undoing_a_deletion_that_ended_at_the_top_line_returns_the_window() {
+        // Up to the top line from the start of the text, and from further down.
+        for first in [0, 3] {
+            let (mut ed, b, typing, watching) = two_windows(5);
+            scroll_to(&mut ed, typing, 5);
+            let (from, to) = (at_line(&ed, b, first), at_line(&ed, b, 5));
+            for _ in 0..2 {
+                ed.edit(typing, &[delete(from, to)]).unwrap();
+                assert_eq!(top(&ed, watching), ("line 5".into(), first));
+                assert_eq!(top(&ed, typing), ("line 5".into(), first));
+                ed.undo(typing).unwrap();
+                assert_eq!(top(&ed, watching), ("line 5".into(), 5));
+                assert_eq!(top(&ed, typing), ("line 5".into(), 5));
+            }
+        }
+    }
+
+    #[test]
+    fn other_text_where_the_lines_above_were_deleted_is_not_an_undo() {
+        let (mut ed, b, typing, watching) = two_windows(5);
+        let end = at_line(&ed, b, 5);
+        ed.edit(typing, &[delete(0, end)]).unwrap();
+        ed.edit(typing, &[insert(0, "head\n")]).unwrap();
+        assert_eq!(top(&ed, watching), ("head".into(), 0));
+        // Nor does what was deleted before it count any longer.
+        ed.undo(typing).unwrap();
+        assert_eq!(top(&ed, watching), ("line 5".into(), 0));
+    }
+
+    #[test]
+    fn a_line_typed_long_after_one_like_it_was_deleted_is_not_an_undo() {
+        let (mut ed, b, typing, watching) = two_windows(5);
+        let start = at_line(&ed, b, 5);
+        ed.edit(typing, &[insert(start, "\n")]).unwrap();
+        scroll_to(&mut ed, typing, 6);
+        scroll_to(&mut ed, watching, 6);
+        ed.edit(typing, &[delete(start, start + 1)]).unwrap();
+        for view in [typing, watching] {
+            assert_eq!(top(&ed, view), ("line 5".into(), 5));
+        }
+        // The same bytes at the same place: a new line, where it is typed.
+        ed.edit(typing, &[insert(start, "\n")]).unwrap();
+        assert_eq!(top(&ed, typing), (String::new(), 5));
+        assert_eq!(top(&ed, watching), ("line 5".into(), 6));
+    }
+
+    #[test]
     fn a_line_put_where_the_top_one_was_deleted_goes_above() {
         // One byte out, one byte in, and not an undo.
         let (mut ed, b, typing, watching) = two_windows(5);
@@ -321,6 +395,36 @@ mod tests {
     }
 
     #[test]
+    fn text_put_at_the_very_top_shows() {
+        let (mut ed, _, typing, watching) = two_windows(0);
+        ed.edit(typing, &[insert(0, "head\n")]).unwrap();
+        assert_eq!(top(&ed, watching), ("head".into(), 0));
+
+        // Replacing the lines above the top one still leaves it on top.
+        let (mut ed, b, typing, watching) = two_windows(5);
+        let end = at_line(&ed, b, 5);
+        ed.edit(typing, &[delete(0, end), insert(0, "head\n")])
+            .unwrap();
+        assert_eq!(top(&ed, watching), ("line 5".into(), 1));
+    }
+
+    #[test]
+    fn every_anchor_of_the_typing_view_stays() {
+        let (mut ed, b, typing, watching) = two_windows(5);
+        let start = at_line(&ed, b, 5);
+        let buffer = ed.buffer_mut(b).unwrap();
+        let [mirror, other] = [typing, watching].map(|view| {
+            let anchor = buffer.create_scroll_anchor(view);
+            buffer.set_scroll_anchor(anchor, start);
+            anchor
+        });
+        ed.edit(typing, &[insert(start, "new\n")]).unwrap();
+        let buffer = ed.buffer(b).unwrap();
+        assert_eq!(buffer.scroll_anchor(mirror), Some(start));
+        assert_eq!(buffer.scroll_anchor(other), Some(start + 4));
+    }
+
+    #[test]
     fn a_failed_edit_leaves_no_window_acting() {
         let (mut ed, b, typing, watching) = two_windows(5);
         scroll_to(&mut ed, typing, 5);
@@ -333,9 +437,11 @@ mod tests {
     #[test]
     fn anchors_live_and_die_with_their_views() {
         let (mut ed, b, typing, watching) = two_windows(5);
-        assert_eq!(ed.buffer(b).unwrap().scroll_anchor_count(), 2);
+        // For what is on screen, for what a command asks to be there, and for
+        // what will be.
+        assert_eq!(ed.buffer(b).unwrap().scroll_anchor_count(), 6);
         ed.close_view(watching).unwrap();
-        assert_eq!(ed.buffer(b).unwrap().scroll_anchor_count(), 1);
+        assert_eq!(ed.buffer(b).unwrap().scroll_anchor_count(), 3);
         ed.close_view(typing).unwrap();
         assert_eq!(ed.buffer(b).unwrap().scroll_anchor_count(), 0);
     }

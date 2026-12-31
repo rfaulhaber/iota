@@ -14,12 +14,14 @@
 
 use std::cell::RefCell;
 use std::io::{self, BufRead, Write};
+use std::ops::Range;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use iota_client::{Client, printable};
+use iota_client::{Client, ViewState, printable, printable_line};
 use iota_protocol::{
-    CursorShape, KeyCode, KeyEvent, Modifiers, PanelAnchor, Style, StyledSpan, UnderlineKind,
+    CursorShape, KeyCode, KeyEvent, LineHint, Modifiers, PanelAnchor, Style, StyledSpan,
+    UnderlineKind, ViewHint, ViewId,
 };
 
 /// Run the REPL until the user quits, the input ends, or the server shuts down.
@@ -166,16 +168,9 @@ pub fn run<R: BufRead + 'static, W: Write + 'static>(
                 continue;
             }
             Action::Detach => {
-                // Fire-and-forget (P4-17): no reply to tick for, so drain
-                // whatever the server already pushed and reprint directly.
                 if client.detach().is_err() {
                     break;
                 }
-                if client.drain().is_err() {
-                    break;
-                }
-                render(client, &mut *output.borrow_mut())?;
-                continue;
             }
             Action::Bench { n, key, label } => {
                 // Each iteration's timer spans exactly the round trip G5-4
@@ -516,9 +511,13 @@ fn format_duration(d: Duration) -> String {
 
 fn render<W: Write>(client: &Client, output: &mut W) -> io::Result<()> {
     let version = client.protocol_version();
+    let view_marks = client
+        .primary_view()
+        .map(|(_, view)| view_marks(view))
+        .unwrap_or_default();
     writeln!(
         output,
-        "── {} · protocol {}.{} ──",
+        "── {} · protocol {}.{}{view_marks} ──",
         client.server_name(),
         version.major,
         version.minor
@@ -529,14 +528,15 @@ fn render<W: Write>(client: &Client, output: &mut W) -> io::Result<()> {
         if view.lines.is_empty() {
             writeln!(output, "(empty buffer)")?;
         }
-        for (&line, spans) in &view.lines {
+        for (&line, spans) in view.lines.range(window_lines(client, view_id, view)) {
             let text = ansi_line(client, spans);
             let marker = if cursor.is_some_and(|c| c.line == line) {
                 '>'
             } else {
                 ' '
             };
-            writeln!(output, "{marker}{line:>3} │ {text}")?;
+            let hints = view.line_hints.get(&line).map_or(&[][..], Vec::as_slice);
+            writeln!(output, "{marker}{line:>3} │ {text}{}", hint_marks(hints))?;
         }
         if let Some(c) = cursor {
             // Non-`None` only once a mode-hook has pushed a `CursorStyle`
@@ -561,14 +561,19 @@ fn render<W: Write>(client: &Client, output: &mut W) -> io::Result<()> {
                 PanelAnchor::EchoArea => "echo".to_owned(),
             };
             writeln!(output, "panel ({anchor}):")?;
-            for (row, spans) in panel.rows.iter().enumerate() {
-                let marker = if panel.selected == Some(row as u32) {
+            for (index, row) in panel.rows.iter().enumerate() {
+                let marker = if panel.selected == Some(index as u32) {
                     '*'
                 } else {
                     ' '
                 };
-                let text: String = spans.spans.iter().map(|span| span.text.as_str()).collect();
-                writeln!(output, "  {marker} {}", printable(&text))?;
+                let text: String = row.spans.iter().map(|span| span.text.as_str()).collect();
+                writeln!(
+                    output,
+                    "  {marker} {}{}",
+                    printable_line(&text),
+                    hint_marks(&row.hints)
+                )?;
             }
         }
     } else {
@@ -576,12 +581,55 @@ fn render<W: Write>(client: &Client, output: &mut W) -> io::Result<()> {
     }
 
     if !client.status().is_empty() {
-        writeln!(output, "status: {}", printable(client.status()))?;
+        writeln!(output, "status: {}", printable_line(client.status()))?;
     }
     if !client.message().is_empty() {
-        writeln!(output, "message: {}", printable(client.message()))?;
+        writeln!(output, "message: {}", printable_line(client.message()))?;
     }
     Ok(())
+}
+
+/// The lines `view` shows, one a row. A view that wraps comes with more on
+/// either side, for a client that lays out its rows.
+fn window_lines(client: &Client, view_id: ViewId, view: &ViewState) -> Range<u64> {
+    let windows = client.layout().map_or(&[][..], |layout| &layout.windows);
+    // The windows of a split each have a status row.
+    let status = u32::from(windows.len() >= 2);
+    let named = windows.iter().filter(|window| window.view == view_id);
+    let named = named.map(|window| window.height.saturating_sub(status).max(1));
+    // A view the layout does not name has the whole area to itself.
+    let area = windows.iter().map(|window| window.y + window.height).max();
+    let rows = named.min().or(area).map_or(u64::MAX, u64::from);
+    let top = view.place.top_line;
+    top..top.saturating_add(rows)
+}
+
+/// A line's hints as plain markers for the end of its text, or nothing.
+fn hint_marks(hints: &[LineHint]) -> String {
+    hints
+        .iter()
+        .map(|hint| match hint {
+            LineHint::Fill(style) => format!(" fill({})", style.0),
+            LineHint::Sign(sign) => format!(" sign({})", printable_line(&sign.text)),
+        })
+        .collect()
+}
+
+/// A view's name and hints for the header line, or nothing.
+fn view_marks(view: &ViewState) -> String {
+    let name = view
+        .name
+        .iter()
+        .map(|name| format!(" · {}", printable_line(name)));
+    let hints = view.hints.iter().map(|hint| {
+        let hint = match hint {
+            ViewHint::NoLineNumbers => "no-line-numbers",
+            ViewHint::Wrap => "wrap",
+            ViewHint::CellGrid => "cell-grid",
+        };
+        format!(" · {hint}")
+    });
+    name.chain(hints).collect()
 }
 
 fn shape_name(shape: CursorShape) -> &'static str {
@@ -617,6 +665,9 @@ fn sgr(style: &Style) -> Option<String> {
     if style.bold {
         codes.push("1".to_owned());
     }
+    if style.dim() {
+        codes.push("2".to_owned());
+    }
     if style.italic {
         codes.push("3".to_owned());
     }
@@ -634,6 +685,9 @@ fn sgr(style: &Style) -> Option<String> {
             }
             .to_owned(),
         );
+    }
+    if style.reverse() {
+        codes.push("7".to_owned());
     }
     if style.strikethrough {
         codes.push("9".to_owned());
@@ -744,6 +798,19 @@ mod tests {
             }
             other => panic!("expected Keys, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn dim_and_reverse_are_sgr_parameters() {
+        let attrs = |attrs| Style {
+            attrs,
+            ..Style::default()
+        };
+        assert_eq!(sgr(&attrs(0)), None);
+        assert_eq!(sgr(&attrs(Style::DIM)).as_deref(), Some("2"));
+        assert_eq!(sgr(&attrs(Style::REVERSE)).as_deref(), Some("7"));
+        let both = attrs(Style::DIM | Style::REVERSE);
+        assert_eq!(sgr(&both).as_deref(), Some("2;7"));
     }
 
     #[test]
@@ -879,8 +946,8 @@ mod tests {
         use iota_client::Client;
         use iota_protocol::{
             ClientNotification, ClientRequest, ClientResponse, FromClient, FromServer, HelloResult,
-            PROTOCOL_VERSION, RequestId, ServerNotification, ServerRequest, ServerResponse, ViewId,
-            ViewSnapshot, in_process,
+            PROTOCOL_VERSION, Place, RequestId, ServerNotification, ServerRequest, ServerResponse,
+            ViewId, ViewSnapshot, in_process,
         };
 
         // The fake server drives just the wire-level shape of a prompt round
@@ -909,7 +976,7 @@ mod tests {
                     ViewSnapshot {
                         view: ViewId(1),
                         version: 1,
-                        top_line: 0,
+                        place: Place::default(),
                         lines: vec![],
                         cursors: vec![],
                     },
@@ -951,7 +1018,7 @@ mod tests {
                     ViewSnapshot {
                         view: ViewId(1),
                         version: 2,
-                        top_line: 0,
+                        place: Place::default(),
                         lines: vec![],
                         cursors: vec![],
                     },
@@ -982,12 +1049,194 @@ mod tests {
 
     #[test]
     #[allow(clippy::unwrap_used)]
+    fn hints_print_as_plain_markers() {
+        use iota_client::Client;
+        use iota_protocol::{
+            FromServer, HelloResult, LineUpdate, PROTOCOL_VERSION, Panel, PanelRow, Place,
+            RequestId, ServerNotification, ServerResponse, StyleId, ViewId, ViewInfo, ViewSnapshot,
+            in_process,
+        };
+
+        let spans = |text: &str| {
+            vec![StyledSpan {
+                text: text.to_owned(),
+                style: StyleId(0),
+            }]
+        };
+        let (client_t, server_t) = in_process();
+        server_t
+            .send(FromServer::Response {
+                id: RequestId(0),
+                result: Ok(ServerResponse::Hello(HelloResult {
+                    server_name: "test".to_owned(),
+                    version: PROTOCOL_VERSION,
+                })),
+            })
+            .unwrap();
+        for notification in [
+            ServerNotification::ViewInfo(ViewInfo {
+                view: ViewId(1),
+                path: None,
+                name: Some("results\nof a".to_owned()),
+                hints: vec![ViewHint::NoLineNumbers, ViewHint::Wrap, ViewHint::CellGrid],
+            }),
+            ServerNotification::StatusUpdate {
+                text: "wrote\nit".to_owned(),
+            },
+            ServerNotification::MessageArea {
+                text: "failed\ttwice".to_owned(),
+            },
+            ServerNotification::PanelUpdate(Panel {
+                view: ViewId(1),
+                serial: 1,
+                anchor: PanelAnchor::EchoArea,
+                rows: vec![PanelRow {
+                    spans: spans("a\nrow"),
+                    hints: vec![LineHint::Fill(StyleId(2))],
+                }],
+                selected: None,
+            }),
+            ServerNotification::ViewSnapshot(ViewSnapshot {
+                view: ViewId(1),
+                version: 1,
+                place: Place {
+                    lines: 2,
+                    ..Place::default()
+                },
+                lines: vec![
+                    LineUpdate {
+                        line: 0,
+                        spans: spans("added"),
+                        hints: vec![
+                            LineHint::Fill(StyleId(7)),
+                            LineHint::Sign(spans("+\n-").remove(0)),
+                        ],
+                    },
+                    LineUpdate {
+                        line: 1,
+                        spans: spans("plain"),
+                        hints: vec![],
+                    },
+                ],
+                cursors: vec![],
+            }),
+        ] {
+            server_t
+                .send(FromServer::Notification(notification))
+                .unwrap();
+        }
+
+        let client = Client::connect(client_t, "test").unwrap();
+        let mut out = Vec::new();
+        render(&client, &mut out).unwrap();
+        let printed = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = printed.lines().collect();
+        assert_eq!(
+            lines,
+            [
+                "── test · protocol 3.0 · results of a · no-line-numbers · wrap · cell-grid ──",
+                "   0 │ added fill(7) sign(+ -)",
+                "   1 │ plain",
+                "panel (echo):",
+                "    a row fill(2)",
+                "status: wrote it",
+                "message: failed twice",
+            ]
+        );
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_wrapped_view_prints_the_lines_of_its_window() {
+        use iota_client::Client;
+        use iota_protocol::{
+            CursorMarker, FromServer, HelloResult, Layout, LineUpdate, PROTOCOL_VERSION, Place,
+            RequestId, ServerNotification, ServerResponse, StyleId, ViewSnapshot, Window, WindowId,
+            in_process,
+        };
+
+        let window = |view, y, height| Window {
+            id: WindowId(u64::from(y)),
+            view: ViewId(view),
+            x: 0,
+            y,
+            width: 80,
+            height,
+        };
+        let layouts = [
+            (vec![window(1, 0, 3)], 6..9),
+            // Half of a split, of which one row is its status.
+            (vec![window(2, 0, 3), window(1, 3, 3)], 6..8),
+            // A view the client went back to since.
+            (vec![window(2, 0, 3)], 6..9),
+            (vec![], 6..12),
+        ];
+        for (windows, shown) in layouts {
+            let (client_t, server_t) = in_process();
+            server_t
+                .send(FromServer::Response {
+                    id: RequestId(0),
+                    result: Ok(ServerResponse::Hello(HelloResult {
+                        server_name: "test".to_owned(),
+                        version: PROTOCOL_VERSION,
+                    })),
+                })
+                .unwrap();
+            let line = |line| LineUpdate {
+                line,
+                spans: vec![StyledSpan {
+                    text: format!("text {line}"),
+                    style: StyleId(0),
+                }],
+                hints: vec![],
+            };
+            for notification in [
+                ServerNotification::LayoutUpdate(Layout {
+                    windows,
+                    focused: ViewId(1),
+                }),
+                ServerNotification::ViewSnapshot(ViewSnapshot {
+                    view: ViewId(1),
+                    version: 1,
+                    place: Place {
+                        top_line: 6,
+                        lines: 12,
+                        ..Place::default()
+                    },
+                    lines: (3..12).map(line).collect(),
+                    cursors: vec![CursorMarker {
+                        line: 7,
+                        column: 0,
+                        primary: true,
+                    }],
+                }),
+            ] {
+                server_t
+                    .send(FromServer::Notification(notification))
+                    .unwrap();
+            }
+
+            let client = Client::connect(client_t, "test").unwrap();
+            let mut out = Vec::new();
+            render(&client, &mut out).unwrap();
+            let printed = String::from_utf8(out).unwrap();
+            let lines: Vec<&str> = printed.lines().filter(|line| line.contains('│')).collect();
+            let expected = shown.map(|line| {
+                let marker = if line == 7 { '>' } else { ' ' };
+                format!("{marker}{line:>3} │ text {line}")
+            });
+            assert_eq!(lines, Vec::from_iter(expected));
+        }
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
     fn nothing_printed_from_the_server_carries_a_control_character() {
         use iota_client::Client;
         use iota_protocol::{
-            FromServer, HelloResult, LineUpdate, PROTOCOL_VERSION, Panel, PanelRow, RequestId,
-            ServerNotification, ServerRequest, ServerResponse, StyleId, ViewId, ViewSnapshot,
-            in_process,
+            FromServer, HelloResult, LineUpdate, PROTOCOL_VERSION, Panel, PanelRow, Place,
+            RequestId, ServerNotification, ServerRequest, ServerResponse, StyleId, ViewId,
+            ViewInfo, ViewSnapshot, in_process,
         };
 
         let hostile = |surface: &str| format!("{surface}\x1b]0;x\x07\u{9b}");
@@ -1009,13 +1258,23 @@ mod tests {
             })
             .unwrap();
         for notification in [
+            ServerNotification::ViewInfo(ViewInfo {
+                view: ViewId(1),
+                path: None,
+                name: Some(hostile("name")),
+                hints: vec![],
+            }),
             ServerNotification::ViewSnapshot(ViewSnapshot {
                 view: ViewId(1),
                 version: 1,
-                top_line: 0,
+                place: Place {
+                    lines: 1,
+                    ..Place::default()
+                },
                 lines: vec![LineUpdate {
                     line: 0,
                     spans: spans("text"),
+                    hints: vec![LineHint::Sign(spans("sign").remove(0))],
                 }],
                 cursors: vec![],
             }),
@@ -1027,9 +1286,11 @@ mod tests {
             },
             ServerNotification::PanelUpdate(Panel {
                 view: ViewId(1),
+                serial: 0,
                 anchor: PanelAnchor::EchoArea,
                 rows: vec![PanelRow {
                     spans: spans("panel"),
+                    hints: vec![],
                 }],
                 selected: None,
             }),
@@ -1072,7 +1333,7 @@ mod tests {
             "{printed:?}"
         );
         for surface in [
-            "text", "status", "message", "panel", "clip", "ask", "default",
+            "text", "sign", "name", "status", "message", "panel", "clip", "ask", "default",
         ] {
             assert!(
                 printed.contains(&format!("{surface}^[]0;x^G<9b>")),
@@ -1087,8 +1348,8 @@ mod tests {
         use iota_client::Client;
         use iota_protocol::{
             ClientNotification, ClientRequest, FromClient, FromServer, HelloResult,
-            PROTOCOL_VERSION, ServerNotification, ServerResponse, ViewDelta, ViewId, ViewSnapshot,
-            in_process,
+            PROTOCOL_VERSION, Place, ServerNotification, ServerResponse, ViewDelta, ViewId,
+            ViewSnapshot, in_process,
         };
 
         let (client_t, server_t) = in_process();
@@ -1114,7 +1375,7 @@ mod tests {
                     ViewSnapshot {
                         view: ViewId(1),
                         version: 1,
-                        top_line: 0,
+                        place: Place::default(),
                         lines: vec![],
                         cursors: vec![],
                     },
@@ -1134,8 +1395,7 @@ mod tests {
                         ViewDelta {
                             view: ViewId(1),
                             version: 2 + i,
-                            scroll: None,
-                            truncate: None,
+                            place: Place::default(),
                             lines: vec![],
                             cursors: vec![],
                         },

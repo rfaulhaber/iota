@@ -542,21 +542,49 @@ impl UserData for ViewHandle {
             },
         );
 
-        // The viewport shape (G1-2): 0-based top line (derived from
-        // `scroll_top`, the same conversion the render path uses) and the
-        // view's row count. Page motions and any package's paging policy are
-        // built from this. No setter — scroll intent flows through motions
-        // (the G1-1 follow-caret clamp moves `scroll_top` at render time) or
-        // `ViewportMoved`, never a direct Lua write.
+        // What is on screen (docs/display.org DV-16), in the window of the
+        // client whose input is running: its 0-based first line and how many
+        // lines it shows. Page motions and any package's paging policy are
+        // built from this. `wraps` says whether a line can take several rows,
+        // so that the last line shown can be cut off. `next_top_line` is the
+        // first line there will be, which differs from `top_line` once a command
+        // has moved the caret away or asked for a line since the last render. It
+        // can also differ when the line count is from before a page, and is then
+        // a guess at where the layout will put the window. A macro's next key
+        // finds both where a render would have put them.
         methods.add_method("viewport", |lua, this, ()| {
+            let buffer = Self::with_editor(lua, |editor| {
+                let view = editor.view(this.id).ok_or_else(view_closed)?;
+                Ok(view.buffer_id())
+            })?;
+            // This can run Lua, so it comes before the editor is borrowed.
+            let wraps = crate::display::hints(lua, buffer).wrap;
             Self::with_editor(lua, |editor| {
                 let view = editor.view(this.id).ok_or_else(view_closed)?;
                 let buffer = editor.buffer(view.buffer_id()).ok_or_else(view_closed)?;
-                let top_line = buffer.byte_to_line(view.scroll_top(buffer)).unwrap_or(0);
+                let top_line = view.top_line(buffer).unwrap_or(0);
                 let out = lua.create_table()?;
                 out.set("top_line", top_line)?;
+                let next = view.next_top_line(buffer).unwrap_or(top_line);
+                out.set("next_top_line", next)?;
                 out.set("height", view.viewport_height())?;
+                out.set("wraps", wraps)?;
                 Ok(out)
+            })
+        });
+
+        // Ask every window on the view to begin at `line`, 0-based and clamped
+        // to the lines there are, when it is next drawn. The caret has to be in
+        // sight, so from there a window goes on by the least distance that shows
+        // it: line 0 with a caret further down puts the caret at the bottom,
+        // whatever the window's height (docs/display.org DV-13).
+        methods.add_method("show_from", |lua, this, line: i64| {
+            Self::with_editor_mut(lua, |editor| {
+                let (view, buffer) = editor
+                    .view_and_buffer_mut(this.id)
+                    .ok_or_else(view_closed)?;
+                let line = usize::try_from(line).unwrap_or(0);
+                view.show_from(buffer, line).map_err(mlua::Error::external)
             })
         });
 
@@ -954,6 +982,24 @@ pub fn seed_windows(lua: &mlua::Lua, client: u64, view: ViewId) {
     if let Err(err) = seeded {
         log::warn!("cannot seed the windows of client {client}: {err}");
     }
+}
+
+/// Have the windows that show `buffer`, which is about to close, show something
+/// else (`iota.window.__closing`). A runtime without the window module has none.
+///
+/// Runs Lua: the caller must hold no `app_data` borrow.
+pub(crate) fn leave_buffer(lua: &mlua::Lua, buffer: BufferId) -> mlua::Result<()> {
+    let window = lua
+        .globals()
+        .get::<Table>("iota")
+        .and_then(|iota| iota.get::<Table>("window"));
+    let Ok(window) = window else {
+        return Ok(());
+    };
+    let Some(leave) = window.get::<Option<mlua::Function>>("__closing")? else {
+        return Ok(());
+    };
+    leave.call(crate::buffer::BufferHandle::new(buffer))
 }
 
 /// [`notify_view_closed`] with the view's last position as `payload.snapshot`

@@ -2,17 +2,10 @@
 
 Real gaps iota 1.0 ships with knowingly: each one is something a daily user can notice, none corrupts a file or overwrites one silently, and each entry names the design section that owns its fix. The list began as the alpha checkpoint's scope triage (AC-2, 2026-07-28), was re-read at the beta checkpoint (2026-09-28) and grew by the persistence limitations Phase 11 shipped with (2026-10-12). For 1.0 it was re-read against the code (=docs/documentation_and_polish.org= DP-18): the two entries that were cheap and user-visible were fixed instead — buffer-word completion now splits Unicode words, and tabs render at their stops — and the rest re-ship below. A closed entry stays, marked done, with how it was closed.
 
-* TODO The GUI draws no panel
+* DONE The GUI draws no panel
+CLOSED: [2026-12-30 Wed]
 
-Completion, hover, signature help, the code-action pick and which-key
-all paint through the one server-rendered panel message
-(=docs/completion.org= CP-1, =docs/documentation_and_polish.org= DP-12).
-The TUI and the debug client draw it; the GUI client does not yet
-(=docs/completion.org= CS-1, =docs/gui.org=), so under =--gui= those
-five show nothing — and
-=lsp-code-action= enters its =pick= state with no list on screen
-(=<esc>= or =C-g= leaves it). The GUI is experimental at 1.0 (DP-29);
-drawing the panel is its next slice.
+Completion, hover, signature help, the code-action pick and which-key all paint through the one server-rendered panel message (=docs/completion.org= CP-1, =docs/documentation_and_polish.org= DP-12), which only the TUI and the debug client drew. =iota --gui= draws it too, placed by the rule it shares with the TUI and listed in its accessibility tree with the selected row marked; a left click on a row accepts that candidate or runs that action in both clients (=docs/display.org= DV-11 and DV-12, slice DS-2).
 
 * TODO Injections highlight — but only highlight
 
@@ -76,9 +69,7 @@ window's cursor set, and a restored window's first render scrolls its
 caret into view — so you return to where you were, not necessarily to
 what you were looking at: a window scrolled to show context above or
 below the caret comes back with the caret placed by the follow-caret
-clamp. Scroll stays out by design: scroll intent flows through motions
-(=docs/tui.org= G1-2) and the view deliberately has no scroll setter to
-restore through.
+clamp. The session file does not record the first line.
 
 * TODO Buffers over 16 MiB have no crash-recovery journal
 
@@ -125,9 +116,25 @@ visible on any line the client can lay out, and the client's column
 math is linear in the line. The fix for the cost is a column-clipped
 =LineUpdate=, which needs a window vocabulary the frozen wire does not
 carry: a client→server =Viewport= message carrying the horizontal
-window and a windowed line message, two additive arms at a (2, 2)
+window and a windowed line message, two additive arms at a (3, 1)
 bump, gated on a dogfood complaint about a line over 100 KB
 (=docs/documentation_and_polish.org= DP-16).
+
+* TODO Typing in a line over 60 KB is slow in the GUI
+
+The GUI shapes a line whole each time it changes, whether the line wraps or not (=crates/iota-gui/paint.rs=, =shape_line=). That takes about 1.5 µs a byte: 15 ms for a line of 10 KB, 0.15 s for 100 KB and 1.5 s for 1 MB (measured 2026-12-31, =measure_wrapped_long_line=). An ordinary paragraph is far below a frame. Scrolling and moving the caret do not shape a line again, but growing or shrinking a selection within it does, because the selection is part of its styles. The fix is the column-clipped line of the entry above (=docs/documentation_and_polish.org= DP-16): a client that is sent only the part of a line near its window has only that much to shape.
+
+* TODO A page skips the end of a paragraph taller than the window
+
+With =display.wrap= on, a page begins or ends with a line that was on the page before, so no text is passed over (=docs/display.org= DV-16). A paragraph that takes more rows than the window has is the exception: a page down shows its first rows, the next one begins with the line after it, and a page up shows its last rows. The rows between are reached with the wheel, or by moving the caret into them. The same goes for a page up while the selection grows upward in vim's visual-line state, where the caret stays at the start of its line. The fix is a page counted in rows, which only the client knows.
+
+* TODO One view in two windows of different widths wraps for the narrower one
+
+A view has one scroll position per client, a line and how many of that line's rows are scrolled off, and it is laid out for the narrower of the windows that show the view. In the wider window the same line breaks into fewer rows, so it can begin further down in the text than the narrower one, and the caret can be out of sight there. No ordinary command opens such a layout: =split= gives the second window a view of its own (=docs/display.org= DV-14). The fix is a position per window instead of per view, or one kept as a character of the line.
+
+* TODO A wrapped line can break inside an emoji in the GUI
+
+An emoji of several parts, such as a family joined by zero-width joiners, is one character to the editor. A font without a picture for the whole draws the parts next to each other, and where a row has no room for all of them the GUI breaks the line between two (=docs/display.org= DV-8 wants it whole). The caret and a click treat it as one character, on its first row. The breaks are the text library's (cosmic-text), which goes by glyphs when a word does not fit in a row and has no way to keep some together. The fix is there, or a font that has the picture.
 
 * TODO An indenting newline waits for the parse in a badly broken file
 

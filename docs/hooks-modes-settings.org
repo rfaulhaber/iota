@@ -96,7 +96,10 @@ priority) and running its =enter= hook.
   then registration order* (DESIGN §8.3). Buffer-keyed because a mode reflects
   the file's /type/: two views on one buffer share its modes (like vim's
   named-mark table, §9.5). Categories are data — =iota.mode.categories = { language = 1, service = 2, completion = 3, ui = 4 }= (higher wins,
-  UI > completion > service > language) — user-extensible.
+  UI > completion > service > language) — user-extensible. The array is stored only
+  through =iota.mode.__set_active=, because a change to it can change what a
+  buffer's settings resolve to, and the renderer keeps those (docs/display.org
+  DV-18).
 
 - *M-3 (detection).* =activate= is either a *table*
   ={ extensions = {...}, shebang = "<lua pattern>" }= (declarative: exact match

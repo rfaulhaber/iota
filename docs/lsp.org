@@ -70,7 +70,7 @@ results buffers (SR-6), and the styled-span render bake (TS-3/SR-2).
   33-pin corpus — stays unbuilt. Diagnostics render as a server-side paint
   layer through the existing styled-span bake (L-6); hover and signature help
   render in the message area; references, workspace symbols, and the
-  diagnostics list are results buffers (the SR-6 =*search*= pattern). The
+  diagnostics list are results buffers (as project search has, SR-6). The
   corpus does not move.
 
   /Rationale:/ The freeze is a public differentiator (AC-6) and the house

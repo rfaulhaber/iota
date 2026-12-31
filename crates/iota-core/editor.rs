@@ -166,9 +166,11 @@ impl Editor {
             .buffers
             .get_mut(buffer_id)
             .ok_or(Error::BufferNotFound)?;
-        let mut view = View::new(buffer_id, buffer)?;
-        view.set_state(self.default_view_state.as_str());
-        let view_id = self.views.insert(view);
+        let view_id = self.views.try_insert_with_key(|id| {
+            let mut view = View::with_id(id, buffer_id, buffer)?;
+            view.set_state(self.default_view_state.as_str());
+            Ok::<_, Error>(view)
+        })?;
         self.buffer_views
             .entry(buffer_id)
             .or_default()
@@ -316,10 +318,10 @@ impl Editor {
         }
 
         let before = view.snapshot(buffer);
-        view.forget_drawn_caret(buffer);
-        buffer.set_acting_anchor(Some(view.scroll_anchor()));
+        view.count_own_edit();
+        buffer.set_acting_view(Some(view_id));
         let outcome = f(view, buffer);
-        buffer.set_acting_anchor(None);
+        buffer.set_acting_view(None);
         outcome?;
         let after = view.snapshot(buffer);
         buffer.merge_pending_undo_cursors(view_id, before, after);
@@ -458,10 +460,10 @@ impl Editor {
             .buffers
             .get_mut(view.buffer_id())
             .ok_or(Error::BufferNotFound)?;
-        view.forget_drawn_caret(buffer);
-        buffer.set_acting_anchor(Some(view.scroll_anchor()));
+        view.count_own_edit();
+        buffer.set_acting_view(Some(view_id));
         let step = buffer.undo();
-        buffer.set_acting_anchor(None);
+        buffer.set_acting_view(None);
         let Some(step) = step else {
             return Ok(false);
         };
@@ -481,10 +483,10 @@ impl Editor {
             .buffers
             .get_mut(view.buffer_id())
             .ok_or(Error::BufferNotFound)?;
-        view.forget_drawn_caret(buffer);
-        buffer.set_acting_anchor(Some(view.scroll_anchor()));
+        view.count_own_edit();
+        buffer.set_acting_view(Some(view_id));
         let step = buffer.redo();
-        buffer.set_acting_anchor(None);
+        buffer.set_acting_view(None);
         let Some(step) = step else {
             return Ok(false);
         };
@@ -593,7 +595,7 @@ mod tests {
         let mut ed = Editor::new();
         let b = ed.create_buffer_from_text("hello");
         let v = ed.open_view(b).unwrap();
-        assert_eq!(ed.buffer(b).unwrap().mark_count(), 2);
+        assert_eq!(ed.buffer(b).unwrap().mark_count(), 3);
         ed.close_view(v).unwrap();
         assert_eq!(ed.buffer(b).unwrap().mark_count(), 0);
         assert_eq!(ed.views_of(b).count(), 0);
@@ -742,6 +744,26 @@ mod tests {
         // v1 restored to its pre-edit caret (origin).
         assert_eq!(ed.view(v1).unwrap().primary().head_offset(buffer), Some(0));
         assert_eq!(buffer.text(), "hello world");
+    }
+
+    #[test]
+    fn an_edit_counts_for_the_view_it_was_made_through() {
+        let mut ed = Editor::new();
+        let b = ed.create_buffer_from_text("hello");
+        let views = [ed.open_view(b).unwrap(), ed.open_view(b).unwrap()];
+        let counts = |ed: &Editor| views.map(|view| ed.view(view).unwrap().own_edits());
+        let insert = [EditOp::Insert {
+            at: 0,
+            text: "XX".into(),
+        }];
+        ed.edit(views[0], &insert).unwrap();
+        assert_eq!(counts(&ed), [1, 0]);
+        ed.undo(views[1]).unwrap();
+        assert_eq!(counts(&ed), [1, 1]);
+        ed.redo(views[0]).unwrap();
+        assert_eq!(counts(&ed), [2, 1]);
+        ed.buffer_mut(b).unwrap().insert(0, "XX").unwrap();
+        assert_eq!(counts(&ed), [2, 1]);
     }
 
     // ── Undo grouping (DESIGN §7, decision 16) ───────────────────────
