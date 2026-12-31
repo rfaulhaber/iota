@@ -13,11 +13,11 @@
 
 use iota_protocol::{
     ClientNotification, ClientRequest, ClientResponse, CursorMarker, CursorShape, CursorStyle,
-    FromClient, FromServer, HelloResult, KeyCode, KeyEvent, Layout, LineUpdate, Modifiers,
-    MouseButton, MouseEvent, MouseKind, PROTOCOL_VERSION, Panel, PanelAnchor, PanelRow,
-    ProtocolError, ProtocolVersion, RequestId, Rgb, ServerNotification, ServerRequest,
-    ServerResponse, Style, StyleId, StyleTableUpdate, StyledSpan, UnderlineKind, ViewDelta, ViewId,
-    ViewInfo, ViewSnapshot, Window, WindowId, decode, encode,
+    FromClient, FromServer, HelloResult, KeyCode, KeyEvent, Layout, LineHint, LineUpdate,
+    Modifiers, MouseButton, MouseEvent, MouseKind, PROTOCOL_VERSION, Panel, PanelAnchor, PanelRow,
+    Place, ProtocolError, ProtocolVersion, RequestId, Rgb, ServerNotification, ServerRequest,
+    ServerResponse, Style, StyleId, StyleTableUpdate, StyledSpan, UnderlineKind, ViewDelta,
+    ViewHint, ViewId, ViewInfo, ViewSnapshot, Window, WindowId, decode, encode,
 };
 
 fn to_hex(bytes: &[u8]) -> String {
@@ -57,7 +57,7 @@ fn hello_request() {
                 version: PROTOCOL_VERSION,
             },
         },
-        "81a752657175657374920181a548656c6c6f92a6676f6c64656e920201",
+        "81a752657175657374920181a548656c6c6f92a6676f6c64656e920300",
     );
 }
 
@@ -95,7 +95,7 @@ fn hello_response() {
                 version: PROTOCOL_VERSION,
             })),
         },
-        "81a8526573706f6e7365920181a24f6b81a548656c6c6f92a4696f7461920201",
+        "81a8526573706f6e7365920181a24f6b81a548656c6c6f92a4696f7461920300",
     );
 }
 
@@ -105,7 +105,7 @@ fn style_table_notification() {
         &FromServer::Notification(ServerNotification::StyleTable(StyleTableUpdate {
             entries: vec![(StyleId(0), Style::default())],
         })),
-        "81ac4e6f74696669636174696f6e81aa5374796c655461626c659191920097c0c0c2c2c0c0c2",
+        "81ac4e6f74696669636174696f6e81aa5374796c655461626c659191920098c0c0c2c2c0c0c200",
     );
 }
 
@@ -115,7 +115,7 @@ fn view_delta_notification() {
         &FromServer::Notification(ServerNotification::ViewDelta(ViewDelta {
             view: ViewId(0),
             version: 1,
-            scroll: None,
+            place: Place::default(),
             truncate: None,
             lines: vec![LineUpdate {
                 line: 0,
@@ -123,6 +123,7 @@ fn view_delta_notification() {
                     text: "a".to_owned(),
                     style: StyleId(0),
                 }],
+                hints: Vec::new(),
             }],
             cursors: vec![CursorMarker {
                 line: 0,
@@ -130,7 +131,7 @@ fn view_delta_notification() {
                 primary: true,
             }],
         })),
-        "81ac4e6f74696669636174696f6e81a95669657744656c7461960001c0c09192009192a1610091930001c3",
+        "81ac4e6f74696669636174696f6e81a95669657744656c7461960001940000c200c09193009192a161009091930001c3",
     );
 }
 
@@ -154,10 +155,11 @@ fn styled_style_table_notification() {
                     underline: None,
                     underline_color: None,
                     strikethrough: false,
+                    attrs: 0,
                 },
             )],
         })),
-        "81ac4e6f74696669636174696f6e81aa5374796c655461626c65919192019793ccc678ccddc0c2c3c0c0c2",
+        "81ac4e6f74696669636174696f6e81aa5374796c655461626c65919192019893ccc678ccddc0c2c3c0c0c200",
     );
 }
 
@@ -183,6 +185,7 @@ fn widened_style_table_notification() {
                             b: 0x75,
                         }),
                         strikethrough: false,
+                        attrs: 0,
                     },
                 ),
                 (
@@ -195,11 +198,12 @@ fn widened_style_table_notification() {
                         underline: Some(UnderlineKind::Double),
                         underline_color: None,
                         strikethrough: true,
+                        attrs: 0,
                     },
                 ),
             ],
         })),
-        "81ac4e6f74696669636174696f6e81aa5374796c655461626c659192920297c0c0c2c2a44375726c93cce06c75c2920397c0c0c2c2a6446f75626c65c0c3",
+        "81ac4e6f74696669636174696f6e81aa5374796c655461626c659192920298c0c0c2c2a44375726c93cce06c75c200920398c0c0c2c2a6446f75626c65c0c300",
     );
 }
 
@@ -210,7 +214,7 @@ fn highlighted_view_delta_notification() {
         &FromServer::Notification(ServerNotification::ViewDelta(ViewDelta {
             view: ViewId(0),
             version: 2,
-            scroll: None,
+            place: Place::default(),
             truncate: None,
             lines: vec![LineUpdate {
                 line: 0,
@@ -228,6 +232,7 @@ fn highlighted_view_delta_notification() {
                         style: StyleId(2),
                     },
                 ],
+                hints: Vec::new(),
             }],
             cursors: vec![CursorMarker {
                 line: 0,
@@ -235,7 +240,7 @@ fn highlighted_view_delta_notification() {
                 primary: true,
             }],
         })),
-        "81ac4e6f74696669636174696f6e81a95669657744656c7461960002c0c09192009392a2666e0192a1200092a46d61696e0291930007c3",
+        "81ac4e6f74696669636174696f6e81a95669657744656c7461960002940000c200c09193009392a2666e0192a1200092a46d61696e029091930007c3",
     );
 }
 
@@ -245,10 +250,11 @@ fn view_snapshot_notification() {
         &FromServer::Notification(ServerNotification::ViewSnapshot(ViewSnapshot {
             view: ViewId(0),
             version: 0,
-            top_line: 0,
+            place: Place::default(),
             lines: vec![LineUpdate {
                 line: 0,
                 spans: Vec::new(),
+                hints: Vec::new(),
             }],
             cursors: vec![CursorMarker {
                 line: 0,
@@ -256,7 +262,7 @@ fn view_snapshot_notification() {
                 primary: true,
             }],
         })),
-        "81ac4e6f74696669636174696f6e81ac56696577536e617073686f74950000009192009091930000c3",
+        "81ac4e6f74696669636174696f6e81ac56696577536e617073686f74950000940000c200919300909091930000c3",
     );
 }
 
@@ -331,8 +337,10 @@ fn view_info_notification() {
         &FromServer::Notification(ServerNotification::ViewInfo(ViewInfo {
             view: ViewId(1),
             path: Some("/tmp/example.txt".to_owned()),
+            name: None,
+            hints: Vec::new(),
         })),
-        "81ac4e6f74696669636174696f6e81a856696577496e666f9201b02f746d702f6578616d706c652e747874",
+        "81ac4e6f74696669636174696f6e81a856696577496e666f9401b02f746d702f6578616d706c652e747874c090",
     );
 }
 
@@ -347,6 +355,7 @@ fn panel_update_notification() {
     assert_golden(
         &FromServer::Notification(ServerNotification::PanelUpdate(Panel {
             view: ViewId(1),
+            serial: 6,
             anchor: PanelAnchor::Text { line: 4, col: 2 },
             rows: vec![
                 PanelRow {
@@ -354,17 +363,19 @@ fn panel_update_notification() {
                         text: "hello".to_owned(),
                         style: StyleId(7),
                     }],
+                    hints: Vec::new(),
                 },
                 PanelRow {
                     spans: vec![StyledSpan {
                         text: "help".to_owned(),
                         style: StyleId(8),
                     }],
+                    hints: Vec::new(),
                 },
             ],
             selected: Some(1),
         })),
-        "81ac4e6f74696669636174696f6e81ab50616e656c557064617465940181a45465787492040292919192a568656c6c6f07919192a468656c700801",
+        "81ac4e6f74696669636174696f6e81ab50616e656c55706461746595010681a45465787492040292929192a568656c6c6f0790929192a468656c70089001",
     );
 }
 
@@ -373,16 +384,18 @@ fn panel_update_echo_area_notification() {
     assert_golden(
         &FromServer::Notification(ServerNotification::PanelUpdate(Panel {
             view: ViewId(0),
+            serial: 0,
             anchor: PanelAnchor::EchoArea,
             rows: vec![PanelRow {
                 spans: vec![StyledSpan {
                     text: "edit".to_owned(),
                     style: StyleId(7),
                 }],
+                hints: Vec::new(),
             }],
             selected: None,
         })),
-        "81ac4e6f74696669636174696f6e81ab50616e656c5570646174659400a84563686f4172656191919192a46564697407c0",
+        "81ac4e6f74696669636174696f6e81ab50616e656c557064617465950000a84563686f4172656191929192a4656469740790c0",
     );
 }
 
@@ -564,9 +577,14 @@ fn viewport_moved_notification() {
     assert_golden(
         &FromClient::Notification(ClientNotification::ViewportMoved {
             view: ViewId(0),
-            top_line: 3,
+            serial: 2,
+            version: 7,
+            placement: 1,
+            first_line: 3,
+            line_count: 24,
+            by_user: true,
         }),
-        "81ac4e6f74696669636174696f6e81ad56696577706f72744d6f766564920003",
+        "81ac4e6f74696669636174696f6e81ad56696577706f72744d6f76656497000207010318c3",
     );
 }
 
@@ -576,11 +594,129 @@ fn mouse_notification() {
         &FromClient::Notification(ClientNotification::Mouse(MouseEvent {
             kind: MouseKind::Press(MouseButton::Left),
             view: ViewId(5),
-            row: 2,
+            line: 70_000,
             col: 5,
             modifiers: Modifiers::NONE,
         })),
-        "81ac4e6f74696669636174696f6e81a54d6f7573659581a55072657373a44c65667405020594c2c2c2c2",
+        "81ac4e6f74696669636174696f6e81a54d6f7573659581a55072657373a44c65667405ce000111700594c2c2c2c2",
+    );
+}
+
+// ── Hints and places (docs/display.org DV-2) ───────────────────────
+
+#[test]
+fn line_update_with_hints() {
+    assert_golden(
+        &LineUpdate {
+            line: 3,
+            spans: vec![StyledSpan {
+                text: "added".to_owned(),
+                style: StyleId(1),
+            }],
+            hints: vec![
+                LineHint::Fill(StyleId(7)),
+                LineHint::Sign(StyledSpan {
+                    text: "+".to_owned(),
+                    style: StyleId(3),
+                }),
+            ],
+        },
+        "93039192a56164646564019281a446696c6c0781a45369676e92a12b03",
+    );
+}
+
+/// What an ordinary file's line costs: one byte for the empty hint list.
+#[test]
+fn line_update_without_hints() {
+    assert_golden(
+        &LineUpdate {
+            line: 3,
+            spans: vec![StyledSpan {
+                text: "plain".to_owned(),
+                style: StyleId(1),
+            }],
+            hints: Vec::new(),
+        },
+        "93039192a5706c61696e0190",
+    );
+}
+
+#[test]
+fn view_info_with_a_name_and_hints() {
+    assert_golden(
+        &FromServer::Notification(ServerNotification::ViewInfo(ViewInfo {
+            view: ViewId(1),
+            path: None,
+            name: Some("results".to_owned()),
+            hints: vec![ViewHint::NoLineNumbers, ViewHint::Wrap, ViewHint::CellGrid],
+        })),
+        "81ac4e6f74696669636174696f6e81a856696577496e666f9401c0a7726573756c747393ad4e6f4c696e654e756d62657273a457726170a843656c6c47726964",
+    );
+}
+
+#[test]
+fn dim_and_reverse_style() {
+    let style = Style {
+        attrs: 3,
+        ..Style::default()
+    };
+    assert!(style.dim() && style.reverse());
+    assert_golden(
+        &FromServer::Notification(ServerNotification::StyleTable(StyleTableUpdate {
+            entries: vec![(StyleId(4), style)],
+        })),
+        "81ac4e6f74696669636174696f6e81aa5374796c655461626c659191920498c0c0c2c2c0c0c203",
+    );
+}
+
+const SCROLLED: Place = Place {
+    top_line: 4,
+    placement: 2,
+    following: false,
+    report: 9,
+};
+
+#[test]
+fn view_snapshot_carries_its_place() {
+    assert_golden(
+        &FromServer::Notification(ServerNotification::ViewSnapshot(ViewSnapshot {
+            view: ViewId(0),
+            version: 1,
+            place: SCROLLED,
+            lines: Vec::new(),
+            cursors: Vec::new(),
+        })),
+        "81ac4e6f74696669636174696f6e81ac56696577536e617073686f74950001940402c2099090",
+    );
+}
+
+#[test]
+fn view_delta_carries_its_place() {
+    assert_golden(
+        &FromServer::Notification(ServerNotification::ViewDelta(ViewDelta {
+            view: ViewId(0),
+            version: 1,
+            place: SCROLLED,
+            truncate: None,
+            lines: Vec::new(),
+            cursors: Vec::new(),
+        })),
+        "81ac4e6f74696669636174696f6e81a95669657744656c7461960001940402c209c09090",
+    );
+}
+
+#[test]
+fn panel_click_notification() {
+    assert_golden(
+        &FromClient::Notification(ClientNotification::PanelClick {
+            view: ViewId(1),
+            serial: 6,
+            row: 2,
+            col: 5,
+            kind: MouseKind::Press(MouseButton::Left),
+            modifiers: Modifiers::NONE,
+        }),
+        "81ac4e6f74696669636174696f6e81aa50616e656c436c69636b960106020581a55072657373a44c65667494c2c2c2c2",
     );
 }
 
@@ -607,7 +743,7 @@ fn incompatible_version_error_response() {
                 client: ProtocolVersion::new(1, 0),
             }),
         },
-        "81a8526573706f6e7365920181a345727281b3496e636f6d70617469626c6556657273696f6e92920201920100",
+        "81a8526573706f6e7365920181a345727281b3496e636f6d70617469626c6556657273696f6e92920300920100",
     );
 }
 

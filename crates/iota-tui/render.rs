@@ -694,7 +694,7 @@ mod tests {
     use super::*;
     use iota_protocol::{
         ClientRequest, CursorMarker, FromClient, FromServer, HelloResult, LineUpdate,
-        PROTOCOL_VERSION, PanelRow, ServerNotification, ServerResponse, StyledSpan, ViewId,
+        PROTOCOL_VERSION, PanelRow, Place, ServerNotification, ServerResponse, StyledSpan, ViewId,
         ViewInfo, ViewSnapshot, WindowId, in_process,
     };
     use ratatui::Terminal;
@@ -1030,12 +1030,14 @@ mod tests {
         let view = multi_line_view(&["abcdefghijklmnop", "second"], 0, 0, 12);
         let panel = Panel {
             view: ViewId(1),
+            serial: 0,
             anchor: PanelAnchor::Text { line: 0, col: 10 },
             rows: vec![PanelRow {
                 spans: vec![StyledSpan {
                     text: "hi".to_owned(),
                     style: StyleId(0),
                 }],
+                hints: vec![],
             }],
             selected: None,
         };
@@ -1118,18 +1120,22 @@ mod tests {
                 ServerNotification::ViewInfo(ViewInfo {
                     view: ViewId(1),
                     path: Some(format!("/tmp/{hostile}")),
+                    name: None,
+                    hints: vec![],
                 }),
                 ServerNotification::MessageArea {
                     text: format!("{hostile}\r\t."),
                 },
                 ServerNotification::PanelUpdate(Panel {
                     view: ViewId(2),
+                    serial: 0,
                     anchor: PanelAnchor::Text { line: 0, col: 0 },
                     rows: vec![PanelRow {
                         spans: vec![StyledSpan {
                             text: format!("{hostile}\r\n\n"),
                             style: StyleId(0),
                         }],
+                        hints: vec![],
                     }],
                     selected: None,
                 }),
@@ -1243,12 +1249,14 @@ mod tests {
         // status row, and past the frame in a window without one.
         let panel = Panel {
             view: ViewId(1),
+            serial: 0,
             anchor: PanelAnchor::Text { line: 0, col: 0 },
             rows: vec![PanelRow {
                 spans: vec![StyledSpan {
                     text: "completion".to_owned(),
                     style: StyleId(0),
                 }],
+                hints: vec![],
             }],
             selected: None,
         };
@@ -1278,6 +1286,7 @@ mod tests {
                 text: text.to_owned(),
                 style: StyleId(0),
             }],
+            hints: vec![],
         };
         let anchors = [
             PanelAnchor::Text { line: 0, col: 2 },
@@ -1328,6 +1337,7 @@ mod tests {
                                 },
                                 ServerNotification::PanelUpdate(Panel {
                                     view: ViewId(1),
+                                    serial: 0,
                                     anchor,
                                     rows: vec![row("hello"), row("help"), row("held")],
                                     selected: Some(0),
@@ -1404,7 +1414,7 @@ mod tests {
         ServerNotification::ViewSnapshot(ViewSnapshot {
             view,
             version: 1,
-            top_line: 0,
+            place: Place::default(),
             lines: texts
                 .iter()
                 .enumerate()
@@ -1414,6 +1424,7 @@ mod tests {
                         text: (*text).to_owned(),
                         style: StyleId(0),
                     }],
+                    hints: vec![],
                 })
                 .collect(),
             cursors: vec![CursorMarker {
@@ -1451,6 +1462,8 @@ mod tests {
                 ServerNotification::ViewInfo(ViewInfo {
                     view: ViewId(1),
                     path: Some("/tmp/top.txt".to_owned()),
+                    name: None,
+                    hints: vec![],
                 }),
             ],
             Some(layout),
@@ -1748,6 +1761,7 @@ mod tests {
         let view = multi_line_view(&["hello help he", "second", "third"], 0, 0, 13);
         let panel = Panel {
             view: iota_protocol::ViewId(0),
+            serial: 0,
             anchor: PanelAnchor::Text { line: 0, col: 11 },
             rows: vec![
                 PanelRow {
@@ -1755,12 +1769,14 @@ mod tests {
                         text: "hello".to_owned(),
                         style: StyleId(0),
                     }],
+                    hints: vec![],
                 },
                 PanelRow {
                     spans: vec![iota_protocol::StyledSpan {
                         text: "help".to_owned(),
                         style: StyleId(0),
                     }],
+                    hints: vec![],
                 },
             ],
             selected: None,
@@ -1793,6 +1809,7 @@ mod tests {
         let view = multi_line_view(&["a", "b", "c he"], 0, 2, 4);
         let panel = Panel {
             view: iota_protocol::ViewId(0),
+            serial: 0,
             anchor: PanelAnchor::Text { line: 2, col: 2 },
             rows: vec![
                 PanelRow {
@@ -1800,12 +1817,14 @@ mod tests {
                         text: "x1".to_owned(),
                         style: StyleId(0),
                     }],
+                    hints: vec![],
                 },
                 PanelRow {
                     spans: vec![iota_protocol::StyledSpan {
                         text: "x2".to_owned(),
                         style: StyleId(0),
                     }],
+                    hints: vec![],
                 },
             ],
             selected: None,

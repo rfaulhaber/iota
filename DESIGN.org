@@ -275,9 +275,9 @@ The single most latency-sensitive message. Design rules, learned from
 Neovim's UI-protocol history:
 
 - Deltas are *per view*, scoped to the client-declared viewport, and
-  *line-based*: a =ViewDelta= carries the buffer version it produces, a
-  scroll operation (shift viewport by N lines) when applicable, a list of
-  =(line_index, styled_spans)= replacements for damaged lines only, and a
+  *line-based*: a =ViewDelta= carries the buffer version it produces, the
+  window's =Place=, a list of
+  =(line_index, styled_spans, hints)= replacements for damaged lines only, and a
   =truncate= line count when the buffer shrank (the client evicts cached
   lines at or beyond it — a sparse line cache can't otherwise learn that a
   tail line disappeared).
@@ -289,6 +289,8 @@ Neovim's UI-protocol history:
 - Styles are palette indices into a server-pushed style table
   (=StyleTableUpdate=), not inline color values — keeps per-keystroke
   messages small.
+- Anything drawn beyond styled text is a *hint* (=docs/display.org= DV-1): a =LineHint= on a line or panel row (a fill across the width, a sign in the gutter), a =ViewHint= on =ViewInfo= (no line numbers, wrap, cell grid). A client that ignores every hint still shows usable text. Hints are lists of enum arms, so a later one is additive on the wire. A line with none costs one byte for the empty list.
+- =Place= says where the window is: its top line, how many times the server has moved it, whether it must show the caret, and the highest =ViewportMoved= serial handled. A bare line number cannot tell a scroll from text inserted above, and the serial tells a client that its own scroll has been answered. Every render carries it, and a window whose report changed nothing renders again to carry the acknowledgment.
 - Cursor positions ride in the same =ViewDelta= (atomic with the content they
   refer to — no cursor/content tearing).
 - The protocol uses logical lines and char-scalar columns: a column counts
@@ -303,10 +305,11 @@ Neovim's UI-protocol history:
   discrete viewport states (GU-2, =docs/gui.org=), so no fractional scroll
   offset exists in the view model — pixel geometry is per-client (two
   mirrors at different fonts disagree on it) and stays on the client side
-  of the boundary.
+  of the boundary. A click likewise names a line and a column, since only the
+  client knows which line it drew on a row.
 - Full-view snapshots exist (=ViewSnapshot=) for attach, resize, and recovery
-  after a client reports a damage gap. The skeleton server also snapshots on
-  scroll (a =scroll=-carrying delta is a later optimization) and otherwise
+  after a client reports a damage gap. The server also snapshots on
+  scroll and otherwise
   sends exactly one delta per handled input — possibly line-less, carrying
   only cursors — so "one render message per input" stays the client's
   deterministic sync point.

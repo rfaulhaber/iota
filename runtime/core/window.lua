@@ -615,7 +615,9 @@ end
 -- Click-to-caret (G4-4). The server resolves the wire `view` from the mouse
 -- event and feeds this through the ordinary command seam, so `ctx.view` IS
 -- the clicked view (not necessarily the tree's current focus) and the usual
--- fresh-coroutine/undo-boundary/render machinery applies for free.
+-- fresh-coroutine/undo-boundary/render machinery applies for free. `ctx.args`
+-- is the clicked buffer line and character column, both 0-based; which line
+-- a window row shows is the client's to know.
 --
 -- Focus follows the click, but only when it actually changes a window: a
 -- click in the already-focused window must not emit a layout (no layout
@@ -623,7 +625,7 @@ end
 -- clicked view outside the tree entirely (e.g. a mirrored view no window
 -- here shows) skips the focus step but still places the caret.
 function iota.window.mouse_click(ctx)
-  local row, col = tonumber(ctx.args and ctx.args[1]) or 0, tonumber(ctx.args and ctx.args[2]) or 0
+  local line, col = tonumber(ctx.args and ctx.args[1]) or 0, tonumber(ctx.args and ctx.args[2]) or 0
 
   local t = tree_for(ctx)
   local clicked
@@ -640,12 +642,10 @@ function iota.window.mouse_click(ctx)
     emit(ctx, t)
   end
 
-  -- The viewport's top_line is the server-authoritative scroll (G1-2), not a
-  -- client-cached guess — row is relative to it. position_to_offset (G4-5)
-  -- clamps rather than raising, since a click is a gesture at wherever the
-  -- user aimed. set_selections both breaks undo coalescing and normalizes.
-  local vp = ctx.view:viewport()
-  local off = ctx.buffer:position_to_offset(vp.top_line + row, col)
+  -- position_to_offset (G4-5) clamps rather than raising, since a click is a
+  -- gesture at wherever the user aimed. set_selections both breaks undo
+  -- coalescing and normalizes.
+  local off = ctx.buffer:position_to_offset(line, col)
   ctx.view:set_selections({ { anchor = off, head = off } })
 end
 

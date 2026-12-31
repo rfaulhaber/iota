@@ -1896,11 +1896,15 @@ struct Connection {
     /// What was last rendered per view — the snapshot-vs-delta decision
     /// compares against it (DESIGN §6.3).
     last_render: HashMap<WireViewId, render::RenderState>,
+    /// The highest scroll report (`ViewportMoved` serial) handled per view;
+    /// every render of the view acknowledges it.
+    reports: HashMap<WireViewId, u64>,
     /// The version this connection negotiated at `Hello` (P4-20): the minimum
-    /// of both minors under the shared major. Notifications a lower minor has
-    /// no arm for (panels, (2,1)) are suppressed against it — the client
-    /// would fail to decode them, not skip them. Starts at `(major, 0)`; a
-    /// pre-`Hello` connection receives no gated notification anyway.
+    /// of both minors under the shared major. What a lower minor has no arm
+    /// for is to be withheld against it, by
+    /// [`ProtocolVersion::at_least`] — the client would fail to decode it,
+    /// not skip it. Starts at `(major, 0)`; a pre-`Hello` connection receives
+    /// no notification anyway.
     negotiated: ProtocolVersion,
     /// This connection's high-water mark into the VM-wide style registry
     /// (RV-K1): `render_view` sends everything interned since this mark
@@ -1920,6 +1924,7 @@ impl Connection {
             width: 80,
             layout: None,
             last_render: HashMap::new(),
+            reports: HashMap::new(),
             negotiated: ProtocolVersion::new(PROTOCOL_VERSION.major, 0),
             style_mark: 0,
         }
@@ -2084,11 +2089,12 @@ fn handle_request(
 
             // P4-20: agree to the lower minor under the shared major, the
             // version the server actually speaks to this client — and keep
-            // it: minor-gated notifications (panels, (2,1)) check it at emit.
-            conn.negotiated = ProtocolVersion::new(
-                PROTOCOL_VERSION.major,
-                PROTOCOL_VERSION.minor.min(version.minor),
-            );
+            // it for the notifications a later minor adds.
+            // The minimum is the server's own minor for as long as that is 0,
+            // which is all the lint sees.
+            #[allow(clippy::unnecessary_min_or_max)]
+            let minor = PROTOCOL_VERSION.minor.min(version.minor);
+            conn.negotiated = ProtocolVersion::new(PROTOCOL_VERSION.major, minor);
             transport.send(FromServer::Response {
                 id,
                 result: Ok(ServerResponse::Hello(HelloResult {
@@ -2257,6 +2263,7 @@ fn unregister_views(conn: &mut Connection, cores: &HashSet<CoreViewId>) {
     for wire in stale {
         conn.views.remove(&wire);
         conn.last_render.remove(&wire);
+        conn.reports.remove(&wire);
         if conn.own_view == Some(wire) {
             conn.own_view = None;
         }
@@ -2335,11 +2342,21 @@ fn handle_notification(
                 }
             }
         }
-        ClientNotification::ViewportMoved { view, top_line } => {
+        ClientNotification::ViewportMoved {
+            view,
+            serial,
+            first_line,
+            ..
+        } => {
             if let Some(&core) = conn.views.get(&view) {
-                set_scroll(runtime, core, top_line);
+                set_scroll(runtime, core, first_line);
+                let report = conn.reports.entry(view).or_default();
+                *report = serial.max(*report);
             }
         }
+        // No panel row does anything when clicked; like any input, the click
+        // is still answered by a render.
+        ClientNotification::PanelClick { .. } => {}
         ClientNotification::ExecuteCommand { command, args } => {
             execute_command(
                 runtime, dispatcher, input, client, core_view, transport, &command, &args,
@@ -2359,6 +2376,7 @@ fn handle_notification(
                 if let Some(focused) = conn.focused {
                     conn.views.remove(&focused);
                     conn.last_render.remove(&focused);
+                    conn.reports.remove(&focused);
                 }
                 conn.focused = Some(own);
             }
@@ -2385,7 +2403,7 @@ fn handle_notification(
                     clicked_core_view,
                     transport,
                     "mouse-click",
-                    &[mouse.row.to_string(), mouse.col.to_string()],
+                    &[mouse.line.to_string(), mouse.col.to_string()],
                 )?;
             }
         }
@@ -2433,12 +2451,16 @@ fn set_view_height(runtime: &LuaRuntime, core: CoreViewId, height: u64) {
     }
 }
 
-fn set_scroll(runtime: &LuaRuntime, core: CoreViewId, top_line: u64) {
+/// Scroll `core` to `first_line`, or to the last line when there is no such
+/// line: a wheel turn near the end can ask for one past it.
+fn set_scroll(runtime: &LuaRuntime, core: CoreViewId, first_line: u64) {
     if let Some(mut editor) = runtime.lua().app_data_mut::<Editor>()
         && let Some((view, buffer)) = editor.view_and_buffer_mut(core)
-        && let Ok(offset) = buffer.line_to_byte(top_line as usize)
     {
-        view.set_scroll_top(buffer, offset);
+        let last_line = buffer.len_lines().saturating_sub(1) as u64;
+        if let Ok(offset) = buffer.line_to_byte(first_line.min(last_line) as usize) {
+            view.set_scroll_top(buffer, offset);
+        }
     }
 }
 
@@ -2471,7 +2493,14 @@ fn render_view(
     core_view: CoreViewId,
 ) -> Result<(), Disconnected> {
     let previous = conn.last_render.get(&wire_view).cloned();
-    let rendered = render::render(runtime.lua(), core_view, wire_view, previous.clone());
+    let report = conn.reports.get(&wire_view).copied().unwrap_or(0);
+    let rendered = render::render(
+        runtime.lua(),
+        core_view,
+        wire_view,
+        previous.clone(),
+        report,
+    );
     let Some((message, state)) = rendered else {
         return Ok(());
     };
@@ -2489,6 +2518,8 @@ fn render_view(
             ViewInfo {
                 view: wire_view,
                 path: state.path.clone(),
+                name: None,
+                hints: Vec::new(),
             },
         )))?;
     }
@@ -2505,9 +2536,8 @@ fn render_view(
     }
     // CP-1: a changed panel epoch re-emits the view's panel (or its close)
     // ahead of the render message, so a lockstep client picks up both in one
-    // tick. Suppressed for connections that negotiated below (2,1) — an
-    // older client fails to decode the arm rather than skipping it.
-    if panel_epoch != prev_panel_epoch && conn.negotiated.at_least(2, 1) {
+    // tick.
+    if panel_epoch != prev_panel_epoch {
         transport.send(FromServer::Notification(
             match render::panel(runtime.lua(), core_view, wire_view) {
                 Some(panel) => ServerNotification::PanelUpdate(panel),
@@ -2552,7 +2582,8 @@ fn render_connection(
 /// when the window: mirrors the acting view (F-3, a shared caret/scroll moved
 /// with no version bump); was never rendered or its buffer advanced (P4-10, the
 /// acting delta drained the damage so this re-syncs with a snapshot); was
-/// restyled without an edit; or its rect changed (a split/resize restamped this
+/// restyled without an edit; owes its client the acknowledgment of a scroll
+/// report; or its rect changed (a split/resize restamped this
 /// view's height, G3-3). The snapshot-vs-delta decision itself stays inside
 /// `render`.
 fn needs_resync(
@@ -2577,6 +2608,9 @@ fn needs_resync(
     // Neither does a restyle: a language attached, or a tree that replaced the
     // approximate one this window drew from.
     if last.map(|state| state.syntax_epoch) != Some(view_syntax_epoch(runtime, core)) {
+        return true;
+    }
+    if last.map_or(0, |state| state.report) != conn.reports.get(&wire).copied().unwrap_or(0) {
         return true;
     }
     match (last, view_viewport(runtime, core)) {
@@ -2746,7 +2780,7 @@ mod tests {
     }
 
     use super::*;
-    use iota_protocol::{Style, in_process};
+    use iota_protocol::{Place, Style, in_process};
 
     /// Drive the server with a Hello request and assert it opens a view and
     /// returns a snapshot of the (empty) scratch buffer.
@@ -4687,6 +4721,35 @@ mod tests {
     }
 
     #[test]
+    fn a_2_1_client_is_refused() {
+        let (client, server) = in_process();
+        let handle = std::thread::spawn(move || Server::new().unwrap().run(server));
+
+        client
+            .send(FromClient::Request {
+                id: RequestId(0),
+                request: ClientRequest::Hello {
+                    client_name: "older".to_owned(),
+                    version: ProtocolVersion::new(2, 1),
+                },
+            })
+            .unwrap();
+        assert_eq!(
+            client.recv().unwrap(),
+            FromServer::Response {
+                id: RequestId(0),
+                result: Err(ProtocolError::IncompatibleVersion {
+                    server: PROTOCOL_VERSION,
+                    client: ProtocolVersion::new(2, 1),
+                }),
+            }
+        );
+
+        drop(client);
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
     fn hello_negotiates_the_min_minor() {
         // `HelloResult.version` is the version the server agreed to speak: the
         // lower minor under the shared major (P4-20), not an echo of the client's.
@@ -5282,7 +5345,9 @@ mod tests {
     /// delta or anything else (only snapshots carry the viewport origin).
     fn snapshot_top_line(message: &FromServer) -> Option<u64> {
         match message {
-            FromServer::Notification(ServerNotification::ViewSnapshot(snap)) => Some(snap.top_line),
+            FromServer::Notification(ServerNotification::ViewSnapshot(snap)) => {
+                Some(snap.place.top_line)
+            }
             _ => None,
         }
     }
@@ -5306,6 +5371,40 @@ mod tests {
             client.send(up_key()).unwrap();
             recv_render(client);
         }
+    }
+
+    /// A wheel turn's report: `view` scrolled to `first_line`, as the
+    /// connection's `serial`th for that view.
+    fn scroll_to(view: WireViewId, serial: u64, first_line: u64) -> FromClient {
+        FromClient::Notification(ClientNotification::ViewportMoved {
+            view,
+            serial,
+            version: 0,
+            placement: 0,
+            first_line,
+            line_count: 24,
+            by_user: true,
+        })
+    }
+
+    /// The view, place and first line's text of a render message.
+    fn render_place(message: &FromServer) -> (WireViewId, Place, Option<String>) {
+        let (view, place, lines) = match message {
+            FromServer::Notification(ServerNotification::ViewSnapshot(s)) => {
+                (s.view, s.place, &s.lines)
+            }
+            FromServer::Notification(ServerNotification::ViewDelta(d)) => {
+                (d.view, d.place, &d.lines)
+            }
+            other => panic!("expected a render, got {other:?}"),
+        };
+        let text = lines.first().map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.text.as_str())
+                .collect::<String>()
+        });
+        (view, place, text)
     }
 
     #[test]
@@ -5384,12 +5483,7 @@ mod tests {
         // Peek to line 10 with the caret still at line 0: the render honors the
         // peeked top (no snap-back), because the caret did not move.
         client
-            .send(FromClient::Notification(
-                ClientNotification::ViewportMoved {
-                    view: iota_protocol::ViewId(0),
-                    top_line: 10,
-                },
-            ))
+            .send(scroll_to(iota_protocol::ViewId(0), 1, 10))
             .unwrap();
         assert_eq!(
             snapshot_top_line(&recv_render(&client)),
@@ -5405,6 +5499,80 @@ mod tests {
             Some(1),
             "the next caret motion snaps the viewport back to the caret",
         );
+
+        client
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn a_scroll_is_acknowledged_even_when_it_changes_nothing() {
+        // A client that sent a report waits for the render carrying its
+        // serial, so a scroll that moves nothing has to be answered like one
+        // that does, and one past the end has to land somewhere.
+        let (client, server) = in_process();
+        let handle = std::thread::spawn(move || Server::new().unwrap().run(server));
+        let view = iota_protocol::ViewId(0);
+
+        hello(&client);
+        load_and_top(&client, 40);
+
+        client.send(scroll_to(view, 1, 0)).unwrap();
+        let (_, place, _) = render_place(&recv_render(&client));
+        assert_eq!((place.report, place.top_line), (1, 0));
+
+        client.send(scroll_to(view, 2, 5_000)).unwrap();
+        let (_, place, text) = render_place(&recv_render(&client));
+        assert_eq!((place.report, place.top_line), (2, 39));
+        assert_eq!(text.as_deref(), Some("line39"), "the last line is on top");
+
+        // The acknowledgment stands on later renders, and an older serial
+        // arriving late does not take it back.
+        client.send(scroll_to(view, 1, 39)).unwrap();
+        let (_, place, _) = render_place(&recv_render(&client));
+        assert_eq!(place.report, 2);
+
+        client
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn a_scroll_of_an_unfocused_window_is_acknowledged_there() {
+        let (client, server) = in_process();
+        let handle = std::thread::spawn(move || Server::new().unwrap().run(server));
+
+        hello(&client);
+        resize(&client, 80, 24);
+        client.send(text_input("one\ntwo")).unwrap();
+        recv_render(&client);
+        client.send(execute("split")).unwrap();
+        let layout = recv_layout(&client);
+        let focused = layout.focused;
+        let other = layout
+            .windows
+            .iter()
+            .map(|window| window.view)
+            .find(|&view| view != focused)
+            .unwrap();
+        recv_render(&client);
+        recv_render(&client);
+
+        // Already on top: nothing but the report makes this window stale, and
+        // it is acknowledged once. The keys behind it render the focused view
+        // alone.
+        client.send(scroll_to(other, 1, 0)).unwrap();
+        client.send(up_key()).unwrap();
+        client.send(up_key()).unwrap();
+        let (view, place, _) = render_place(&recv_render(&client));
+        assert_eq!((view, place.report), (focused, 0));
+        let (view, place, _) = render_place(&recv_render(&client));
+        assert_eq!((view, place.report), (other, 1));
+
+        assert_eq!(render_place(&recv_render(&client)).0, focused);
+        assert_eq!(render_place(&recv_render(&client)).0, focused);
 
         client
             .send(FromClient::Notification(ClientNotification::Goodbye))
@@ -5862,7 +6030,7 @@ mod tests {
         // alone, and the epoch `RenderState` carries is the merged one.
         let (runtime, core) = policy_runtime("hello\n");
         let wire = iota_protocol::ViewId(0);
-        let (_, first) = render::render(runtime.lua(), core, wire, None).unwrap();
+        let (_, first) = render::render(runtime.lua(), core, wire, None, 0).unwrap();
         assert_eq!(first.panel_epoch, 0);
         assert!(render::panel(runtime.lua(), core, wire).is_none());
 
@@ -5872,7 +6040,8 @@ mod tests {
                      anchor = { line = 0, col = 2 }, rows = { "doc" } })"#,
             )
             .unwrap();
-        let (_, second) = render::render(runtime.lua(), core, wire, Some(first.clone())).unwrap();
+        let (_, second) =
+            render::render(runtime.lua(), core, wire, Some(first.clone()), 0).unwrap();
         assert!(second.panel_epoch > first.panel_epoch);
         let panel = render::panel(runtime.lua(), core, wire).unwrap();
         assert_eq!(panel.view, wire);
@@ -5885,7 +6054,8 @@ mod tests {
 
         // Closing it is a change too — the close must reach the client.
         runtime.exec(r#"iota.panel.close(view, "hover")"#).unwrap();
-        let (_, third) = render::render(runtime.lua(), core, wire, Some(second.clone())).unwrap();
+        let (_, third) =
+            render::render(runtime.lua(), core, wire, Some(second.clone()), 0).unwrap();
         assert!(third.panel_epoch > second.panel_epoch);
         assert!(render::panel(runtime.lua(), core, wire).is_none());
     }
@@ -5998,14 +6168,7 @@ mod tests {
 
         // Scroll to the top: the resulting snapshot spans exactly the stamped
         // viewport height, making an off-by-one directly observable.
-        client
-            .send(FromClient::Notification(
-                ClientNotification::ViewportMoved {
-                    view: survivor,
-                    top_line: 0,
-                },
-            ))
-            .unwrap();
+        client.send(scroll_to(survivor, 1, 0)).unwrap();
         let render = recv_render(&client);
         let FromServer::Notification(ServerNotification::ViewSnapshot(snapshot)) = render else {
             panic!("expected the scrolled survivor's snapshot, got {render:?}");
@@ -6097,12 +6260,12 @@ mod tests {
 
     // ── Slice G-4: mouse click-to-caret ────────────────────────────────────
 
-    /// A left-press `Mouse` notification at `(row, col)` in `view`'s window (G4-4).
-    fn mouse_click(view: WireViewId, row: u32, col: u32) -> FromClient {
+    /// A left-press `Mouse` notification at `(line, col)` in `view`'s window (G4-4).
+    fn mouse_click(view: WireViewId, line: u64, col: u32) -> FromClient {
         FromClient::Notification(ClientNotification::Mouse(iota_protocol::MouseEvent {
             kind: MouseKind::Press(MouseButton::Left),
             view,
-            row,
+            line,
             col,
             modifiers: Modifiers::NONE,
         }))
@@ -6193,8 +6356,29 @@ mod tests {
     }
 
     #[test]
+    fn a_click_in_a_scrolled_window_lands_on_the_line_it_names() {
+        let (client, server) = in_process();
+        let handle = std::thread::spawn(move || Server::new().unwrap().run(server));
+        let view = iota_protocol::ViewId(0);
+
+        hello(&client);
+        load_and_top(&client, 40);
+        client.send(scroll_to(view, 1, 10)).unwrap();
+        recv_render(&client);
+
+        client.send(mouse_click(view, 12, 3)).unwrap();
+        let (_, line, column) = render_cursor(&recv_render(&client)).unwrap();
+        assert_eq!((line, column), (12, 3));
+
+        client
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
     fn mouse_click_past_eof_lands_on_the_last_line() {
-        // `position_to_offset` (G4-5) clamps a row past the buffer's end to the
+        // `position_to_offset` (G4-5) clamps a line past the buffer's end to the
         // last line rather than raising — a click is a gesture at wherever the
         // user aimed.
         let (client, server) = in_process();
@@ -7465,19 +7649,16 @@ mod tests {
     }
 
     #[test]
-    fn panels_are_suppressed_for_clients_that_negotiated_2_0() {
+    fn panels_reach_a_3_0_client() {
         let (client, server) = in_process();
         let handle = std::thread::spawn(move || Server::new().unwrap().run(server));
 
-        // A (2,0) handshake: the server agrees down and must never send a
-        // panel arm this client cannot decode — while the session itself
-        // still works blind (keys, accept).
         client
             .send(FromClient::Request {
                 id: RequestId(0),
                 request: ClientRequest::Hello {
-                    client_name: "old".to_owned(),
-                    version: ProtocolVersion::new(PROTOCOL_VERSION.major, 0),
+                    client_name: "test".to_owned(),
+                    version: ProtocolVersion::new(3, 0),
                 },
             })
             .unwrap();
@@ -7485,23 +7666,32 @@ mod tests {
             client.recv().unwrap();
         }
 
-        client
-            .send(FromClient::Notification(ClientNotification::TextInput {
-                text: "hello help he".to_owned(),
-            }))
-            .unwrap();
+        client.send(text_input("hello help he")).unwrap();
         recv_render(&client);
 
-        for key in [ctrl_key('n'), ctrl_key('n')] {
-            client.send(key).unwrap();
+        let mut serials = Vec::new();
+        for _ in 0..2 {
+            client.send(ctrl_key('n')).unwrap();
             let (panels, _) = recv_render_collecting_panels(&client);
-            assert!(panels.is_empty(), "suppressed for (2,0), got {panels:?}");
+            match panels.as_slice() {
+                [ServerNotification::PanelUpdate(panel)] => {
+                    assert_eq!(panel_row_text(panel), ["hello", "help"]);
+                    serials.push(panel.serial);
+                }
+                other => panic!("expected one PanelUpdate, got {other:?}"),
+            }
         }
+        assert!(
+            serials[0] < serials[1],
+            "a changed panel has its own serial, got {serials:?}"
+        );
+
         client.send(cr_key()).unwrap();
-        let (panels, render) = recv_render_collecting_panels(&client);
-        assert!(panels.is_empty(), "suppressed for (2,0), got {panels:?}");
-        let (_, text, _) = render_parts(&render).unwrap();
-        assert!(text.contains("hello help hello"), "got {text:?}");
+        let (panels, _) = recv_render_collecting_panels(&client);
+        assert!(
+            matches!(panels.as_slice(), [ServerNotification::PanelClose { .. }]),
+            "got {panels:?}"
+        );
 
         client
             .send(FromClient::Notification(ClientNotification::Goodbye))
@@ -7748,7 +7938,7 @@ mod tests {
                 let lua = self.srv.runtime.lua();
                 let last = self.last.take();
                 let (message, state) =
-                    render::render(lua, self.view, iota_protocol::ViewId(1), last).unwrap();
+                    render::render(lua, self.view, iota_protocol::ViewId(1), last, 0).unwrap();
                 self.last = Some(state);
                 let message = match message {
                     render::Render::Snapshot(snap) => ServerNotification::ViewSnapshot(snap),

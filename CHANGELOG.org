@@ -4,7 +4,7 @@ Notable changes to iota, newest first.
 
 *What 1.x promises.* This file backs these five; a change that breaks one is a major release, listed under *Breaking*.
 
-1. The client/server wire protocol is frozen. An additive change bumps its minor version and older clients keep working; a breaking change bumps the major and ships with a migration. A golden-message corpus in CI turns any accidental change into a test failure.
+1. From the 1.0 tag on, the client/server wire protocol is frozen. An additive change bumps its minor version and older clients keep working; a breaking change bumps the major and ships with a migration. A golden-message corpus in CI turns any accidental change into a test failure.
 2. The Lua API documented as stable in =docs/manual/lua_api.org= changes additively within 1.x. Entries marked otherwise there, its effect plumbing, and names beginning with =__= are outside the promise.
 3. The command-line flags, the environment variables (=IOTA_CONFIG=, =IOTA_STATE=, =IOTA_SOCKET=, =IOTA_STATS=) and the layouts of the config and state directories are stable. The GUI client is experimental and outside the promise, its flags included.
 4. Session and crash-recovery journal files are read forward: a 1.x iota reads any file an earlier 1.x wrote.
@@ -523,7 +523,7 @@ A whole-project review for bugs, security and performance ran before the tag. Wh
 - The debug client shows the server's last words — a quit's report —
   before it exits.
 - Phase 11 closed 2026-10-12 (=docs/workspaces_sessions.org= PS-7)
-  with no wire change: the protocol stays at 2.1.
+  with no wire change.
 
 ** Protocol
 - Wire 1.x → 2.0 (GC-P), breaking: the GU-1 =Style= widening
@@ -532,10 +532,11 @@ A whole-project review for bugs, security and performance ran before the tag. Wh
 - Wire 2.0 → 2.1 (CS-1), additive: the anchored-panel vocabulary
   (=PanelUpdate=/=PanelClose=, =Panel=/=PanelAnchor=/=PanelRow=) backing
   completion's popup. Enum arms are name-keyed, so the addition is
-  additive; the server suppresses panel messages on connections that
-  negotiated (2, 0).
-- Both bumps done under the beta interoperability waiver and re-pinned
-  in the golden-message corpus; neither is a Lua-surface break.
+  additive.
+- Wire 2.1 → 3.0 (DS-1), breaking: the display vocabulary. Lines, panel rows and views carry lists of drawing hints, a view can carry a name, and a style has bits for dim and reverse. Every render says where its window is scrolled to and which of the client's scroll reports it answers. A mouse event names a line of the buffer instead of a row of the window, and there is a message for a click on a panel row. A (2, x) client is refused when it connects. Nothing sends a hint yet, so both clients look as they did.
+- The Lua command =mouse-click= takes a buffer line and a column, where it took a window row and a column.
+- Scrolling past the end of a buffer stops on its last line. A scroll that would have gone past it used to be ignored.
+- All three bumps done under the beta interoperability waiver, which ends when 1.0 is tagged, and re-pinned in the golden-message corpus.
 
 ** Fixed (2026-11-03 CI — macOS and Windows, round 5)
 - On Windows, a workspace root written with =/= (=ROOT .. "/a/b"= in Lua, as a config builds one) now contains its files: =iota.workspace.create= and =ws:set_root= store the root resolved — absolute, normalized, native separators — the spelling buffer paths are compared in. On every platform a relative root, a =./= segment or a trailing separator no longer leaves a workspace that holds nothing.

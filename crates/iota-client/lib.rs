@@ -14,10 +14,10 @@ use std::collections::{BTreeMap, HashMap};
 use crossbeam_channel::Receiver;
 use iota_protocol::{
     ClientNotification, ClientRequest, ClientResponse, ClientTransport, CursorMarker, CursorStyle,
-    Disconnected, FromClient, FromServer, KeyEvent, Layout, Modifiers, MouseButton, MouseEvent,
-    MouseKind, PROTOCOL_VERSION, Panel, ProtocolError, ProtocolVersion, RequestId,
-    ServerNotification, ServerRequest, ServerResponse, Style, StyleId, StyledSpan, ViewDelta,
-    ViewId, ViewInfo, ViewSnapshot,
+    Disconnected, FromClient, FromServer, KeyEvent, Layout, LineHint, LineUpdate, Modifiers,
+    MouseButton, MouseEvent, MouseKind, PROTOCOL_VERSION, Panel, Place, ProtocolError,
+    ProtocolVersion, RequestId, ServerNotification, ServerRequest, ServerResponse, Style, StyleId,
+    StyledSpan, ViewDelta, ViewHint, ViewId, ViewInfo, ViewSnapshot,
 };
 
 /// Answers a [`ServerRequest::Prompt`]: the question and an optional default,
@@ -79,44 +79,66 @@ pub fn printable(text: &str) -> Cow<'_, str> {
 pub struct ViewState {
     /// The buffer version this state reflects.
     pub version: u64,
+    /// Where the server says this window is, as of the last render.
+    pub place: Place,
     /// Logical index of the topmost visible line.
     pub top_line: u64,
     /// Visible lines by logical index (a sparse map; deltas patch individual
     /// entries, snapshots replace the set).
     pub lines: BTreeMap<u64, Vec<StyledSpan>>,
+    /// The hints of the lines that have any, by logical index.
+    pub line_hints: BTreeMap<u64, Vec<LineHint>>,
     /// The view's cursor set as of the last render.
     pub cursors: Vec<CursorMarker>,
     /// The buffer's full path, `None` for scratch — a read model over
     /// `ViewInfo` (G5-3), which the server sends ahead of the render message
     /// whenever it changes. How to display it is client policy.
     pub path: Option<String>,
+    /// The label for a view whose content is not simply a file, from
+    /// `ViewInfo` like `path`.
+    pub name: Option<String>,
+    /// How the whole view may be drawn, from `ViewInfo` like `path`.
+    pub hints: Vec<ViewHint>,
 }
 
 impl ViewState {
     fn apply_snapshot(&mut self, snapshot: ViewSnapshot) {
         self.version = snapshot.version;
-        self.top_line = snapshot.top_line;
-        self.lines = snapshot
-            .lines
-            .into_iter()
-            .map(|line| (line.line, line.spans))
-            .collect();
+        self.set_place(snapshot.place);
+        self.lines.clear();
+        self.line_hints.clear();
+        for line in snapshot.lines {
+            self.set_line(line);
+        }
         self.cursors = snapshot.cursors;
     }
 
     fn apply_delta(&mut self, delta: ViewDelta) {
         self.version = delta.version;
-        if let Some(scroll) = delta.scroll {
-            self.top_line = self.top_line.saturating_add_signed(scroll);
-        }
+        self.set_place(delta.place);
         if let Some(truncate) = delta.truncate {
             // The buffer shrank: drop cached lines past its new end.
             self.lines.split_off(&truncate);
+            self.line_hints.split_off(&truncate);
         }
         for line in delta.lines {
-            self.lines.insert(line.line, line.spans);
+            self.set_line(line);
         }
         self.cursors = delta.cursors;
+    }
+
+    fn set_place(&mut self, place: Place) {
+        self.place = place;
+        self.top_line = place.top_line;
+    }
+
+    fn set_line(&mut self, update: LineUpdate) {
+        self.lines.insert(update.line, update.spans);
+        if update.hints.is_empty() {
+            self.line_hints.remove(&update.line);
+        } else {
+            self.line_hints.insert(update.line, update.hints);
+        }
     }
 
     /// The plain text of a line (its span texts concatenated), or empty.
@@ -165,6 +187,9 @@ pub struct Client {
     panels: HashMap<ViewId, Panel>,
     /// The last `LayoutUpdate`, read model (P4-26).
     layout: Option<Layout>,
+    /// The serial of the last scroll reported per view; the server
+    /// acknowledges it in [`Place::report`].
+    scroll_serials: HashMap<ViewId, u64>,
     on_prompt: Option<PromptHandler>,
     on_clipboard_read: Option<ClipboardReadHandler>,
     on_clipboard_write: Option<ClipboardWriteHandler>,
@@ -191,6 +216,7 @@ impl std::fmt::Debug for Client {
             .field("modes", &self.modes)
             .field("cursor_styles", &self.cursor_styles)
             .field("layout", &self.layout)
+            .field("scroll_serials", &self.scroll_serials)
             .field("on_prompt", &self.on_prompt.is_some())
             .field("on_clipboard_read", &self.on_clipboard_read.is_some())
             .field("on_clipboard_write", &self.on_clipboard_write.is_some())
@@ -222,6 +248,7 @@ impl Client {
             cursor_styles: HashMap::new(),
             panels: HashMap::new(),
             layout: None,
+            scroll_serials: HashMap::new(),
             on_prompt: None,
             on_clipboard_read: None,
             on_clipboard_write: None,
@@ -295,24 +322,44 @@ impl Client {
         self.notify(ClientNotification::Resize { width, height })
     }
 
-    /// Client-driven scroll (G1-4): move `view`'s viewport to `top_line`
-    /// without touching its caret — a wheel peek, not a motion. The next
-    /// caret-moving command re-clamps the viewport back to the caret,
-    /// server-side (G1-1).
-    pub fn viewport_moved(&self, view: ViewId, top_line: u64) -> Result<(), ClientError> {
-        self.notify(ClientNotification::ViewportMoved { view, top_line })
+    /// Client-driven scroll (G1-4): move `view`'s window of `line_count` lines
+    /// to `first_line` without touching its caret — a wheel peek, not a
+    /// motion. The next caret-moving command re-clamps the viewport back to
+    /// the caret, server-side (G1-1).
+    pub fn scroll_to(
+        &mut self,
+        view: ViewId,
+        first_line: u64,
+        line_count: u64,
+    ) -> Result<(), ClientError> {
+        let (version, placement) = self
+            .views
+            .get(&view)
+            .map_or((0, 0), |state| (state.version, state.place.placement));
+        let serial = self.scroll_serials.entry(view).or_default();
+        *serial += 1;
+        let serial = *serial;
+        self.notify(ClientNotification::ViewportMoved {
+            view,
+            serial,
+            version,
+            placement,
+            first_line,
+            line_count,
+            by_user: true,
+        })
     }
 
-    /// Click-to-caret (G4-4): report a left mouse press at `(row, col)` in
-    /// `view`'s window — `row` relative to the window's text-area top, `col`
-    /// a char-scalar column. The server resolves focus and caret placement
-    /// through the ordinary `mouse-click` command; release/drag/middle/right
-    /// stay client-dropped in v1.
-    pub fn click(&self, view: ViewId, row: u32, col: u32) -> Result<(), ClientError> {
+    /// Click-to-caret (G4-4): report a left mouse press at `(line, col)` in
+    /// `view` — `line` a logical line of the buffer, `col` a char-scalar
+    /// column. The server resolves focus and caret placement through the
+    /// ordinary `mouse-click` command; release/drag/middle/right stay
+    /// client-dropped in v1.
+    pub fn click(&self, view: ViewId, line: u64, col: u32) -> Result<(), ClientError> {
         self.notify(ClientNotification::Mouse(MouseEvent {
             kind: MouseKind::Press(MouseButton::Left),
             view,
-            row,
+            line,
             col,
             modifiers: Modifiers::NONE,
         }))
@@ -557,8 +604,16 @@ impl Client {
             }
             // G5-3: arrives before the render message it precedes, so
             // `tick()` (which pumps until a render) always picks up both.
-            ServerNotification::ViewInfo(ViewInfo { view, path }) => {
-                self.view_state_mut(view).path = path;
+            ServerNotification::ViewInfo(ViewInfo {
+                view,
+                path,
+                name,
+                hints,
+            }) => {
+                let state = self.view_state_mut(view);
+                state.path = path;
+                state.name = name;
+                state.hints = hints;
             }
         }
     }
@@ -689,9 +744,7 @@ impl Client {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use iota_protocol::{
-        CursorShape, HelloResult, LineUpdate, StyleId, Window, WindowId, in_process,
-    };
+    use iota_protocol::{CursorShape, HelloResult, Window, WindowId, in_process};
 
     #[test]
     fn printable_spells_out_control_characters() {
@@ -754,13 +807,14 @@ mod tests {
         state.apply_snapshot(ViewSnapshot {
             view: ViewId(1),
             version: 1,
-            top_line: 0,
+            place: Place::default(),
             lines: vec![LineUpdate {
                 line: 0,
                 spans: vec![StyledSpan {
                     text: "hello".to_owned(),
                     style: StyleId(0),
                 }],
+                hints: vec![],
             }],
             cursors: vec![CursorMarker {
                 line: 0,
@@ -773,7 +827,7 @@ mod tests {
         state.apply_delta(ViewDelta {
             view: ViewId(1),
             version: 2,
-            scroll: None,
+            place: Place::default(),
             truncate: None,
             lines: vec![LineUpdate {
                 line: 0,
@@ -781,6 +835,7 @@ mod tests {
                     text: "hello world".to_owned(),
                     style: StyleId(0),
                 }],
+                hints: vec![],
             }],
             cursors: vec![CursorMarker {
                 line: 0,
@@ -802,11 +857,12 @@ mod tests {
                 text: s.to_owned(),
                 style: StyleId(0),
             }],
+            hints: vec![],
         };
         state.apply_snapshot(ViewSnapshot {
             view: ViewId(1),
             version: 1,
-            top_line: 0,
+            place: Place::default(),
             lines: vec![line(0, "one"), line(1, "two"), line(2, "three")],
             cursors: vec![],
         });
@@ -816,7 +872,7 @@ mod tests {
         state.apply_delta(ViewDelta {
             view: ViewId(1),
             version: 2,
-            scroll: None,
+            place: Place::default(),
             truncate: Some(2),
             lines: vec![line(0, "onetwo"), line(1, "three")],
             cursors: vec![],
@@ -824,6 +880,52 @@ mod tests {
         assert_eq!(state.line_text(0), "onetwo");
         assert_eq!(state.line_text(1), "three");
         assert!(!state.lines.contains_key(&2));
+    }
+
+    #[test]
+    fn a_delta_replaces_a_lines_hints_and_truncation_drops_them() {
+        let line = |i: u64, hints: Vec<LineHint>| LineUpdate {
+            line: i,
+            spans: vec![],
+            hints,
+        };
+        let place = Place {
+            top_line: 0,
+            placement: 3,
+            following: true,
+            report: 0,
+        };
+        let mut state = ViewState::default();
+        state.apply_snapshot(ViewSnapshot {
+            view: ViewId(1),
+            version: 1,
+            place,
+            lines: vec![
+                line(0, vec![LineHint::Fill(StyleId(7))]),
+                line(1, vec![LineHint::Fill(StyleId(8))]),
+                line(2, vec![]),
+            ],
+            cursors: vec![],
+        });
+        assert_eq!(state.place, place);
+        assert_eq!(
+            state.line_hints,
+            BTreeMap::from([
+                (0, vec![LineHint::Fill(StyleId(7))]),
+                (1, vec![LineHint::Fill(StyleId(8))]),
+            ]),
+            "a line without hints has no entry"
+        );
+
+        state.apply_delta(ViewDelta {
+            view: ViewId(1),
+            version: 2,
+            place,
+            truncate: Some(1),
+            lines: vec![line(0, vec![])],
+            cursors: vec![],
+        });
+        assert!(state.line_hints.is_empty(), "{:?}", state.line_hints);
     }
 
     #[test]
@@ -839,7 +941,7 @@ mod tests {
         ServerNotification::ViewSnapshot(ViewSnapshot {
             view,
             version: 1,
-            top_line: 0,
+            place: Place::default(),
             lines: vec![],
             cursors: vec![],
         })
@@ -915,7 +1017,7 @@ mod tests {
     }
 
     #[test]
-    fn resize_and_viewport_moved_emit_expected_notifications() {
+    fn resize_and_scroll_to_emit_expected_notifications() {
         let (client_t, server_t) = in_process();
         let fake_server = std::thread::spawn(move || {
             let FromClient::Request {
@@ -945,17 +1047,66 @@ mod tests {
             };
             assert_eq!((width, height), (80, 23));
 
-            let FromClient::Notification(ClientNotification::ViewportMoved { view, top_line }) =
-                server_t.recv().unwrap()
+            // The first scroll goes out against the handshake's snapshot, the
+            // second after a render that moved the version and the placement.
+            assert_eq!(
+                server_t.recv().unwrap(),
+                FromClient::Notification(ClientNotification::ViewportMoved {
+                    view: ViewId(1),
+                    serial: 1,
+                    version: 1,
+                    placement: 0,
+                    first_line: 5,
+                    line_count: 23,
+                    by_user: true,
+                })
+            );
+            server_t
+                .send(FromServer::Notification(ServerNotification::ViewDelta(
+                    ViewDelta {
+                        view: ViewId(1),
+                        version: 2,
+                        place: Place {
+                            top_line: 5,
+                            placement: 4,
+                            following: false,
+                            report: 1,
+                        },
+                        truncate: None,
+                        lines: vec![],
+                        cursors: vec![],
+                    },
+                )))
+                .unwrap();
+            assert_eq!(
+                server_t.recv().unwrap(),
+                FromClient::Notification(ClientNotification::ViewportMoved {
+                    view: ViewId(1),
+                    serial: 2,
+                    version: 2,
+                    placement: 4,
+                    first_line: 8,
+                    line_count: 23,
+                    by_user: true,
+                })
+            );
+            // Serials count per view.
+            let FromClient::Notification(ClientNotification::ViewportMoved {
+                view, serial, ..
+            }) = server_t.recv().unwrap()
             else {
                 unreachable!("expected ViewportMoved");
             };
-            assert_eq!((view, top_line), (ViewId(1), 5));
+            assert_eq!((view, serial), (ViewId(2), 1));
         });
 
-        let client = Client::connect(client_t, "test").unwrap();
+        let mut client = Client::connect(client_t, "test").unwrap();
         client.resize(80, 23).unwrap();
-        client.viewport_moved(ViewId(1), 5).unwrap();
+        client.scroll_to(ViewId(1), 5, 23).unwrap();
+        client.tick().unwrap();
+        assert_eq!(client.view(ViewId(1)).unwrap().top_line, 5);
+        client.scroll_to(ViewId(1), 8, 23).unwrap();
+        client.scroll_to(ViewId(2), 0, 23).unwrap();
 
         fake_server.join().unwrap();
     }
@@ -1103,6 +1254,8 @@ mod tests {
                     ViewInfo {
                         view: ViewId(1),
                         path: Some("/tmp/example.txt".to_owned()),
+                        name: Some("example".to_owned()),
+                        hints: vec![ViewHint::Wrap],
                     },
                 )))
                 .unwrap();
@@ -1131,6 +1284,11 @@ mod tests {
             Some("/tmp/example.txt"),
             "ViewInfo populates the view's cached path"
         );
+        assert_eq!(
+            client.view(ViewId(1)).unwrap().name.as_deref(),
+            Some("example")
+        );
+        assert_eq!(client.view(ViewId(1)).unwrap().hints, vec![ViewHint::Wrap]);
 
         fake_server.join().unwrap();
     }
@@ -1166,12 +1324,12 @@ mod tests {
             };
             assert_eq!(mouse.kind, MouseKind::Press(MouseButton::Left));
             assert_eq!(mouse.view, ViewId(1));
-            assert_eq!((mouse.row, mouse.col), (3, 7));
+            assert_eq!((mouse.line, mouse.col), (70_000, 7));
             assert_eq!(mouse.modifiers, Modifiers::NONE);
         });
 
         let client = Client::connect(client_t, "test").unwrap();
-        client.click(ViewId(1), 3, 7).unwrap();
+        client.click(ViewId(1), 70_000, 7).unwrap();
 
         fake_server.join().unwrap();
     }

@@ -6,8 +6,8 @@
 //! §6.3). The delta covers the buffer's accumulated damage — merged with
 //! highlight damage, since a reparse can recolor lines no edit touched
 //! (docs/treesitter.org §6) — clamped to the viewport, and carries a
-//! `truncate` count when a structural edit may have shrunk the buffer. A
-//! `scroll`-carrying delta is a later optimization; scrolling re-snapshots.
+//! `truncate` count when a structural edit may have shrunk the buffer.
+//! Scrolling re-snapshots.
 //!
 //! Everything here takes `&Lua` rather than `&mut Editor`: the highlight
 //! layer keeps its own app-data state beside the editor's, so borrows are
@@ -20,8 +20,8 @@ use iota_lua::diagnostics;
 use iota_lua::highlight::{self, LineSpan, StyleDef, UnderlineKind as EngineUnderline};
 use iota_lua::panel;
 use iota_protocol::{
-    CursorMarker, LineUpdate, Panel, PanelAnchor, PanelRow, Rgb, Style, StyleId, StyleTableUpdate,
-    StyledSpan, UnderlineKind, ViewDelta, ViewId as WireViewId, ViewSnapshot,
+    CursorMarker, LineUpdate, Panel, PanelAnchor, PanelRow, Place, Rgb, Style, StyleId,
+    StyleTableUpdate, StyledSpan, UnderlineKind, ViewDelta, ViewId as WireViewId, ViewSnapshot,
 };
 use mlua::Lua;
 
@@ -74,6 +74,10 @@ pub(crate) struct RenderState {
     /// re-snapshots, while a collapsed caret moving keeps the signature at
     /// `0` and costs nothing.
     pub(crate) selection_sig: u64,
+    /// The scroll report this render acknowledged. A report that moved
+    /// nothing leaves no other trace, and its client waits for the
+    /// acknowledgment, so a mismatch makes the window render again.
+    pub(crate) report: u64,
 }
 
 impl RenderState {
@@ -93,12 +97,14 @@ pub(crate) enum Render {
 /// Render `core_view` against what was last sent for it: a [`ViewSnapshot`]
 /// on first render or when the viewport changed (resize, scroll), a
 /// damaged-line [`ViewDelta`] otherwise. Consumes the buffer's accumulated
-/// damage either way (a snapshot supersedes it).
+/// damage either way (a snapshot supersedes it). `report` is the highest
+/// scroll report handled for the window, which either message acknowledges.
 pub(crate) fn render(
     lua: &Lua,
     core_view: CoreViewId,
     wire_view: WireViewId,
     last: Option<RenderState>,
+    report: u64,
 ) -> Option<(Render, RenderState)> {
     let (
         buffer_id,
@@ -204,6 +210,7 @@ pub(crate) fn render(
         syntax_epoch,
         panel_epoch: panel::epoch(lua, core_view),
         selection_sig,
+        report,
     };
     // Snapshot on a viewport change (resize / scroll), on — the multi-client
     // observer case (P4-10) — a buffer that advanced while a sibling view
@@ -233,7 +240,7 @@ pub(crate) fn render(
         || selection_changed
     {
         return Some((
-            Render::Snapshot(snapshot(lua, core_view, wire_view)?),
+            Render::Snapshot(snapshot(lua, core_view, wire_view, report)?),
             state,
         ));
     }
@@ -268,7 +275,7 @@ pub(crate) fn render(
     let delta = ViewDelta {
         view: wire_view,
         version,
-        scroll: None,
+        place: place(top_line, report),
         // A structural edit may have shrunk the buffer; over-reporting is
         // harmless (the client evicts nothing when no cached line is past
         // the end).
@@ -288,6 +295,7 @@ pub(crate) fn panel(lua: &Lua, core_view: CoreViewId, wire_view: WireViewId) -> 
     let data = panel::winner(lua, core_view)?;
     Some(Panel {
         view: wire_view,
+        serial: panel::epoch(lua, core_view),
         anchor: match data.anchor {
             panel::PanelDataAnchor::Text { line, col } => PanelAnchor::Text { line, col },
             panel::PanelDataAnchor::EchoArea => PanelAnchor::EchoArea,
@@ -303,6 +311,7 @@ pub(crate) fn panel(lua: &Lua, core_view: CoreViewId, wire_view: WireViewId) -> 
                         style: StyleId(style),
                     })
                     .collect(),
+                hints: Vec::new(),
             })
             .collect(),
         selected: data.selected,
@@ -342,6 +351,7 @@ pub(crate) fn style_updates(defs: Vec<(u32, StyleDef)>) -> StyleTableUpdate {
                         underline: def.underline.map(underline),
                         underline_color: def.underline_color.map(rgb),
                         strikethrough: def.strikethrough,
+                        attrs: 0,
                     },
                 )
             })
@@ -355,6 +365,7 @@ pub(crate) fn snapshot(
     lua: &Lua,
     core_view: CoreViewId,
     wire_view: WireViewId,
+    report: u64,
 ) -> Option<ViewSnapshot> {
     let (buffer_id, top_line, indices, version, selection_sig) = {
         let editor = lua.app_data_ref::<Editor>()?;
@@ -393,10 +404,22 @@ pub(crate) fn snapshot(
     Some(ViewSnapshot {
         view: wire_view,
         version,
-        top_line: top_line as u64,
+        place: place(top_line as u64, report),
         lines,
         cursors: cursor_markers(view, buffer),
     })
+}
+
+/// The wire's description of where a window is. A view keeps one scroll
+/// position for every client showing it and follows its caret whenever that
+/// moves, so there is no placement to count and every window follows.
+fn place(top_line: u64, report: u64) -> Place {
+    Place {
+        top_line,
+        placement: 0,
+        following: true,
+        report,
+    }
 }
 
 fn spans_for(
@@ -523,6 +546,7 @@ fn line_update(buffer: &Buffer, index: usize, spans: Option<&[LineSpan]>) -> Lin
     LineUpdate {
         line: index as u64,
         spans: styled_spans(&text, spans),
+        hints: Vec::new(),
     }
 }
 
@@ -976,7 +1000,7 @@ mod tests {
             .unwrap();
         let lua = runtime.lua();
 
-        let (first, state) = render(lua, core_view, wire, None).unwrap();
+        let (first, state) = render(lua, core_view, wire, None, 0).unwrap();
         assert!(matches!(first, Render::Snapshot(_)));
         assert_eq!(state.selection_sig, 0);
 
@@ -992,7 +1016,7 @@ mod tests {
         };
 
         move_to(4);
-        let (second, state) = render(lua, core_view, wire, Some(state)).unwrap();
+        let (second, state) = render(lua, core_view, wire, Some(state), 0).unwrap();
         match second {
             Render::Delta(delta) => {
                 assert!(delta.lines.is_empty(), "a caret move repaints nothing");
@@ -1003,7 +1027,7 @@ mod tests {
         assert_eq!(state.selection_sig, 0);
 
         extend_to(7);
-        let (third, state) = render(lua, core_view, wire, Some(state)).unwrap();
+        let (third, state) = render(lua, core_view, wire, Some(state), 0).unwrap();
         let Render::Snapshot(snapshot) = third else {
             panic!("a new selection must snapshot");
         };
@@ -1024,7 +1048,7 @@ mod tests {
         );
 
         extend_to(5);
-        let (fourth, state) = render(lua, core_view, wire, Some(state)).unwrap();
+        let (fourth, state) = render(lua, core_view, wire, Some(state), 0).unwrap();
         assert!(
             matches!(fourth, Render::Snapshot(_)),
             "a moved head repaints"
@@ -1033,7 +1057,7 @@ mod tests {
         assert_ne!(sig_after_move, 0);
 
         move_to(5);
-        let (fifth, state) = render(lua, core_view, wire, Some(state)).unwrap();
+        let (fifth, state) = render(lua, core_view, wire, Some(state), 0).unwrap();
         let Render::Snapshot(snapshot) = fifth else {
             panic!("collapsing must repaint the region away");
         };
@@ -1064,7 +1088,7 @@ mod tests {
             view.primary().move_to(buffer, offset).unwrap();
         }
 
-        let (first, state) = render(lua, core_view, WireViewId(0), None).unwrap();
+        let (first, state) = render(lua, core_view, WireViewId(0), None, 0).unwrap();
         assert_eq!(state.caret.map(|(line, _)| line), Some(200));
         assert!(
             (state.top_line..state.top_line + state.height).contains(&200),
@@ -1073,7 +1097,7 @@ mod tests {
         let Render::Snapshot(snapshot) = first else {
             panic!("a first render is a snapshot");
         };
-        assert_eq!(snapshot.top_line, state.top_line);
+        assert_eq!(snapshot.place.top_line, state.top_line);
         assert!(snapshot.lines.iter().any(|line| line.line == 200));
 
         let editor = lua.app_data_ref::<Editor>().unwrap();
@@ -1130,7 +1154,9 @@ mod tests {
         view: CoreViewId,
         last: Option<RenderState>,
     ) -> RenderState {
-        render(runtime.lua(), view, WireViewId(0), last).unwrap().1
+        render(runtime.lua(), view, WireViewId(0), last, 0)
+            .unwrap()
+            .1
     }
 
     fn edit(

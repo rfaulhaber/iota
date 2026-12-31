@@ -183,8 +183,11 @@ fn event_loop(terminal: &mut Term, client: &mut Client, display: &mut Display) -
                                 .map(|(view, state)| (view, state.top_line)),
                         };
                         if let Some((view, top_line)) = target {
-                            let top_line = mouse::wheel_target(top_line, direction);
-                            if client.viewport_moved(view, top_line).is_err()
+                            let first_line = mouse::wheel_target(top_line, direction);
+                            let line_count = client
+                                .layout()
+                                .map_or(0, |layout| mouse::text_rows(layout, view));
+                            if client.scroll_to(view, first_line, line_count).is_err()
                                 || catch_up(client).is_err()
                             {
                                 break;
@@ -195,7 +198,7 @@ fn event_loop(terminal: &mut Term, client: &mut Client, display: &mut Display) -
                         // button/kind is client-dropped in v1. Ignored (no
                         // send, no tick) when the pointer is outside every
                         // window, or the clicked window's view has no cached
-                        // state yet. Resolved to owned (view, row, col) before
+                        // state yet. Resolved to owned (view, line, col) before
                         // sending, so no cached-state borrow outlives the
                         // lookup into the `client.click`/`catch_up` calls below.
                         let click = client
@@ -215,10 +218,10 @@ fn event_loop(terminal: &mut Term, client: &mut Client, display: &mut Display) -
                                     display.tab_width(),
                                     display.left_col(window.view),
                                 )
-                                .map(|(row, col)| (window.view, row, col))
+                                .map(|(line, col)| (window.view, line, col))
                             });
-                        if let Some((view, row, col)) = click
-                            && (client.click(view, row, col).is_err() || catch_up(client).is_err())
+                        if let Some((view, line, col)) = click
+                            && (client.click(view, line, col).is_err() || catch_up(client).is_err())
                         {
                             break;
                         }
@@ -470,8 +473,9 @@ impl MessageTimer {
 mod tests {
     use super::*;
     use iota_protocol::{
-        FromServer, HelloResult, LineUpdate, PROTOCOL_VERSION, RequestId, ServerNotification,
-        ServerResponse, ServerTransport, StyleId, StyledSpan, ViewId, ViewSnapshot, in_process,
+        FromServer, HelloResult, LineUpdate, PROTOCOL_VERSION, Place, RequestId,
+        ServerNotification, ServerResponse, ServerTransport, StyleId, StyledSpan, ViewId,
+        ViewSnapshot, in_process,
     };
     use ratatui::backend::TestBackend;
 
@@ -479,13 +483,14 @@ mod tests {
         FromServer::Notification(ServerNotification::ViewSnapshot(ViewSnapshot {
             view,
             version: 1,
-            top_line: 0,
+            place: Place::default(),
             lines: vec![LineUpdate {
                 line: 0,
                 spans: vec![StyledSpan {
                     text: text.to_owned(),
                     style: StyleId(0),
                 }],
+                hints: vec![],
             }],
             cursors: vec![],
         }))

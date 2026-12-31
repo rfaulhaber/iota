@@ -4,7 +4,7 @@
 
 use crossterm::event::MouseEventKind;
 use iota_client::ViewState;
-use iota_protocol::{Layout, Window};
+use iota_protocol::{Layout, ViewId, Window};
 use ratatui::layout::{Position, Rect};
 
 use crate::render;
@@ -56,6 +56,29 @@ pub(crate) fn window_at(layout: &Layout, column: u16, row: u16) -> Option<&Windo
         .find(|window| window_rect(window).contains(point))
 }
 
+/// The text rows of the window showing `view`, or 0 when the layout has none:
+/// what a scroll reports as its line count.
+pub(crate) fn text_rows(layout: &Layout, view: ViewId) -> u64 {
+    layout
+        .windows
+        .iter()
+        .find(|window| window.view == view)
+        .map_or(0, |window| {
+            u64::from(text_height(window, layout.windows.len() >= 2))
+        })
+}
+
+/// The rows of `window` that show text: all of them, less its status row in a
+/// split (G3-6).
+fn text_height(window: &Window, split: bool) -> u16 {
+    let height = u16::try_from(window.height).unwrap_or(u16::MAX);
+    if split {
+        height.saturating_sub(1)
+    } else {
+        height
+    }
+}
+
 /// `window`'s cell rect, saturating a server-reported size past `u16`
 /// instead of panicking — mirrors `render::clamp_to_frame`'s cell
 /// conversion.
@@ -70,9 +93,9 @@ fn window_rect(window: &Window) -> Rect {
 }
 
 /// Translate a click at absolute cell `(column, row)` inside `window` into
-/// the (text-row, char-col) pair the server's `mouse-click` command expects
-/// (G4-4): row relative to the window's text-area top, col a char-scalar
-/// column resolved over the clicked line's cached text. `split` mirrors
+/// the (line, char-col) pair the server's `mouse-click` command expects
+/// (G4-4): line the logical line drawn on the clicked row, col a char-scalar
+/// column resolved over that line's cached text. `split` mirrors
 /// `render.rs`'s own rule (`layout.windows.len() >= 2`) for whether this
 /// window carries a per-window status row (G3-6) — the caller must pass the
 /// same value render used, or clicks and paint would disagree about where
@@ -93,16 +116,11 @@ pub(crate) fn click_position(
     row: u16,
     tab_width: u16,
     left_col: u16,
-) -> Option<(u32, u32)> {
+) -> Option<(u64, u32)> {
     let win_x = u16::try_from(window.x).unwrap_or(u16::MAX);
     let win_y = u16::try_from(window.y).unwrap_or(u16::MAX);
     let win_width = u16::try_from(window.width).unwrap_or(u16::MAX);
-    let win_height = u16::try_from(window.height).unwrap_or(u16::MAX);
-    let text_height = if split {
-        win_height.saturating_sub(1)
-    } else {
-        win_height
-    };
+    let text_height = text_height(window, split);
 
     let rel_row = row.checked_sub(win_y)?;
     let rel_col = column.checked_sub(win_x)?;
@@ -112,7 +130,8 @@ pub(crate) fn click_position(
 
     let text_area = Rect::new(win_x, win_y, win_width, text_height);
     let gutter = render::gutter_in(view, text_area);
-    let line_text = view.line_text(view.top_line + u64::from(rel_row));
+    let line = view.top_line + u64::from(rel_row);
+    let line_text = view.line_text(line);
     let char_col = if rel_col < gutter {
         0
     } else {
@@ -120,10 +139,7 @@ pub(crate) fn click_position(
         width::char_column_at(&line_text, cell, tab_width)
     };
 
-    Some((
-        u32::from(rel_row),
-        u32::try_from(char_col).unwrap_or(u32::MAX),
-    ))
+    Some((line, u32::try_from(char_col).unwrap_or(u32::MAX)))
 }
 
 #[cfg(test)]
@@ -174,7 +190,7 @@ mod tests {
 
     use std::collections::BTreeMap;
 
-    use iota_protocol::{CursorMarker, StyleId, StyledSpan, ViewId, WindowId};
+    use iota_protocol::{CursorMarker, StyleId, StyledSpan, WindowId};
 
     fn window(id: u64, view: ViewId, x: u32, y: u32, width: u32, height: u32) -> Window {
         Window {
@@ -244,6 +260,40 @@ mod tests {
             click_position(&win, false, &view, 10, 0, 8, 0),
             Some((0, 6))
         );
+    }
+
+    #[test]
+    fn click_position_names_the_line_the_row_shows() {
+        let win = window(1, ViewId(1), 0, 0, 80, 12);
+        let view = view_with("hello world", 99_998);
+        // Six digits and a space of gutter.
+        assert_eq!(
+            click_position(&win, false, &view, 10, 0, 8, 0),
+            Some((99_998, 4))
+        );
+        // A row past the end names the line that would be there.
+        assert_eq!(
+            click_position(&win, false, &view, 10, 3, 8, 0),
+            Some((100_001, 0))
+        );
+    }
+
+    #[test]
+    fn text_rows_leaves_out_a_splits_status_row() {
+        let solo = Layout {
+            windows: vec![window(1, ViewId(1), 0, 0, 80, 24)],
+            focused: ViewId(1),
+        };
+        assert_eq!(text_rows(&solo, ViewId(1)), 24);
+        let split = Layout {
+            windows: vec![
+                window(1, ViewId(1), 0, 0, 80, 12),
+                window(2, ViewId(2), 0, 12, 80, 8),
+            ],
+            focused: ViewId(1),
+        };
+        assert_eq!(text_rows(&split, ViewId(2)), 7);
+        assert_eq!(text_rows(&split, ViewId(9)), 0);
     }
 
     #[test]

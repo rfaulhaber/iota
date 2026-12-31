@@ -88,11 +88,12 @@ pub enum MouseKind {
     ScrollDown,
 }
 
-/// A mouse event at a window cell.
+/// A mouse event at a position in a view's text.
 ///
-/// `row` is 0-based, relative to the top of `view`'s window's text area (not
-/// the client's whole viewport — a window may be one of several in a split
-/// layout). `col` is a char-scalar column, the same units as render-coordinate
+/// `line` is a 0-based logical line of the buffer, not a row of the window:
+/// only the client knows which line it drew on a row. A row past the end of
+/// the text names the line it would show, and the server clamps. `col` is a
+/// char-scalar column, the same units as render-coordinate
 /// [`crate::render::CursorMarker::column`] — not a display cell; wide
 /// graphemes are client math (G4-2). `view` names which layout window the
 /// event landed in, so the server knows which core view to act on without
@@ -101,7 +102,7 @@ pub enum MouseKind {
 pub struct MouseEvent {
     pub kind: MouseKind,
     pub view: ViewId,
-    pub row: u32,
+    pub line: u64,
     pub col: u32,
     pub modifiers: Modifiers,
 }

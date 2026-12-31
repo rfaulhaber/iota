@@ -480,7 +480,7 @@ impl App<'_> {
     }
 
     /// Click-to-caret (G4-4), across splits since GC-4: pixel → window →
-    /// (text row, char column) through the clicked line's shaped layout
+    /// (line, char column) through the clicked line's shaped layout
     /// (GU-4), then the wire's `Mouse` message naming the clicked window's
     /// view — focus-follows-click stays server-side Lua policy. Clicks on
     /// any status row are swallowed (G3-6); a row past the buffer's cached
@@ -523,11 +523,7 @@ impl App<'_> {
             }
             None => 0,
         };
-        let result = client.click(
-            win.view,
-            u32::try_from(row).unwrap_or(u32::MAX),
-            u32::try_from(col).unwrap_or(u32::MAX),
-        );
+        let result = client.click(win.view, line, u32::try_from(col).unwrap_or(u32::MAX));
         self.check_send(event_loop, result);
     }
 
@@ -563,7 +559,11 @@ impl App<'_> {
             self.scroll_accum -= whole;
             if let Some(view) = self.client.view(target) {
                 let top = view.top_line.saturating_add_signed(whole as i64);
-                let result = self.client.viewport_moved(target, top);
+                let line_count = wins
+                    .iter()
+                    .find(|win| win.view == target)
+                    .map_or(0, |win| gfx.metrics.text_rows(win.text_h));
+                let result = self.client.scroll_to(target, top, line_count);
                 self.check_send(event_loop, result);
             }
         }

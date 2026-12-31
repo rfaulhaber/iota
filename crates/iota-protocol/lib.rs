@@ -31,11 +31,12 @@ pub use ids::{BufferId, RequestId, ViewId, WindowId};
 pub use input::{KeyCode, KeyEvent, Modifiers, MouseButton, MouseEvent, MouseKind};
 pub use message::{
     ClientNotification, ClientRequest, ClientResponse, FromClient, FromServer, HelloResult, Layout,
-    ProtocolError, ServerNotification, ServerRequest, ServerResponse, ViewInfo, Window,
+    ProtocolError, ServerNotification, ServerRequest, ServerResponse, ViewHint, ViewInfo, Window,
 };
 pub use render::{
-    CursorMarker, CursorShape, CursorStyle, LineUpdate, Panel, PanelAnchor, PanelRow, Rgb, Style,
-    StyleId, StyleTableUpdate, StyledSpan, UnderlineKind, ViewDelta, ViewSnapshot,
+    CursorMarker, CursorShape, CursorStyle, LineHint, LineUpdate, Panel, PanelAnchor, PanelRow,
+    Place, Rgb, Style, StyleId, StyleTableUpdate, StyledSpan, UnderlineKind, ViewDelta,
+    ViewSnapshot,
 };
 pub use socket::{
     SocketEnd, SocketListener, connect, current_uid, listen, resolve_socket_path, secure_socket_dir,

@@ -14,7 +14,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{RequestId, ViewId, WindowId};
-use crate::input::{KeyEvent, MouseEvent};
+use crate::input::{KeyEvent, Modifiers, MouseEvent, MouseKind};
 use crate::render::{CursorStyle, Panel, StyleTableUpdate, ViewDelta, ViewSnapshot};
 use crate::version::ProtocolVersion;
 
@@ -46,10 +46,36 @@ pub enum ClientNotification {
         width: u32,
         height: u32,
     },
-    /// Client-driven scroll: the new topmost logical line for a view.
+    /// Where a window is, as the client laid it out (docs/display.org DV-15).
+    /// The render that answers it carries `serial` in its
+    /// [`Place::report`](crate::render::Place::report).
     ViewportMoved {
         view: ViewId,
-        top_line: u64,
+        /// Counts up from 1, per view.
+        serial: u64,
+        /// The buffer version the client laid out.
+        version: u64,
+        /// The [`Place::placement`](crate::render::Place::placement) it laid
+        /// out.
+        placement: u64,
+        /// The topmost visible logical line.
+        first_line: u64,
+        /// How many logical lines the window shows.
+        line_count: u64,
+        /// A wheel turn, as opposed to a report of the layout.
+        by_user: bool,
+    },
+    /// A mouse event on a row of a view's panel (docs/display.org DV-12).
+    PanelClick {
+        view: ViewId,
+        /// The [`Panel::serial`] of the panel that was on screen.
+        serial: u64,
+        /// 0-based index into that panel's rows.
+        row: u32,
+        /// Char-scalar column in the row's text; its length past the end.
+        col: u32,
+        kind: MouseKind,
+        modifiers: Modifiers,
     },
     /// Invoke a named command; meaning is resolved server-side.
     ExecuteCommand {
@@ -101,10 +127,9 @@ pub enum ServerNotification {
     /// told for that view — including the very first render.
     ViewInfo(ViewInfo),
     /// Show or refresh a view's server-painted panel (docs/completion.org
-    /// CP-1). Added in (2, 1); suppressed on connections that negotiated an
-    /// earlier minor. One panel per view: an update replaces the previous.
+    /// CP-1). One panel per view: an update replaces the previous.
     PanelUpdate(Panel),
-    /// Remove a view's panel. Added in (2, 1).
+    /// Remove a view's panel.
     PanelClose { view: ViewId },
     /// The server is shutting the session down.
     Shutdown,
@@ -176,6 +201,23 @@ pub struct Window {
 pub struct ViewInfo {
     pub view: ViewId,
     pub path: Option<String>,
+    /// The label for a view whose content is not simply a file
+    /// (docs/display.org DV-10); it goes before `path` when present.
+    pub name: Option<String>,
+    pub hints: Vec<ViewHint>,
+}
+
+/// How a whole view may be drawn; the [`LineHint`](crate::render::LineHint)
+/// of views (docs/display.org DV-1), ignorable and extensible the same way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ViewHint {
+    /// Leave the line numbers out and keep the gutter's sign cell.
+    NoLineNumbers,
+    /// Break a line wider than the window onto further rows.
+    Wrap,
+    /// Place each grapheme cluster at the cell the clusters before it add up
+    /// to, with no gutter.
+    CellGrid,
 }
 
 // ── Envelopes ────────────────────────────────────────────────────

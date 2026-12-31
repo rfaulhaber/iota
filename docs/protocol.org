@@ -14,8 +14,8 @@ and =iota-protocol='s rustdoc, not this document.
 
 * Versioning & freeze (1.0-beta, declared 2026-07-09)
 The protocol froze at the close of Phase 5 (Slice G-5, per Rule 5 and
-DESIGN §6.4). =PROTOCOL_VERSION= is *(2, 1)*, after two deliberate
-moves since the freeze, both under the beta waiver below and both
+DESIGN §6.4). =PROTOCOL_VERSION= is *(3, 0)*, after three deliberate
+moves since the freeze, all under the beta waiver below and all
 re-pinned in the corpus:
 
 - *1.0 → 2.0* on 2026-08-11 (GC-P, =docs/gui.org= GU-1): the =Style=
@@ -27,10 +27,10 @@ re-pinned in the corpus:
   =PanelAnchor=, =PanelRow=) that completion's popup, and since Phase
   12 every panel (hover, signature help, the code-action pick,
   which-key), paints through. Enum arms are name-keyed, so the
-  addition is additive; the server suppresses panel messages on a
-  connection that negotiated (2, 0).
+  addition is additive.
+- *2.1 → 3.0* on 2026-12-30 (DS-1, =docs/display.org= DV-2): the display vocabulary. Lines and panel rows carry =LineHint= lists, =ViewInfo= carries a =name= and =ViewHint= list, and =Style= gains the =attrs= bits (dim, reverse). =Place= (top line, placement, following, report) rides in every =ViewSnapshot= and =ViewDelta=, in place of the snapshot's =top_line= and the delta's =scroll=, which no server ever filled. =ViewportMoved= carries a serial, the version and placement the client laid out, the lines it shows, and whether a user turned the wheel. =MouseEvent= names a line instead of a window row. =PanelClick= and =Panel.serial= report a click on a panel. Mostly struct fields, so breaking; the hint lists are there so that the next visual is an enum arm.
 
-Phases 11 and 12 moved nothing — =phase_11_left_the_wire_at_2_1= and =phase_12_left_the_wire_at_2_1= in =version.rs= pin the version and the corpus digest at their closing commits — so 1.0 ships the wire at (2, 1).
+Phases 11 and 12 moved nothing. 1.0 ships the wire at (3, 0): =the_wire_is_3_0= in =version.rs= pins the version and the corpus digest. A (2, x) client is refused at =Hello=, and no migration ships, because no release has carried (2, x).
 
 - *Additive changes bump minor.* Same-major connections negotiate down to
   the lower minor (P4-20): the server's =HelloResult= answers
@@ -38,10 +38,10 @@ Phases 11 and 12 moved nothing — =phase_11_left_the_wire_at_2_1= and =phase_12
 - *Breaking changes bump major* and require regenerating the golden pins
   /and/ updating =GOLDEN_CORPUS_DIGEST= in =version.rs= — the corpus is
   armed: a digest test in =tests/golden.rs= self-scans the pinned hex
-  literals (FNV-1a 64, currently 37 pins), so an accidental wire-format
+  literals (FNV-1a 64, currently 44 pins), so an accidental wire-format
   change fails two tests and cannot be "fixed" without deliberately
   touching the file that states this policy.
-- *Beta waiver (ended at 1.0):* before the first release, a breaking change needed the major bump and the pin/digest regeneration but no compatibility window — both clients were in-tree and updated atomically. 1.0 removed the waiver: a major bump now needs a real migration story (the CHANGELOG's 1.x promise).
+- *Beta waiver (ends when 1.0 is tagged):* until the first release, a breaking change needs the major bump and the pin/digest regeneration but no compatibility window — every client is in-tree and updated atomically. From the tag on, a major bump needs a real migration story (the CHANGELOG's 1.x promise). 1.0 was prepared on 2026-11-03 and has not been tagged, so the waiver still holds.
 - A =Hello= with a mismatched major is rejected with
   =ProtocolError::IncompatibleVersion { server, client }= — pinned in the
   corpus and tested end-to-end.
