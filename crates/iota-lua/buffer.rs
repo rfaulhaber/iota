@@ -1041,10 +1041,17 @@ impl UserData for BufferHandle {
     }
 }
 
-/// Close buffer `id` and drop what the engine keeps for it elsewhere. An
-/// attached one is detached from its language server first (`didClose`), which
-/// still reads it. No app data may be borrowed.
+/// Close buffer `id` and drop what the engine keeps for it elsewhere. Windows
+/// that show it go on to something else first, while its views still say what
+/// they were doing. An attached one is detached from its language server
+/// (`didClose`), which still reads it. No app data may be borrowed.
 pub(crate) fn close(lua: &mlua::Lua, id: BufferId) -> mlua::Result<()> {
+    let is_open = lua
+        .app_data_ref::<Editor>()
+        .is_some_and(|editor| editor.buffer(id).is_some());
+    if is_open {
+        crate::view::leave_buffer(lua, id)?;
+    }
     crate::lsp::buffer_closed(lua, id);
     crate::syntax_jobs::forget(lua, id);
     crate::decorations::remove(lua, id);

@@ -982,6 +982,24 @@ pub fn seed_windows(lua: &mlua::Lua, client: u64, view: ViewId) {
     }
 }
 
+/// Have the windows that show `buffer`, which is about to close, show something
+/// else (`iota.window.__closing`). A runtime without the window module has none.
+///
+/// Runs Lua: the caller must hold no `app_data` borrow.
+pub(crate) fn leave_buffer(lua: &mlua::Lua, buffer: BufferId) -> mlua::Result<()> {
+    let window = lua
+        .globals()
+        .get::<Table>("iota")
+        .and_then(|iota| iota.get::<Table>("window"));
+    let Ok(window) = window else {
+        return Ok(());
+    };
+    let Some(leave) = window.get::<Option<mlua::Function>>("__closing")? else {
+        return Ok(());
+    };
+    leave.call(crate::buffer::BufferHandle::new(buffer))
+}
+
 /// [`notify_view_closed`] with the view's last position as `payload.snapshot`
 /// (`{ path, cursors }`, the cursors in `view:cursors()`'s row shape). The
 /// field is absent for `None`.

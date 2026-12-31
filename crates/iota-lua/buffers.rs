@@ -308,6 +308,44 @@ async fn kill_buffer_rehomes_windows_and_refuses_unsaved_changes() {
     assert_eq!(buffer_count(&rt), 1);
 }
 
+/// Lua may close a buffer that a window shows, unsaved or not. The window goes
+/// on to its alternate, and the file is opened again where its caret was.
+#[tokio::test]
+async fn closing_a_buffer_from_lua_moves_its_window_on() {
+    let (rt, mut d, mut r, v) = setup();
+    let dir = tempfile::tempdir().unwrap();
+    let names = ["a.txt", "b.txt", "c.txt"].map(|name| write(&dir, name, name));
+    for name in &names {
+        cmd(&mut r, &rt, &mut d, v, "edit", &[name]);
+        drive_io(&rt, &mut d).await;
+    }
+    let (last, _) = focused(&rt);
+    cmd(&mut r, &rt, &mut d, last, "buffer", &["a.txt"]);
+    let (first, _) = focused(&rt);
+    rt.exec(
+        r#"DOOMED = iota.buffer.resolve("a.txt")
+           local views = DOOMED:views()
+           views[#views]:set_selections({ { anchor = 4, head = 4 } })
+           DOOMED:insert(0, "!")
+           DOOMED:close()
+           DOOMED:close()"#,
+    )
+    .unwrap();
+
+    let (next, windows) = focused(&rt);
+    assert_ne!(next, first);
+    assert_eq!((view_text(&rt, next).as_str(), windows), ("c.txt", 1));
+    assert_eq!(buffer_count(&rt), 2);
+    cmd(&mut r, &rt, &mut d, next, "edit", &[&names[0]]);
+    drive_io(&rt, &mut d).await;
+    let (again, _) = focused(&rt);
+    assert_eq!(view_text(&rt, again), "a.txt");
+    let editor = rt.lua().app_data_ref::<Editor>().unwrap();
+    let view = editor.view(again).unwrap();
+    let text = editor.buffer(view.buffer_id()).unwrap();
+    assert_eq!(view.primary().head_offset(text), Some(5));
+}
+
 /// `:bd! name` closes the buffer it names whatever is unsaved in it, and
 /// `:bd!` alone the one in the window.
 #[tokio::test]

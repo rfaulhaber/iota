@@ -627,6 +627,11 @@ impl ServeLoop {
                 }
             }
 
+            if self.finish_event() {
+                self.shutdown_all();
+                return Ok(());
+            }
+
             // P4-15: only the walking-skeleton (no-listener) path exits on empty;
             // a persistent daemon keeps running with zero sessions.
             if !self.persistent && ever_connected && self.sessions.is_empty() {
@@ -1065,6 +1070,9 @@ impl ServeLoop {
     /// (P4-19 `shutdown`). A `quit` or a mid-handling disconnect removes only
     /// that session (P4-16).
     fn handle_client_message(&mut self, id: ConnId, message: FromClient) -> bool {
+        if matches!(message, FromClient::Request { .. }) {
+            self.renew_primary();
+        }
         // The feed step touches only the acting session (borrow-split); the
         // after-input step (P4-21/24/25) needs the whole session map, so it runs
         // as its own methods once the feed's outcome is known.
@@ -1822,6 +1830,65 @@ impl ServeLoop {
         }
     }
 
+    /// Make good what an event did to a window outside a Lua segment. A handler
+    /// of `client-detach` or `diagnostics-updated`, or the C-g sweep, may close a
+    /// buffer that a window shows, or give the window another view. The layout
+    /// that says so is then still queued, or was sent with no render to follow,
+    /// and the client could do nothing with its keys meanwhile. Returns whether
+    /// what ran asked the server to stop.
+    fn finish_event(&mut self) -> bool {
+        let settled = {
+            let editor = self.runtime.lua().app_data_ref::<Editor>();
+            let is_open = |core| editor.as_ref().is_some_and(|e| e.view(core).is_some());
+            self.sessions.values().all(|session| {
+                let conn = &session.conn;
+                visible_views(conn)
+                    .into_iter()
+                    .all(|(wire, core)| conn.last_render.contains_key(&wire) && is_open(core))
+            })
+        };
+        if settled {
+            return false;
+        }
+        {
+            let Self {
+                runtime,
+                dispatcher,
+                input,
+                ..
+            } = &mut *self;
+            if let Err(err) = input.fire_pending_hooks(runtime.lua(), dispatcher, 0) {
+                ui::report_error(runtime.lua(), "a state hook", &err);
+            }
+        }
+        if self.after_segment(None).shutdown {
+            return true;
+        }
+        self.broadcast_to_observers(None, None);
+        false
+    }
+
+    /// Have `primary_view` name a view that is open, for a client that is about
+    /// to mirror it. The one it named may have been closed with its buffer while
+    /// no window showed it; what the client connected longest looks at takes its
+    /// place.
+    fn renew_primary(&mut self) {
+        let Some(editor) = self.runtime.lua().app_data_ref::<Editor>() else {
+            return;
+        };
+        let is_open = |core: &CoreViewId| editor.view(*core).is_some();
+        if self.primary_view.as_ref().is_none_or(is_open) {
+            return;
+        }
+        self.primary_view = self
+            .sessions
+            .iter()
+            .filter_map(|(&id, session)| Some((id, session.conn.focused_core()?.1)))
+            .filter(|(_, core)| is_open(core))
+            .min_by_key(|&(id, _)| id)
+            .map(|(_, core)| core);
+    }
+
     /// Notify every session the server is stopping (P4-19 `shutdown`).
     fn shutdown_all(&self) {
         for session in self.sessions.values() {
@@ -2156,13 +2223,9 @@ fn handle_request(
             // (P4-9): independent views, shared state.
             let opened = match runtime.lua().app_data_mut::<Editor>() {
                 Some(mut editor) => {
-                    // Somebody may have closed it, or the primary view with
-                    // the buffer it showed.
+                    // Somebody may have closed it.
                     if editor.buffer(*shared_buffer).is_none() {
                         *shared_buffer = editor.create_buffer_from_text("");
-                    }
-                    if primary_view.is_some_and(|view| editor.view(view).is_none()) {
-                        *primary_view = None;
                     }
                     editor.open_view(*shared_buffer)
                 }
@@ -6114,6 +6177,8 @@ mod tests {
         /// The end of a client that hung up.
         fn hang_up(&mut self, client: usize) {
             self.serve.remove_session(client as ConnId);
+            self.serve.finish_event();
+            self.look();
         }
 
         fn conn(&self, client: usize) -> &Connection {
@@ -6656,6 +6721,213 @@ mod tests {
                 assert!(editor.buffer(conn.places[&wire].buffer()).is_some());
             }
         }
+    }
+
+    // ── A buffer closed under a window ────────────────────────────────────
+
+    /// Tests that close a buffer from Lua while windows show it. `other` is a
+    /// second buffer, for the windows to go on to.
+    impl Stage {
+        fn closing(heights: &[u32]) -> Self {
+            let mut stage = Self::new(heights);
+            stage.exec(r#"other = iota.create_buffer("other text\n")"#);
+            stage
+        }
+
+        /// What `client` sees in its focused window, which has to be the one
+        /// that its layout names and that the server feeds its input to.
+        fn showing(&self, client: usize) -> String {
+            let model = &self.models[client];
+            let (view, state) = model.primary_view().unwrap();
+            assert_eq!(view, self.focused(client));
+            assert_eq!(model.layout().unwrap().focused, view);
+            state.line_text(0)
+        }
+
+        /// The core view in `client`'s focused window.
+        fn core(&self, client: usize) -> CoreViewId {
+            self.conn(client).focused_core().unwrap().1
+        }
+
+        /// `client` types, sees it, and is answered once.
+        fn assert_answers(&mut self, client: usize) {
+            let line = self.showing(client);
+            self.send(client, text_input("typed "));
+            assert_eq!(self.seen[client].renders, 1);
+            assert_eq!(self.showing(client), format!("typed {line}"));
+        }
+    }
+
+    #[test]
+    fn a_window_goes_on_when_its_buffer_is_closed() {
+        let mut stage = Stage::closing(&[24]);
+        stage.run(0, "buf:close()");
+        assert_eq!(stage.seen[0].renders, 1);
+        assert_eq!(stage.showing(0), "other text");
+        stage.assert_answers(0);
+
+        // With no other buffer to go on to, it gets an empty one.
+        stage.run(0, "buf:close()");
+        assert_eq!(stage.seen[0].renders, 1);
+        assert_eq!(stage.showing(0), "");
+        stage.assert_answers(0);
+        assert_eq!(visible_views(stage.conn(0)).len(), 1);
+    }
+
+    #[test]
+    fn every_client_goes_on_when_a_buffer_is_closed() {
+        let mut stage = Stage::closing(&[24, 24]);
+        stage.run(0, "buf:close()");
+        for client in 0..2 {
+            assert_eq!(stage.seen[client].renders, 1);
+            assert_eq!(stage.showing(client), "other text");
+        }
+        assert_ne!(stage.core(0), stage.core(1));
+        stage.assert_answers(1);
+        stage.assert_answers(0);
+    }
+
+    /// The other half of a split takes the space, whichever half the focus was
+    /// in.
+    #[test]
+    fn a_split_loses_the_window_of_a_closed_buffer() {
+        for focused in [true, false] {
+            let mut stage = Stage::closing(&[24]);
+            stage.run(0, r#"iota.window.split(ctx, "h", other)"#);
+            let other = stage.core(0);
+            if focused {
+                stage.send(0, execute("focus-next"));
+            }
+            stage.exec("doomed = iota.buffers()[1]");
+            stage.run(0, "doomed:close()");
+            assert_eq!(stage.seen[0].renders, 1);
+            assert_eq!(stage.core(0), other);
+            assert_eq!(stage.showing(0), "other text");
+            assert_eq!(visible_views(stage.conn(0)).len(), 1);
+            assert_eq!(stage.conn(0).rows_of(stage.focused(0)), 24);
+            assert_eq!(stage.conn(0).views.len(), 1);
+            stage.assert_answers(0);
+        }
+    }
+
+    #[test]
+    fn a_split_on_one_closed_buffer_becomes_one_window() {
+        let mut stage = Stage::closing(&[24]);
+        stage.send(0, execute("split"));
+        stage.send(0, execute("vsplit"));
+        stage.run(0, "buf:close()");
+        assert_eq!(stage.seen[0].renders, 1);
+        assert_eq!(stage.showing(0), "other text");
+        assert_eq!(visible_views(stage.conn(0)).len(), 1);
+        stage.assert_answers(0);
+    }
+
+    /// A mirror goes where the client it mirrors goes, and still mirrors it.
+    #[test]
+    fn mirrors_stay_together_when_their_buffer_is_closed() {
+        let halves = ["ctx.view:buffer()", "other"];
+        let splits = (0..2).flat_map(|client| halves.map(|half| Some((client, half))));
+        for (closing, split) in splits
+            .chain([None])
+            .flat_map(|split| [(0, split), (1, split)])
+        {
+            let mut stage = Stage::closing(&[24, 12]);
+            stage.attach(1);
+            assert_eq!(stage.core(0), stage.core(1));
+            if let Some((client, half)) = split {
+                stage.run(client, &format!(r#"iota.window.split(ctx, "v", {half})"#));
+            }
+            stage.exec("doomed = iota.buffers()[1]");
+            stage.run(closing, "doomed:close()");
+            assert_eq!(stage.core(0), stage.core(1), "{closing} {split:?}");
+            for client in 0..2 {
+                assert_eq!(stage.showing(client), "other text");
+            }
+            stage.assert_answers(1);
+            assert_eq!(stage.showing(0), "typed other text");
+            assert_eq!(stage.serve.primary_view, Some(stage.core(0)));
+
+            // Its own view was on the same buffer, so there is no way back.
+            assert_detach_stays(&mut stage);
+        }
+    }
+
+    #[test]
+    fn a_background_command_can_close_the_buffer_on_screen() {
+        for owner in 0..2 {
+            let mut stage = Stage::closing(&[24, 24]);
+            stage.run(owner, "iota.async.sleep(1) buf:close()");
+            stage.background_until(|stage| stage.showing(0) == "other text");
+            assert_eq!(stage.showing(1), "other text");
+            for client in 0..2 {
+                assert_eq!(stage.seen[client].renders, 1);
+                stage.assert_answers(client);
+            }
+        }
+    }
+
+    /// A handler that runs while the server is not in a command of anybody's:
+    /// what it closes is made good before the next message.
+    #[test]
+    fn a_detach_handler_can_close_the_buffer_another_client_shows() {
+        let mut stage = Stage::closing(&[24, 24]);
+        stage.exec(
+            r#"doomed = iota.buffers()[1]
+               iota.hook.add("client-detach", function() doomed:close() end, { id = "test" })"#,
+        );
+        stage.hang_up(1);
+        assert_eq!(stage.seen[0].renders, 1);
+        assert_eq!(stage.showing(0), "other text");
+        stage.assert_answers(0);
+    }
+
+    /// The last thing a command can ask for is the sweep of all that waits,
+    /// and that closes the buffers loaded for an edit nobody will apply.
+    #[test]
+    fn what_closes_after_the_layouts_went_out_is_made_good() {
+        let mut stage = Stage::closing(&[24]);
+        stage.exec("doomed = iota.buffers()[1]");
+        stage.serve.runtime.exec("doomed:close()").unwrap();
+        assert!(!stage.serve.finish_event());
+        stage.look();
+        assert_eq!(stage.seen[0].renders, 1);
+        assert_eq!(stage.showing(0), "other text");
+        assert!(!stage.serve.finish_event());
+        stage.look();
+        assert_eq!(stage.seen[0].renders, 0, "nothing is left to do");
+    }
+
+    /// The view that new clients mirror can be closed while no window shows it.
+    #[test]
+    fn a_mirror_finds_a_view_after_the_first_one_was_closed() {
+        let mut stage = Stage::closing(&[24, 24]);
+        stage.run(0, "iota.buffer.show(ctx, other)");
+        stage.run(1, "iota.buffer.show(ctx, other)");
+        stage.exec("iota.buffers()[1]:close()");
+        stage.attach(1);
+        assert_eq!(stage.seen[1].renders, 1);
+        assert_eq!(stage.core(1), stage.core(0));
+        stage.assert_answers(1);
+
+        let late = stage.join();
+        stage.attach(late);
+        assert_eq!(stage.core(late), stage.core(0));
+    }
+
+    /// The window keeps what the user was doing in it.
+    #[test]
+    fn a_window_that_goes_on_keeps_its_state() {
+        let mut stage = Stage::closing(&[24]);
+        stage.load("vim");
+        stage.press("i");
+        stage.run(0, "buf:close()");
+        let view = stage.focused(0);
+        assert_eq!(stage.models[0].mode(view), Some("insert"));
+        let style = stage.models[0].cursor_style(view).unwrap();
+        assert_eq!(style.shape, CursorShape::Bar);
+        stage.assert_answers(0);
+        stage.press("<esc>");
+        assert_eq!(stage.models[0].mode(view), Some("normal"));
     }
 
     // ── Lines around a wrapped window (docs/display.org DV-14) ────────────

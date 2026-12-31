@@ -129,14 +129,20 @@ local function touch_session()
   if iota.session then iota.session.__touch() end
 end
 
--- Recompute `client`'s fractional layout and hand it to the server (G3-3).
+-- Recompute `client`'s fractional layout and hand it to the server (G3-3). Used
+-- by itself for windows whose buffer closes, which does not make their client the
+-- one laid out most recently.
+local function send_layout(client, t)
+  iota.window.__emit(client, t.focus.view, layout_windows(t.root, 0, 0, 1, 1, {}))
+end
+
 -- Called after every mutation; the server diffs visibility, closes orphaned
 -- views, and paints.
 local function emit_tree(client, t)
   layout_sequence = layout_sequence + 1
   laid_out[client] = layout_sequence
   touch_session()
-  iota.window.__emit(client, t.focus.view, layout_windows(t.root, 0, 0, 1, 1, {}))
+  send_layout(client, t)
 end
 
 local function emit(ctx, t)
@@ -317,25 +323,19 @@ function iota.window.focus_view(ctx, view_id)
   return false
 end
 
--- Close the focused window, refocusing a neighbour. A sole window is a no-op
--- with a message (there is nothing to fall back to). Lua never closes the view
--- itself (G3-4): dropping it from the layout is the whole of the close — the
--- server reaps the now-invisible view.
-function iota.window.close(ctx)
-  local t = tree_for(ctx)
-  local leaves = collect_leaves(t.root)
-  if #leaves <= 1 then
-    iota.message("cannot close the last window")
-    return
+-- Take `leaf`, one of several, out of the tree. A neighbour gets the focus if
+-- `leaf` had it.
+local function drop_leaf(t, leaf)
+  if leaf == t.focus then
+    local leaves = collect_leaves(t.root)
+    local i = 1
+    for j, other in ipairs(leaves) do
+      if other == leaf then i = j break end
+    end
+    t.focus = leaves[i - 1] or leaves[i + 1]
   end
-  local i = 1
-  for j, leaf in ipairs(leaves) do
-    if leaf == t.focus then i = j break end
-  end
-  local neighbour = leaves[i - 1] or leaves[i + 1]
-  remember_position(t.focus.view)
 
-  local parent, idx = find_parent(t.root, t.focus)
+  local parent, idx = find_parent(t.root, leaf)
   table.remove(parent.children, idx)
   if parent.weights then table.remove(parent.weights, idx) end
   -- The dropped weight simply leaves the sum: survivors renormalize, so the
@@ -349,7 +349,20 @@ function iota.window.close(ctx)
     local grand, gidx = find_parent(t.root, parent)
     if grand then grand.children[gidx] = only else t.root = only end
   end
-  t.focus = neighbour
+end
+
+-- Close the focused window, refocusing a neighbour. A sole window is a no-op
+-- with a message (there is nothing to fall back to). Lua never closes the view
+-- itself (G3-4): dropping it from the layout is the whole of the close — the
+-- server reaps the now-invisible view.
+function iota.window.close(ctx)
+  local t = tree_for(ctx)
+  if t.root == t.focus then
+    iota.message("cannot close the last window")
+    return
+  end
+  remember_position(t.focus.view)
+  drop_leaf(t, t.focus)
   emit(ctx, t)
 end
 
@@ -1006,6 +1019,45 @@ local function neighbour(buf, step)
   return all[1]
 end
 
+-- Whether `leaf` shows the buffer with `id`. A departed client's tree outlives
+-- its views until `client-detach` prunes it, so a view that raises shows nothing.
+local function shows(leaf, id)
+  local alive, shown = pcall(function() return leaf.view:buffer():id() end)
+  return alive and shown == id
+end
+
+-- For the windows that show `buf`, which is about to close: a function from the
+-- view of one to the view it goes on with, on the window's alternate buffer,
+-- else the next open one, else a fresh scratch buffer. `replaced` (view id ->
+-- view) holds the answers, so clients that mirror one view go on mirroring the
+-- one that replaces it.
+local function successors(buf, replaced)
+  local id = buf:id()
+  local scratch
+  local function target_for(view)
+    local alt = alternate[view:id()]
+    if is_open(alt) and alt:id() ~= id then return alt end
+    local next_buf = neighbour(buf, 1)
+    if next_buf and next_buf:id() ~= id then return next_buf end
+    if not scratch then
+      scratch = iota.create_buffer("", { workspace = iota.workspace.of(buf) })
+    end
+    return scratch
+  end
+  return function(old)
+    local view = replaced[old:id()]
+    if not view then
+      local target = target_for(old)
+      remember_position(old)
+      view = iota.open_view(target)
+      view:set_state(old:state())
+      restore_position(view, target)
+      replaced[old:id()] = view
+    end
+    return view
+  end
+end
+
 -- Close `buf` (item 79's `kill-buffer`): every window in every client that
 -- shows it first switches to that window's alternate, else the next open
 -- buffer, else a fresh scratch buffer — a window never shows a dead view.
@@ -1016,47 +1068,67 @@ function iota.buffer.kill(ctx, buf, force)
     return nil, "E89: No write since last change for buffer " .. iota.buffer.name(buf)
   end
   local id = buf:id()
-  local fallback
-  local function fallback_for(view)
-    local alt = alternate[view:id()]
-    if is_open(alt) and alt:id() ~= id then return alt end
-    local next_buf = neighbour(buf, 1)
-    if next_buf and next_buf:id() ~= id then return next_buf end
-    if not fallback then
-      fallback = iota.create_buffer("", { workspace = iota.workspace.of(buf) })
-    end
-    return fallback
-  end
-  -- Clients that mirror one view go on mirroring the one that replaces it.
-  local replaced = {}
+  local successor = successors(buf, {})
   for client, t in pairs(trees) do
     local changed = false
     for _, leaf in ipairs(collect_leaves(t.root)) do
-      -- A departed client's tree outlives its views until `client-detach`
-      -- prunes it: a leaf whose view raises is left alone rather than taking
-      -- the kill down with it.
-      local alive, shown = pcall(function() return leaf.view:buffer():id() end)
-      if alive and shown == id then
-        local old = leaf.view
-        local view = replaced[old:id()]
-        if not view then
-          local target = fallback_for(old)
-          remember_position(old)
-          view = iota.open_view(target)
-          view:set_state(old:state())
-          restore_position(view, target)
-          replaced[old:id()] = view
-        end
-        leaf.view = view
+      if shows(leaf, id) then
+        leaf.view = successor(leaf.view)
         changed = true
       end
     end
-    if changed then
-      -- Not `emit_tree`: a kill re-lays-out every client that showed the
-      -- buffer, which says nothing about which was laid out most recently.
-      iota.window.__emit(client, t.focus.view, layout_windows(t.root, 0, 0, 1, 1, {}))
-    end
+    if changed then send_layout(client, t) end
   end
+  touch_session()
+  buf:close()
+  return true
+end
+
+-- `Buffer:close` calls this while `buf` is still open. After a `kill` no window
+-- shows it. A script can close any buffer, though, and a client whose window
+-- lost its view could do nothing more, not even quit. A split gives such a
+-- window's space to the rest of it, and a window that is alone goes on to
+-- another buffer.
+function iota.window.__closing(buf)
+  local id = buf:id()
+  local replaced = {}
+  local successor = successors(buf, replaced)
+  local clients, alone = {}, {}
+  for client in pairs(trees) do clients[#clients + 1] = client end
+  table.sort(clients)
+  for _, client in ipairs(clients) do
+    local t = trees[client]
+    local dropped = {}
+    local function drop(leaf)
+      remember_position(leaf.view)
+      dropped[#dropped + 1] = leaf.view
+      drop_leaf(t, leaf)
+    end
+    -- The focused window comes last: it stays if they all show the buffer.
+    for _, leaf in ipairs(collect_leaves(t.root)) do
+      if leaf ~= t.focus and shows(leaf, id) then drop(leaf) end
+    end
+    if shows(t.focus, id) then
+      if t.root ~= t.focus then
+        drop(t.focus)
+      elseif #dropped > 0 then
+        t.focus.view = successor(t.focus.view)
+      else
+        alone[#alone + 1] = client
+      end
+    end
+    for _, view in ipairs(dropped) do replaced[view:id()] = t.focus.view end
+    if #dropped > 0 then send_layout(client, t) end
+  end
+  -- After the splits, so that a client mirroring a window of one goes where the
+  -- split's client looks.
+  for _, client in ipairs(alone) do
+    local t = trees[client]
+    t.focus.view = successor(t.focus.view)
+    send_layout(client, t)
+  end
+  if next(replaced) then touch_session() end
+
   -- The buffer's marks die with it, so a file's cursors leave as offsets the
   -- session keeps by path: reopening the file starts from them.
   local held = last_pos[id]
@@ -1066,9 +1138,6 @@ function iota.buffer.kill(ctx, buf, force)
     free_held(held)
     if rows and path and iota.session then iota.session.positions.record_cursors(path, rows) end
   end
-  touch_session()
-  buf:close()
-  return true
 end
 
 -- ── Commands ────────────────────────────────────────────────────────────────

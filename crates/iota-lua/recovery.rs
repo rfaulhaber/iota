@@ -438,7 +438,9 @@ async fn a_buffer_closed_during_the_read_is_left_alone() {
     drive_io(&rt, &mut d).await;
 
     assert!(said(&rt).is_empty());
-    assert!(rt.eval::<bool>("return #iota.buffers() == 0").unwrap());
+    assert!(!rt.eval::<bool>("return iota.buffer.is_open(BUF)").unwrap());
+    let shown = rt.eval::<bool>("return iota.buffer.find(PATH) ~= nil");
+    assert!(!shown.unwrap(), "the file did not come back");
 }
 
 /// A `file-changed` for a buffer that is already gone is ignored.

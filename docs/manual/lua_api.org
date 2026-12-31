@@ -182,8 +182,7 @@ buffer resources: free one when done.
   buffer last read or wrote: "in_sync", "changed" or "removed".
 - ~Buffer:views()~ :: Every live view on the buffer, whichever client
   owns it, sorted by id.
-- ~Buffer:close()~ :: Close the buffer, discarding every view on it and
-  telling its language server. Closing twice is a no-op.
+- ~Buffer:close()~ :: Close the buffer, unsaved changes included, discarding every view on it and telling its language server. In every client, a window of a split that shows it closes with it, and one that is alone switches to another buffer as it does for ~iota.buffer.kill~. The view a command runs on is among those discarded if it showed the buffer, so close it last. Closing twice is a no-op.
 
 ** Search
 A search takes a spec: a Query (below) or a plain table with the same fields, ~{ pattern, regex, case_insensitive, whole_word, in_range, first_per_line, by_line }~. In a regex ~^~ and ~$~ match at every line's start and end, before a =\r\n= as before a =\n=. ~first_per_line~ keeps only the first match starting on each line. ~by_line~ matches each line on its own, without its line ending, so nothing but a =\n= spelled in the pattern matches or crosses a newline, and a replacement never removes the buffer's final one: the rule =sed= and vim's =:s= follow.
