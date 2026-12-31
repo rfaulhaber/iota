@@ -1,0 +1,2974 @@
+#+TITLE: Iota Editor — Project Plan (v2, canonical)
+#+AUTHOR: Ryan
+#+DATE: 2026-06-09
+#+STARTUP: overview
+#+TODO: TODO IN-PROGRESS BLOCKED | DONE CANCELLED
+
+* Document Status
+
+CANONICAL (2026-06). Supersedes the 2026-03 plan, =iota.txt=, and
+=iota-features.txt=. Companion to =CLAUDE.md= (scope/policy) and =DESIGN.org=
+(technical detail).
+
+Changes from v1:
+- Added *Phase 0* (timeboxed pre-code work) and resolved the former "Open
+  Questions" (Lua 5.4, hybrid protocol, undo boundary default — see the
+  decision log in =CLAUDE.md=).
+- *Walking skeleton*: Phase 1 now ends with a visibly usable editor via a
+  crude debug client over the in-process protocol transport, not only a
+  headless test suite.
+- *Protocol freeze moved* from after Phase 4 to after Phase 5, once the
+  first real client exists.
+- Honest planning horizon: estimates through Phase 5 are planning-grade;
+  everything after is sequencing, not scheduling. Multiply any cumulative
+  number by 1.5–2 before communicating it externally.
+
+* Current State (2026-06-28 Audit)
+
+A reconciliation audit compared the code against =DESIGN.org=. Summary: the
+=iota-core= data layer and a basic =iota-lua= binding are built and well
+tested (175 tests, clippy-clean), but the Phase 1 *walking skeleton* does not
+exist, and several Phase 1 foundations diverge from =DESIGN.org=. Detailed
+divergences and their remediation live in =docs/divergences.org=; the most
+important is *D1: the code uses char offsets where =DESIGN.org= §2.2 mandates
+byte offsets* (DECIDED 2026-06-28: refactor the core to byte offsets).
+
+** Phase 1 status by bucket (updated 2026-06-30: D1–D6 landed)
+- DONE: encoding (UTF-8/BOM + =lossy_load=), async atomic file I/O, undo
+  *tree* primitive, =mlua= 5.4 wired with a buffer userdata + a tokio job
+  scheduler. *Plus, since the audit:* byte-offset =Buffer= behind a =TextStore=
+  trait (D1/D2); batch =apply= → =AppliedEdits= + version counter (D3);
+  per-buffer mark store remapped on every batch (D4); mark-based =Cursor=,
+  =View=, =Workspace=, and the =Editor= entity graph with a =buffer_views=
+  index (D5); undo wired through =apply= carrying acting-view cursor state,
+  with =Editor::transact=/=undo=/=redo= as the boundary (D6). Marks/cursors
+  carry invariant-#5 and undo carries invariant-#4 property tests; the
+  =#[ignore]=d two-workspace test exists.
+- PARTIAL / DIVERGENT: the yield-demotion command =Dispatcher= exists (D7) and
+  is now *wired into =iota-server=* — input flows through the Lua keymap layer
+  (keymap-design Slice A, 2026-06-30): =KeyEvent → key_token → iota.keymap →
+  D7 dispatch=, baseline =insert=/=normal= states + a =ViewHandle= editing
+  surface in =iota-lua=, and the hardcoded =dispatch.rs= is *deleted*. Keymap
+  Slices B (trie/counts/timeout), C (operators/registers/selections/repeat),
+  D-1 (=E_STALE=, 2026-07-02), D-2 (undo boundary policy, 2026-07-03),
+  D-4 (named registers + visual =.=-repeat, 2026-07-05), and D-5 (visual-block
+  via multi-cursor decomposition, 2026-07-06) are done, as is the
+  Lua error convention (D8). D6 and D7 are fully resolved. The tree-sitter
+  foundation (Slice TS-1, Phase 6 pull-forward) landed 2026-07-06:
+  =iota-treesitter= crate, incremental parse off the buffer's =SyntaxEdit=
+  log, rust/lua grammars, =buffer:syntax_node_at= (=docs/treesitter.org=).
+  Queries followed the same day (Slice TS-2): compile-once query cache,
+  =buffer:syntax_captures= bulk results, capture→group policy in Lua.
+  Highlighting (Slice TS-3, 2026-07-06) made the tree visible: damage-driven
+  per-line span tables, styled spans + style-table pushes over the existing
+  D-3 protocol types, ANSI render in the debug client.
+- MISSING: =ClientConn= / socket transport (deferred to Phase 4). Damaged-line
+  =ViewDelta= emission and the golden-message corpus landed 2026-07-03
+  (Slice D-3).
+
+** DONE Walking-skeleton milestone (MET 2026-06-30)
+"Type into iota, watch it render through the protocol via the debug client, move
+the caret, and save" now works end-to-end via =cargo run=. The seam:
+=iota-protocol= (catalog + =ViewDelta= + in-process transport), =iota-client=
+(=Client= + per-view state cache), =iota-server= (=serve= loop, wire↔core id
+translation, *Lua-driven* input via =iota.keymap=, damage-driven delta render),
+=iota-debug-client= (crude line REPL), wired in-process by the root =iota=
+binary. Headless coverage in =tests/skeleton.rs=. The Lua dispatcher (D7), Lua
+error convention (D8), the Lua-driven server (keymap Slice A), and damaged-line
+=ViewDelta= rendering (Slice D-3, 2026-07-03) are all in — the skeleton is
+*real*: a keystroke travels as a one-line delta, not a reprint.
+
+** Recommended sequence out of the current state [/]
+1. [X] D1 byte offsets; D2 =TextStore=; D3 batch =apply= + version.
+2. [X] D4 marks; D5 =View=/=Workspace=/=Editor= with cursors-on-marks.
+3. [X] D6: undo recording wired into =apply=; acting-view cursor state on
+   nodes; =Editor::transact=/=undo=/=redo=. (Boundary *policy* still pending —
+   it rides on the dispatcher, so it lands with D7.)
+4. [X] (2026-06-30) Protocol seam + transport + =iota-client= +
+   =iota-debug-client= + root binary → the walking skeleton runs.
+5. [X] (2026-06-30) The Lua dispatcher core (D7): =Dispatcher= with fresh
+   coroutine per command, demote-on-first-yield, effect-based async resumed on
+   the main thread, and =buffer:transact=.
+6. [X] (2026-06-30) Lua error convention (D8): =nil, {code,message}= for
+   environmental failures, raise for programmer errors.
+7. [X] (2026-06-30) §8 keymap/state/mode layer **Slice A** (Lua-driven
+   server): =Editor= into the =LuaRuntime=; =iota-server= depends on
+   =iota-lua=; =iota.keymap= resolution + =ViewHandle= + baseline states +
+   UI-effect channel; =dispatch.rs= deleted. See =docs/keymap-state-mode.org=.
+8. [X] (2026-06-30) keymap **Slice B**: =InputRouter= owns per-view pending
+   tokens + counts + ambiguity timeout; =iota.keymap.walk= multi-token trie
+   with =when=/fallthrough; =normal=/=insert= transitions; timeout via
+   =recv_deadline= + re-walk (not the §7 scheduler/generation timer).
+9. [X] (2026-06-30) keymap **Slice C core**: operators/motions/text objects.
+   Pure-Lua operators returning edit data; =view:apply_operator= applies the
+   per-cursor batch as one undo node (multiple-cursor-semantics.org §4.1);
+   =operator-pending= state; =d=/=c=, =w/b/e/h/l/0/$=, =iw/aw=, =dd=/=cc=, count
+   composition (=3d2w=). Multi-cursor batch tested. Wrote
+   =docs/multiple-cursor-semantics.org= first.
+10. [X] (2026-06-30) keymap **Slice C-2** — registers (server-global, multi-slot
+    + linewise) + yank (=y=) + cut-on-delete (=d=/=c= fill the register) + paste
+    (=p=/=P=). Multi-slot per-cursor (MC-5).
+11. [X] (2026-06-30) keymap **Slice C-3a** — the Lua **selection API**
+    (=view:set_selections=/=:extend=/=:collapse_selections=/=:set_primary=;
+    =cursors()= exposes =anchor/head/kind/primary=); multi-cursor self-insert +
+    delete; neutral cursor-creation tools (=runtime/core/cursors.lua=:
+    =add_below=/=add_above=/=select_all_matches=/=keep_primary=); vim **visual**
+    mode. Selections are half-open; vim owns inclusivity. Proven object→verb with
+    no vim (=selection_first_delete_via_public_api=).
+12. [X] (2026-06-30) keymap **Slice C-3b** — =.=-repeat: a =replay(ctx)= closure
+    capturing operator + region-builder + count, plus insert text captured on
+    =<esc>= as accumulated typed text; replayed per current cursor; yank excluded.
+    Pure-Lua in the vim package (zero new Rust); core gained only the neutral
+    =region_motion=/=region_textobject=/=region_linewise= seam.
+13. [X] (2026-07-02) =E_STALE= (D7 tail, keymap Slice D-1): per-resumed-command
+    staleness guard — park records buffer versions, resume installs a
+    =StaleGuard=, positional Lua APIs raise =E_STALE= on version mismatch;
+    re-sync via positional mutations that passed their own check,
+    =mark:position()=, =view:cursors()=, or =buffer:sync()= (mark-based
+    mutations succeed but do not re-sync). Lua gains =buffer:version()= and
+    the mark surface (=create_mark=/=position=/=free=).
+14. [X] (2026-07-03) undo boundary policy (D6 tail, keymap Slice D-2):
+    Rust mechanism / Lua policy split — =Editor::transact= grew a pending
+    undo group with =transact_coalescing(idle)= (lazy 2s idle break, foreign
+    view breaks) and per-buffer holds (=begin/end_undo_group=); cursor
+    metadata rides the pending group (first =before=, last =after=), fixing
+    the undo-with-open-group cursor ordering. Motion breaks unheld groups;
+    =view:undo_boundary()= forces through holds. Base coalesces self-inserts
+    + binds =C-z=/=C-y=; vim groups insert sessions, change+insert, counted
+    =x=, =.=-replay, splits on arrow-in-insert, binds =u=/=C-r=.
+15. [X] (2026-07-03) damaged-line =ViewDelta= emission + golden-message
+    corpus (Slice D-3): damage tracked on the buffer's single mutation path
+    (undo/redo damage like forward edits; structural edits damage
+    from-line-to-end); server keeps per-view =RenderState= — snapshot on
+    first render/resize/scroll, damage-clamped delta otherwise; =ViewDelta=
+    gained =truncate= for tail-line eviction; the client treats any render
+    message as its sync point. =iota-protocol/tests/golden.rs= hex-pins seven
+    messages; the §6.3 one-char-keystroke invariant is a server test (~44
+    bytes on the wire).
+16. [X] (2026-07-05) named-register selection (="a=) + visual-op =.=-repeat
+    (keymap Slice D-4): register capture rides the router's pending state
+    behind a per-state =register = "prefix"= rule (checked before count
+    digits — digits are register names); the neutral operator core carries
+    =ctx.register= across operator-pending like the count; the vim package
+    routes collect/paste through it, mirrors named grabs into ="=, and
+    records the register in the =.=-record (a prefix on =.= overrides).
+    Visual =d=/=c=/=y= route through =rec_visual=: primary-selection extent
+    captured as a char count, replayed as =[head, head+extent)= per cursor;
+    visual =c= melds with its insert session. Uppercase append and
+    count-multiplication around the prefix (=3"a2dd=) are v1 gaps.
+17. [X] (2026-07-06) BlockWise (visual-block) editing (keymap Slice D-5):
+    a block is a *cursor set*, never a selection kind — the neutral
+    =iota.cursors.block_selections= decomposer (core cursors toolkit) maps a
+    =(line, byte-col)= rectangle to one char-wise selection per row (short
+    rows keep a zero-width caret at line end so rows stay slot-aligned), and
+    the vim package's =visual-block= state (=C-v=, =h/l/j/k/0/$= steering a
+    tracked head corner) makes those selections the view's cursors. Verbs
+    =d=/=c=/=y= are the existing operators applied per row; regions carry a
+    =blockwise= tag so the register's shape lands in a package-private
+    sidecar, and paste rebuilds the rectangle (slot j at caret line + j,
+    same clamped column; past-EOF rows append; no space padding). Block =c=
+    is a *live* multi-row insert (better than vim's replicate-on-escape),
+    collapsed to one caret when =<esc>= ends the session; =.= records the
+    rectangle's dimensions and replays a same-size block at each caret.
+    Zero engine changes — =CursorKind::BlockWise= stays reserved and unused.
+    The debug client grew =:ctrl <char>= (ctrl keys were unreachable). v1
+    gaps: =I=/=A= block insert/append, =o= corner swap, ragged =$=, paste
+    padding, =v=↔=C-v= switching.
+18. [X] (2026-07-06) tree-sitter foundation (Slice TS-1, a Phase 6
+    pull-forward; design: =docs/treesitter.org=): the buffer records a
+    *bounded* =SyntaxEdit= log (byte spans + (row, byte-col) points, resolved
+    at mutation time next to damage tracking; overflow past 512 records →
+    reparse-from-scratch signal) drained via =take_syntax_edits=; the
+    =TextStore= trait grew =chunk_at_byte= so the parser streams rope chunks
+    zero-copy. New =iota-treesitter= crate: compiled-in grammar registry
+    (rust, lua) and a per-buffer =Syntax= (parser + tree + reflected buffer
+    version) with lazy synchronous =sync= — incremental reparse seeded by the
+    old tree, verified by an incremental-vs-fresh s-expression equivalence
+    test under a 200-edit storm, plus undo/redo and overflow paths. Lua
+    surface (=SyntaxStore= app-data; take/put so Editor and store borrows
+    never overlap): =buffer:set_language= / =:language= /
+    =:syntax_node_at(from[, to][, {ancestors=true}])= returning plain tables
+    (no retained node handles — nothing to go stale). Neutral core commands
+    =set-language= / =describe-node=; debug client grew =:cmd <name> [args]=.
+    Live smoke: =describe-node= over the protocol shows
+    =identifier > let_declaration > block > function_item > source_file=,
+    tracking live edits. Deferred (treesitter.org §6): TS-2 queries, TS-3
+    highlight spans + protocol, TS-4 version-checked node cursors +
+    structural motions, TS-5 indentation; background-domain parsing waits for
+    the async server loop (Phase 4/5).
+19. [X] (2026-07-06) tree-sitter queries (Slice TS-2): query compilation
+    and execution stay Rust; Lua supplies sources and consumes bulk results
+    (treesitter.org §1). =iota-treesitter=: =CompiledQuery= (bound to its
+    language; running it against another language's tree is an error),
+    =QueryCache= (compile once per (language, source)),
+    =Syntax::captures= — every capture intersecting a byte range in
+    start-byte order, with text predicates (=#eq?=/=#match?=/=#any-of?=)
+    evaluated against rope chunks via a =TextProvider= (predicates are
+    binding-side, not in the C library); bundled =highlights.scm= sources
+    ride the grammar registry. Lua surface:
+    =buffer:syntax_captures(source[, {from=, to=}])= → bulk
+    ={capture, kind, from, to}= tables (nil when detached, raise on bad
+    source — the failed compile never drops the syntax state);
+    =iota.syntax.highlights_query(lang)=. Capture-name → group mapping is
+    *policy in Lua* (=iota.syntax.capture_groups= +
+    =group_for= dotted-segment fallback) because the bundled grammars use
+    different capture vocabularies (upstream =function.method= style vs
+    nvim =method.call= style). Neutral =describe-captures= command; live
+    smoke over the protocol: =@keyword → keyword= on =fn=,
+    =@punctuation.bracket → punctuation= on =(=.
+20. [X] (2026-07-06) tree-sitter highlighting (Slice TS-3, design:
+    =docs/treesitter.org= §6, decisions HL-1..HL-7): visible syntax
+    highlighting through the whole stack with *no protocol wire changes* —
+    =StyledSpan=/=StyleId=/=StyleTableUpdate= existed since D-3; TS-3
+    populates them. Engine (=iota-lua/highlight.rs=): per-buffer span cache
+    (line → spans, stamped with buffer version) invalidated by render
+    damage ∪ tree-sitter =changed_ranges= (accumulated in =Syntax= across
+    syncs; edit damage alone under-invalidates — =/*= recolors lines below)
+    ∪ attach/detach full-repaint; VM-wide style interner (ids from 1;
+    =StyleId(0)= stays the client default). Policy stays Lua and is resolved
+    *once at attach*: one bulk =iota.syntax.styles_for(capture_names)= call
+    through =group_for= + the new user-overridable =iota.syntax.theme=
+    (group → ={fg, bg, bold, italic, underline}=), so the per-keystroke
+    render path never crosses into Lua. The server render now takes =&Lua=
+    (scoped =Editor= borrows), merges highlight damage into the delta's
+    line set (=Damage::merge=), and pushes newly interned styles as a
+    =StyleTableUpdate= *before* the render referencing them. Debug client
+    renders spans as truecolor SGR (non-default styles only; unstyled
+    output stays escape-free). Golden pins added: colored style table +
+    three-span line (57 bytes — palette indirection keeps highlighted
+    deltas inside the §6.3 budget). Live smoke: =set-language rust= colors
+    =fn=/=let= purple, =main= blue, numbers orange, comments italic grey;
+    cross-line comment edits resend the recolored lines. Known
+    grammar-faithful gap: no styling inside =ERROR= nodes (unterminated
+    =/*=) until the construct closes.
+21. [X] (2026-07-06) tree-sitter navigation handles + structural editing
+    (Slice TS-4, design: =docs/treesitter.org= §7, decisions N-1..N-6).
+    Retained node handles for Lua: =(buffer, epoch, version, root-descent
+    path)= re-derivation recipes, never live =tree_sitter::Node=s — every
+    method re-checks the stamp and raises =E_STALE= after any edit, detach,
+    or re-attach (the per-attach *epoch* catches re-attach, which the buffer
+    version cannot: attaching is not an edit). Engine: path navigation on
+    =Syntax= (=path_at=/=node_at_path=/=parent_path=/=named_child_indices=/
+    =sibling_path=/=field_path=); Lua =buffer:syntax_node(from[, to])= /
+    =:syntax_root()= → handles with =kind=/=range=/=parent=/=child=/
+    =children=/=child_count=/=next_sibling=/=prev_sibling=/=field=. Handles
+    never sync (a matching version proves the tree current) and compose with
+    yield demotion for free. Search stays on the TS-2 bulk-query path (N-5:
+    no per-node DFS crossings): the neutral core toolbox
+    (=iota.syntax.objects= kind-set policy data + =object_at=/=next_object=/
+    =prev_object=/=object_region=) generates =[(kind)…] @object= queries;
+    the vim package binds =]f=/=[f= motions and =af=/=if= text objects over
+    it — counts, operators, registers, and =.=-repeat ride the existing
+    =rec_motion=/=rec_textobject= wrappers unchanged. Live smoke: =]f= jumps
+    functions, =dif= empties a body keeping braces, highlights re-resolve.
+    Injections remain deferred (treesitter.org §10).
+22. [X] (2026-07-06) tree-sitter indentation (Slice TS-5, design:
+    =docs/treesitter.org= §8, decisions IN-1..IN-7). Engine addition is just
+    bundled query sources: hand-written =indents.scm= for rust and lua
+    (=indents_query= beside =highlights_query=; the grammar crates ship
+    none), validated against the pinned grammars by crate tests. Everything
+    else is policy in =runtime/core/syntax.lua=: =indent_at= counts
+    =@indent.begin= nodes containing a line's anchor by *distinct start
+    line* (so =foo(|| {= indents once), minus one when an =@indent.branch=
+    token starts the line (closers, =else=/=end=/=until=), nil inside
+    =@indent.ignore= strings — position-independent, so reindenting never
+    needs the line above fixed first. IN-7 (added after the first live
+    smoke): unclosed constructs parse as a flat =(ERROR)= with no block to
+    count, so the queries capture =(ERROR) @indent.begin= and a blank line
+    no capture reaches re-counts at the end of the nearest non-blank line
+    above — =<cr>= after an unclosed ={= indents; true nesting depth snaps
+    in once balanced (documented limit, like TS-3's ERROR highlight gap).
+    =reindent_line= rewrites the leading run with
+    =indent_units[lang]:rep(level)= (rust 4 spaces, lua 2); carets ride
+    =Bias::After= remapping — no cursor surgery. Neutral commands
+    =indent-line= / =newline-and-indent= / =describe-indent=; base =<cr>=
+    routes through =iota.syntax.newline_and_indent= (kept a function so the
+    vim insert-state wrapper's =base.run(ctx)= contract holds), degrading
+    to a plain newline with no language attached. Live smoke: typing
+    =fn main() {= ⏎ =let x = 1;= auto-indents through the protocol; lua
+    =if/then/end= at two-space unit; =indent-line= snaps closers to level 0.
+    Language modes (detection → attach) remain deferred to Phase 3 hooks.
+23. [X] (2026-07-07) Phase 2 depth — marks/registers polish (keymap Slices
+    D-6a + D-6b; design: =docs/keymap-state-mode.org= §6.1, §9.4, §9.5). Two
+    commits. *Registers (D-6a):* the vim special-register model as package
+    policy over the neutral store — black hole =\"_= (discards, never mirrors),
+    =\"0= last-yank, the =\"1=–=\"9= delete ring with the =\"-= small-delete
+    register (a named target skips the ring, per =:help quote1=), uppercase
+    =\"A=–=\"Z= append (read-concat-write, no engine primitive), and read-only
+    =\"%= (file path) / =\".= (last insert); =x= now fills the register so
+    =xp= transposes. The one engine change is count-multiplication around the
+    register prefix (=3\"a2dd= = 6 lines): the router stashes the pre-prefix
+    count and multiplies at dispatch, keeping "no count" distinct from an
+    explicit 1. Also fixed a latent paste crash (linewise paste below the last
+    line set the caret to =len+1=, invalid pre-edit — =apply_operator=
+    positions carets before applying edits). *Marks (D-6b):* vim named marks —
+    =m{a-z}= set, =`{a-z}=/='{a-z}= jump exact / first-non-blank, =``=/='='
+    jump-back — as the first user-facing use of the core =MarkStore=: a mark is
+    a =buffer:create_mark= handle, so it remaps across edits for free (no new
+    position tracking). Rides a new neutral engine primitive, *literal
+    key-argument capture* (§6.1): a keymap node with =capture = true= parks the
+    next key and delivers it as =ctx.arg= (the mechanism behind vim
+    =m/`/'/r/f/t/q/@= and emacs =C-x r {char}=; generalizes the
+    =awaiting_register= special-case, engine-neutral). New =buffer:id()=
+    accessor scopes the per-buffer mark table; jumps record the pre-jump
+    position so =``= toggles. 15 new tests; live smoke: =xp= transposes, and
+    =`a= lands on the remapped position after inserting before the mark. v1
+    gaps documented: clipboard/expr/command-line registers (need Phase 4 /
+    later subsystems), global/numbered/bound marks, and =d`a= operator-pending
+    mark motions.
+24. [X] (2026-07-07) Phase 2 depth — find-char motions (keymap Slice D-7;
+    design: =docs/keymap-state-mode.org= §9.6). =f=/=t=/=F=/=T= search the current
+    line for a literal char — captured as =ctx.arg= via the same §6.1 rule as
+    marks — and =;=/=,= repeat the last find same / opposite direction. Charwise,
+    line-bounded, count-aware. The *one engine widening* is neutral and small: a
+    motion reference may now be a *closure*, not only a registered name, resolved
+    at the three core seams (=region_motion=/=move=/=extend=) — so a
+    parameterized find is a plain motion closure over its captured char and
+    composes with operators (=dfx=), visual (=vfx=), counts (=3fx=, =d2tx=), and
+    =.=-repeat (replays the *same* char) with zero find-specific plumbing. This
+    is exactly the resolution §9.5 foreshadowed for argument-taking motions
+    (closures, not a widened =(buf,head,count)= signature), and it also unblocks
+    =d`a= mark-motions as a future closure. vim policy in =runtime/vim=:
+    inclusivity (=f=/=t= inclusive, =F=/=T= exclusive; till lands one short/past),
+    the =;=-after-=t= advance (step the scan origin one char so a repeat clears
+    the match it rests against), operator abort on a failed find (=dfz= does
+    nothing; =cfz= must not fall into insert), and visual search from the true
+    caret (not the grown boundary, so =vfx= onto an adjacent match isn't skipped).
+    16 new tests; live smoke: =dfX= over the protocol leaves =def= (saved to
+    disk), and =f,=;=;=;=,= walks the caret =1→3→5→3= across commas. v1 gaps:
+    =df<esc>= leaves the operator pending (a general capture/op-pending seam
+    quirk), and no sneak-style multi-char finds.
+25. [X] (2026-07-07) Phase 2 depth — command prompt (keymap Slice D-8;
+    design: =docs/keymap-state-mode.org= §9.7). A minimal =:=-command line: type
+    =:name args=, edit the line (append/backspace), dispatch it against the
+    =iota.command= registry. The *decision* was to make the command line an
+    ordinary editor *state* whose keystrokes accumulate a Lua-side string echoed
+    to the status area — not a =ServerRequest::Prompt= round-trip (that would put
+    line editing on the client and invert "semantics live on the server"; it
+    stays reserved for genuinely server-initiated prompts). *Neutral core:* a new
+    =runtime/core/commandline.lua= defines a =command-line= state with *no
+    count/register rules* (every key is literal text) — its =fallback= appends
+    printables and its =commit= handler appends committed/pasted batches to a
+    per-view line, =<cr>=/=<enter>= submit, =<esc>= cancels, =<bs>= drops the
+    last UTF-8 scalar (cancels on an empty line); plus =iota.commandline.enter=
+    (records the resting state, switches state, echoes the prefix) and a small
+    =iota.command.run= helper in =core/command.lua= (sets =ctx.args=, looks up
+    =__defs[name]=; unknown → =iota.message= an error, *no raise*, mirroring the
+    Rust =feed_command=). *One neutral generalization:* =iota.keymap.commit_text=
+    now checks the active state for a =commit= handler before self-inserting, so
+    committed text edits the prompt rather than the buffer (and composes with the
+    vim package's own =commit_text= wrapper). *vim policy* (=runtime/vim=): the
+    =:= binding in =normal=, and =w=/=write= ex-aliases over =save=. *Load-order
+    gotcha handled:* =command.lua= loads before =keymap.lua= (=iota.state= absent
+    then), so =iota.command.run= lives in =command.lua= but the state + entry
+    helper live in the new file, loaded in the Rust =install= right *after*
+    =CORE_KEYMAP=. Enter tokenizes as =<cr>= (§3, verified in =iota-server=), not
+    =<enter>= — both are bound; tests feed =<cr>= to mirror the live path. 8 new
+    tests (=iota-lua/keymap.rs=). Live smoke over the debug client: =:key :=
+    enters, a plain line =w <path>= appends, =:enter= runs =save= and writes the
+    file (=hello= on disk); =:set-language rust= colours the buffer; =:nope=
+    reports "unknown command: nope" with no crash. v1 gaps: =:q=/quit (no
+    server-side lifecycle command yet), ex ranges (=:%s=), history/completion,
+    and in-line cursor editing (left/right within the line — append/backspace
+    only); arrow/=C-s= keys in the command line still fall through to the base
+    map (a corollary of the no-inline-editing gap).
+26. [X] (2026-07-07) Phase 2 depth — state entry/exit hooks (keymap Slice D-9;
+    design: =docs/keymap-state-mode.org= §4.1). The genuinely-last open Phase 2
+    Lua sub-item: a state def may carry =on_enter=/=on_exit= (flat fields beside
+    =fallback=/=commit=), fired when a view transitions state — the primitive
+    Phase 3's =mode-enter=/=mode-exit= will build on. *Decision:* record the
+    transition, fire hooks as *dispatched coroutines after the command*, never
+    synchronously inside =set_state= (which runs deep in a command's Lua
+    execution — a synchronous hook would risk unbounded re-entrancy and, worse,
+    be unable to yield across the =set_state= C-call boundary). Mechanism:
+    =view:set_state= records =(view, from, to)= in a new =StateTransitions= queue
+    in Lua =app_data= (mirroring =UiEffects=, only when =from ≠ to=); the
+    =InputRouter= drains it after every dispatch via one =dispatch_and_fire=
+    seam, dispatching each state's =on_exit= then =on_enter= as its own
+    coroutine (so a hook demotes on yield like any command). The drain loops
+    until empty — a hook may transition again — bounded by =MAX_HOOK_DRAIN= (32)
+    so a ping-ponging pair cannot hang input. New =crates/iota-lua/state.rs=;
+    =set_state= records; =keymap::install= installs the queue (covers server +
+    tests). *First user-facing use* (vim policy): mode indicators — =insert= /
+    =visual= / =visual-block= carry =on_enter= showing =-- INSERT --= /
+    =-- VISUAL --= / =-- VISUAL BLOCK --= via =iota.status=, cleared on =on_exit=.
+    6 new tests (enter, exit, exit-before-enter order, no-op on unchanged state,
+    a hook that chains another transition, the vim indicator). Live smoke: =i= /
+    =v= / =C-v= show the three indicators over the protocol. *Phase 2's Lua
+    checklist is now functionally complete.* v1 gaps: multi-handler ordering /
+    dependencies / error-isolation per event (that is the Phase 3 typed-hook
+    system; a state has at most one =on_enter=/=on_exit=).
+27. [X] (2026-07-07) minimal interactive TUI (Slice D-10, a Phase 5
+    pull-forward; design: =docs/tui.org=). The first *real* client — an
+    interactive terminal editor over the existing protocol, so iota is now
+    something you can sit in and use, not just poke via the line-oriented debug
+    REPL. *Decision:* the blocker to a playable editor was the client, not
+    Phase 3 (settings/modes) or Phase 4 (sockets); the socket split is *not* a
+    prerequisite — the TUI runs in-process like the debug client, so Phase 4
+    stays deferred. =iota-tui= is a *client-pure* crate (Protocol Discipline
+    Rule 2: depends only on =iota-client= + =iota-protocol= + ratatui/crossterm,
+    never core/server — verified by =cargo tree=), a library exposing =run(client)=;
+    the root =iota= binary wires the server in-process and dispatches to
+    =iota_tui::run= (default) or =iota_debug_client::run= (=--debug=). Pieces:
+    =key.rs= translates crossterm → protocol =KeyEvent= (pure, 7 tests; drops
+    =Release=, drops redundant shift on =Char= to mirror the server's
+    =key_token=); =render.rs= paints the cached =ViewState= with ratatui —
+    styled spans → =Color::Rgb=/modifiers, a status line (=message= else =status=,
+    carrying the mode indicator / =:=-line / results), caret via a pure
+    =cursor_position= helper (4 tests incl. a =TestBackend= render assertion);
+    =lib.rs= owns the event loop (=poll= → =send_key=/=tick=, =drain= between
+    keys) and a panic-safe raw-mode/alt-screen setup+teardown. Quit is TUI-local
+    =C-q= (no server quit yet). 11 new tests; boundary-clean; live smoke drove
+    the *real* TUI through a pseudo-terminal — typed text, =:w <path>= saved to
+    disk (spaces and all, which the =:key= REPL could not send), =C-q= quit with
+    exit 0 (clean teardown). v1 gaps (=docs/tui.org=): wide-grapheme cursor
+    columns, no splits/mouse/bracketed-paste/line-numbers, client viewport is
+    whatever the server sends, stale =message= persists until the next status.
+28. [X] (2026-07-07) file open — =iota <file>=, the =:e= command, and
+    =view:edit= (Slice D-11). Opening an existing file, the step between "type
+    and save" and a dogfoodable editor. A neutral =edit= command loads a file
+    into the current view's buffer. *Decision:* replace the buffer content
+    *in place* in one transaction (delete-all + insert) rather than swapping
+    buffers (which would need to re-point the view's marks); the file is adopted
+    as the save target (path, encoding, lossy flag, clean-modified). =iota-core=
+    gained =Buffer::set_lossy_load(bool)=; =iota-lua= =view:edit(path)= reads
+    synchronously via =fs_err= (like =save=, since the interactive path is sync),
+    detects encoding + decodes, and returns =(status)= on success or =(nil,
+    error)= (Lua convention) so the caller repositions the caret only on success.
+    =runtime/base= =edit= command: on success collapses to one caret at the top
+    (every editor's open) and fires =buffer-open= (E-1); a failure reports via the
+    message area and leaves buffer + caret untouched. vim aliases =:e= → =edit=.
+    The root binary opens =iota <file>= via =execute_command("edit")= + a =tick=
+    before the first paint (both TUI and =--debug=). 4 tests (load, missing-file,
+    =:e= via the command line, save-target round-trip); live smoke: =iota --debug
+    fileA= opens at startup, then =edit fileB= replaces it. v1 gaps: sync read
+    (not the async =io::load_buffer= atomic path — waits for the async server
+    loop); =:e= is undoable (one undo node); no =:e!= force-reload or
+    modified-buffer guard.
+29. [X] (2026-07-07) typed hook system (Slice E-1, first Phase 3 slice;
+    design: =docs/hooks-modes-settings.org=). The neutral event bus modes and
+    user config subscribe to — generalizes §4.1's single-handler state hooks
+    (=on_enter=/=on_exit=) into named events carrying *many* ordered,
+    error-isolated handlers. =runtime/core/hook.lua= is a neutral tool like
+    =command=/=keymap= (loaded in =keymap::install= after =CORE_KEYMAP=, before
+    =BASE=, so it is always present in server *and* tests): =iota.hook.add(event,
+    handler, opts?)= registers =handler(payload)= under a string event (unknown
+    names are fine — =add= creates the list) and returns an id (auto =event#N=
+    when =opts.id= is absent) for =remove=; =iota.hook.run(event, payload?)=
+    fires every handler in dependency order under =pcall=, reporting a failure
+    via =iota.message= and still running its siblings (DESIGN §8.3);
+    =iota.hook.remove(event, id)= and =iota.hook.handlers(event)= (the ordered
+    id list) round out the surface. *Decision:* ordering is a stable Kahn
+    topological sort over =after=/=before= id deps with **registration order as
+    the tiebreaker** (and when there are no deps); a dependency **cycle** is
+    reported once and degrades to registration order rather than raising, so
+    =run= never hangs or errors out. Handlers are plain synchronous Lua — one
+    that yields simply demotes the firing command (§4.2), no coroutine machinery
+    here. *Wiring:* the neutral =edit= command (=runtime/base/init.lua=) fires
+    =buffer-open= with ={ view, buffer, path }= after a *successful* load (never
+    on the error path; the initial empty buffer fires nothing) — the seam E-2's
+    modes hang activation off; pure Lua atop one =include_str!= load, no other
+    Rust change. 6 new tests (=iota-lua/keymap.rs=): registration order, error
+    isolation, =after= ordering, =remove=, cycle degradation, and =:e <file>=
+    firing =buffer-open= with the right path (the end-to-end evidence — no
+    visible subscriber exists until E-2). Boundary-clean; clippy/fmt clean. v1
+    gaps (=docs/hooks-modes-settings.org=): async handlers, cross-event
+    =before=/=after= (only intra-event ordering), priority classes beyond
+    explicit deps, and routing the §4.1 state hooks through this system (they
+    stay standalone for now).
+30. [X] (2026-07-07) mode system + file-type detection (Slice E-2, second
+    Phase 3 slice; design: =docs/hooks-modes-settings.org= §E-2, decisions
+    M-1..M-7). The visible Phase 3 payoff: opening =foo.rs= highlights and
+    indents itself with no =:set-language=. A mode is
+    =iota.mode.define(name, { category, activate, settings, keybindings, hooks })=
+    (DESIGN §8.3). *Framework vs. content (M-1):* the neutral framework is a core
+    tool =runtime/core/mode.lua= (registry, detection, activation, the
+    =mode-enter=/=mode-exit= typed events, the walk contribution) loaded after
+    =CORE_HOOK=; the bundled =rust=/=lua= language modes are defaults in
+    =runtime/base/modes.lua= loaded after =BASE=. *Active modes (M-2)* are keyed
+    by *buffer* id (=iota.mode.__active[buf]=), ordered by descending category
+    priority (UI > completion > service > language) then registration order.
+    *Detection (M-3):* =activate= is a table
+    ={ extensions = {...}, shebang = "<lua pattern>" }= (exact match on the
+    lowercased path extension; shebang against a =#!= first line) or a
+    =function(info)= escape hatch. *Activation (M-4)* is a single =buffer-open=
+    handler that *diffs* desired vs. active — exits departed modes (exit hook +
+    =mode-exit=), enters arrived ones (enter hook + =mode-enter=) — so re-opening
+    the same type does not churn and switching type swaps; per-mode hooks run
+    under =pcall= so one broken mode never blocks its siblings. *Keymap
+    contribution (M-5)* is the *only* edit outside the two new files:
+    =iota.keymap.walk= inserts each active mode's =keybindings= as a candidate
+    map between the state map and base (DESIGN §8.1 step 2) — zero Rust router
+    change, because the walk =ctx= already carried =buffer= (Slice B). *Language
+    modes (M-6):* =enter= calls =buffer:set_language(name)=, =exit= calls
+    =set_language(nil)=, so a type switch leaves no stale grammar; highlight and
+    indent then ride the existing TS-3/TS-5 machinery unchanged. =spec.settings=
+    is accepted but inert until E-3 (M-7). 7 tests (=iota-lua/keymap.rs=):
+    extension attach, shebang-without-extension, type swap, mode keybinding
+    through the walk, higher-category-wins, the typed events, broken-hook
+    isolation. Boundary/clippy/fmt clean; live smoke over =iota --debug=:
+    =main.rs= colours =fn=/=let= purple, =main= blue, =42= orange with no
+    =:set-language=; =.lua= (or a =#!…lua= shebang) attaches lua; =:e other.lua=
+    swaps grammars. v1 gaps: =markdown= mode (deferred to E-3 — no bundled
+    grammar, and it best demonstrates settings/keybindings); =spec.settings=
+    resolution; a =buffer-save= event; =when=-based conflict resolution between
+    same-category modes (pipeline supports it, no bundled mode uses it); routing
+    the §4.1 state hooks through the typed system.
+31. [X] (2026-07-07) settings hierarchy (Slice E-3, third Phase 3 slice;
+    design: =docs/hooks-modes-settings.org= §E-3, decisions S-1..S-7). The
+    settings layer plus the =markdown= milestone mode. *Lua-owned store (S-1):*
+    =runtime/core/settings.lua= is a neutral tool (like =hook=/=mode=) holding
+    the store keyed by scope instance — buffer id, a single implicit workspace,
+    global — and resolving; Rust provides only scope identity (=buffer:id()=), so
+    one =install= load line, no Rust core change. Loaded after =CORE_MODE= (it
+    reads active modes), before =CORE_SYNTAX= (which defines =indent_width=
+    through it). *Resolution (S-2):* buffer-local → active modes (highest
+    category first, reusing E-2's =iota.mode.active= order) → workspace → global →
+    the definition default; *mode scope is not a separate store* — a mode's
+    =settings= table in its def *is* the mode layer (E-2's inert M-7 field goes
+    live). *API (S-3/S-4):* =iota.settings.define{ name, type, default, doc,
+    scope }= with =type ∈ {number,integer,boolean,string}= (Lua 5.4 =math.type=
+    for integers), type-checked and raising on mismatch/undefined (§9);
+    =set(name, value, { scope, buffer, workspace })= writes global/workspace/
+    buffer-local (mode scope read-only); =get=, =describe=, =definitions=.
+    Workspace is a single implicit instance (decision #9); Phase 11 keys it by id
+    and resolves the active workspace from the view/client context — the
+    =#[ignore]=d two-workspace core test stays the anchor /(done, PS-2
+    2026-09-28: keyed by id, the active workspace resolved from the buffer,
+    the test un-ignored unchanged)/. *First consumer
+    (S-5):* =iota.syntax.indent_unit= now takes the buffer and resolves
+    =indent_width= *over* =indent_units[lang]= (nil default falls through, so the
+    neutral =:set-language= indent path is unchanged); neutral =set-option=/
+    =describe-setting= commands. *Milestone (S-6):* the E-2-deferred =markdown=
+    mode ships — activates on =.md=/=.markdown=, carries buffer-local
+    ={ indent_width = 2 }=, a =<tab>= soft-tab keybinding reading it, and
+    enter/exit hooks (=-- markdown --=). Memoization deferred (S-7). 5 tests
+    (=iota-lua/keymap.rs=): default→global→workspace precedence, type-mismatch/
+    unknown-name raise, buffer>mode>default, =set-option= dropping a rust
+    buffer's indent 4→2, and the markdown mode. Boundary/clippy/fmt clean; live
+    smoke: =describe-setting indent_width= → =2= on a =.md= buffer;
+    =set-option indent_width 2= reindents a rust line 4→2 spaces over the
+    protocol. v1 gaps: mode keybindings are not state-scoped (markdown's =<tab>=
+    is shadowed by vim's insert =<tab>= and fires in vim normal); memoization;
+    multi-workspace keying; =scope=-field enforcement; =indent_style=/tabs.
+32. [X] (2026-07-07) config loading (Slice E-4, the final Phase 3 slice;
+    design: =docs/hooks-modes-settings.org= §E-4, decisions C-1..C-5).
+    *=init.lua= as the entry point* — a user's config *is* the same
+    hook/mode/settings/keymap Lua API the packages use (decision 13). *Packages
+    become requireable (C-2):* =keymap::register_packages= sets
+    =package.preload["vim"]= to a loader wrapping the compiled-in source, so
+    =require("vim")= loads the package once (cached); the *config* chooses
+    paradigms, not the binary. *Discovery (C-3):* =resolve_config_dir= (pure over
+    =$IOTA_CONFIG= / =$XDG_CONFIG_HOME= / =$HOME=) picks the config dir; it is
+    prepended to =package.path= so =init.lua= can =require= sibling modules — the
+    "require paths". *Mechanism/policy split (C-4):* =iota-server= owns
+    =Server::load_user_config(dir)= (extend =package.path=, run =<dir>/init.lua=
+    if present, return whether one loaded, =ServerError::Config= on a read
+    error); the root binary resolves the dir from the env and, with no config,
+    falls back to =enable_vim_bindings()= — the demo binary's zero-config
+    default, while the library =Server= stays paradigm-neutral. Verified up front
+    that mlua's safe =Lua::new()= has working =package.preload= and a =.lua= file
+    searcher (no custom searcher needed). 5 tests (=iota-server=): dir-precedence,
+    =require("vim")= loading vim, init.lua running + returning true, absent →
+    false, and a sibling-module =require=. Boundary/clippy/fmt clean; live smoke:
+    an =IOTA_CONFIG= init.lua that =require("vim")= + binds =C-g= runs the user
+    command; =require("vim")= makes normal-mode =x= work; an empty config dir
+    falls back to vim. *Phase 3 is complete* (settings/modes/hooks + config).
+    v1 gaps: on-disk package search paths (only compiled-in packages preload);
+    config hot-reload; a sandboxed config env.
+33. *Config default (decided 2026-07-07):* the vim fallback is a *development*
+    convenience only. The *release* default will be a neutral, discoverable
+    CUA-style package (nano/vscode-like — modeless, =C-s= save, =C-c=/=C-v=,
+    arrows), not vim. Building that base package + making it the no-config
+    default is deferred (a Phase 5 base-keybinding item); vim stays the dev
+    fallback until then.
+34. [X] (2026-07-07) socket transport + daemon/connect (Slice F-1, first
+    Phase 4 slice; design: =docs/protocol.org= §F-1, decisions P4-1..P4-6). The
+    "transport swap" the architecture was built for, proven across two
+    processes. *Transport as enum (P4-1):* =ServerTransport=/=ClientTransport=
+    became =InProcess= | =Socket= enums, so the server loop and client keep their
+    signatures — socket support is additive. *Socket transport (P4-2/P4-3):* a
+    new =iota-protocol::socket= module — =SocketEnd<In>= holds a locked send half
+    + a reader-thread-fed crossbeam channel that decodes =u32=-BE length-prefixed
+    MessagePack frames (=MAX_FRAME= cap), so =recv=/=recv_deadline=/=try_recv=
+    match the in-process channel semantics (the keymap timeout works over sockets
+    for free). *Socket path (P4-4):* =resolve_socket_path= (pure) →
+    =$IOTA_SOCKET= else =$XDG_RUNTIME_DIR/iota/default.sock= else
+    =/tmp/iota-<user>/=; kept short because a Unix path over ~108 bytes fails to
+    bind. *CLI (P4-5):* =iota --daemon= binds + accepts one connection + runs the
+    existing loop over the socket (accept loop is F-2); =iota --connect [file]=
+    runs the client half; no flag = the in-process default. =interprocess= +
+    =parking_lot= + =fs-err= are new =iota-protocol= deps. Verified up front:
+    =Stream::split()= yields usable halves; the =sun_path= 108-byte limit.
+    3 socket tests + existing transport tests; boundary/clippy/fmt clean. Live
+    smoke: =iota --daemon= bound the socket and logged the connect; a separate
+    =iota --connect --debug= typed text and =:w= wrote the file *from the daemon
+    process* over the socket; =:q= disconnected and the daemon exited, removing
+    the socket. v1 gaps: single connection (F-2 multi-client); a =SocketEnd=
+    dropped in-process leaks its blocked reader thread (peer-initiated disconnect
+    via process exit is clean; shutdown-on-drop is F-4).
+35. [X] (2026-07-07) multi-client sessions (Slice F-2; design:
+    =docs/protocol.org= §F-2, decisions P4-8..P4-11). Two =iota --connect=
+    terminals share buffer state, each with its own view. *Merged inbound channel
+    (P4-8):* the Lua runtime is single-threaded, so each connection gets a
+    *forwarder thread* draining its =ServerTransport='s inbound receiver
+    (=receiver_clone=, crossbeam MPMC) into one merged =ServerEvent= channel the
+    single loop drains with =recv_deadline= — reusing F-1's keymap-timeout
+    pattern; chosen over =crossbeam::Select= (whose borrows fight the session-map
+    mutation). The transport stays for *sending*. *Shared buffer (P4-9):* =serve=
+    creates one scratch buffer; every =Hello= opens its *own* view onto it
+    (independent views, shared state) — F-1's per-=Hello= =create_buffer= was
+    what made state unshared. *Version-aware render (P4-10):* buffer damage is a
+    single destructive accumulator, so after an edit the acting view renders a
+    =ViewDelta= (drains damage) and observers on the changed buffer re-sync via a
+    =ViewSnapshot= (=RenderState= gained a =version=). *Lifecycle (P4-11):*
+    =serve(listener?, initial)= unifies =run= (in-process) and =serve_socket=
+    (daemon accept loop); a client quit/disconnect removes only its session; the
+    loop exits when the last client leaves (persistent daemon is F-4). One
+    =iota-protocol= addition (=receiver_clone=); =crossbeam-channel= a new
+    =iota-server= dep. 2 new tests (shared-state broadcast; a client leaving
+    doesn't disturb the other); all existing single-client tests pass. Boundary/
+    clippy/fmt clean. Live smoke: one daemon, two =--connect= processes; client A
+    types "shared" and client B's view of the shared buffer shows it. v1 gaps:
+    double thread per socket client (reader + forwarder); =render_all= over-
+    renders on the rare timeout path; shared/mirrored explicit view attach is F-3.
+36. [X] (2026-07-07) shared-view mirroring (Slice F-3; design:
+    =docs/protocol.org= §F-3, decisions P4-12..P4-14). A client can mirror
+    another's view (tmux-style), sharing cursors + scroll (DESIGN §3.2).
+    *Session primary (P4-12):* wire =ViewId=s are per-connection, so a client
+    can't name another's view; F-3 mirrors a single *primary* view (the first
+    opened) that =serve= tracks. *Attach (P4-13):* the previously-rejected
+    =AttachView= re-points the connection's focus to the primary core view — and
+    since dispatch context is =(client, focused view)= and cursors live in the
+    view, both clients then drive and see the same cursors for free. *Mirror-aware
+    broadcast (P4-14):* a cursor-only move advances no buffer version, so the
+    broadcast also re-renders any session whose focused *core view* is the acting
+    one. =iota-client= gained =Client::mirror= + a =focused= field so a
+    single-window client follows the mirrored view; the binary gained
+    =--connect --mirror=. 1 new test (a mirroring client shares the caret); all
+    existing pass. Boundary/clippy/fmt clean. Live smoke: after A types "hello"
+    and moves its caret to col 3, a plain =--connect= shows its *own* caret at
+    col 0 while =--connect --mirror= shows A's content and caret at col 3. v1
+    gaps: =DetachView= ignored (mirror lasts until disconnect); only the single
+    primary is mirrorable (multiple named shared views need view enumeration);
+    clients don't drive scroll yet.
+37. [X] (2026-07-08) connection lifecycle (Slice F-4; design:
+    =docs/protocol.org= §F-4, decisions P4-15..P4-20). The daemon became a place
+    a session *lives*. *Persistence is a property of having a listener*
+    (P4-15): the no-listener walking skeleton still exits when its client
+    leaves; a daemon idles at zero clients and stops only on the new
+    =shutdown=; the binary removes the socket file after =serve= returns (the
+    blocked accept thread's Drop never runs — a latent stale-socket gap since
+    F-2). *Teardown* (P4-16): every session-removal path routes through one
+    =remove_session= that closes the departed connection's views via a pure,
+    unit-tested =views_to_close= — sparing the session primary, the durable
+    tmux-style seat a reconnecting =--mirror= resumes. *=DetachView=* (P4-17,
+    previously ignored): fire-and-forget return to the connection's own view —
+    no round-trip needed, since the own view's cached state is provably
+    current and the P4-10 version gate re-syncs it otherwise; debug client
+    grew =:mirror=/=:detach=. *Shutdown-on-drop* (P4-18): =SocketEnd= stashes
+    the raw fd pre-=split()= and =Drop= does =shutdown(2)= + bounded join —
+    unblocking its own reader *and* signalling the peer; the F-2 forwarder
+    reaps itself off the closed channel. *Lifecycle verbs* (P4-19):
+    =iota.quit()=/=iota.shutdown()= ride the UI-effect queue as flow control;
+    neutral =quit=/=shutdown= commands; vim =:q= ex-alias (closing the D-8
+    gap); the Rust =ExecuteCommand("quit")= special case deleted — one path
+    through Lua. *Version hardening* (P4-20): =HelloResult= now honours its
+    min-minor contract; duplicate =Hello= and pre-=Hello= =AttachView=
+    rejected (the latter previously skipped negotiation entirely). The
+    serve-loop state moved into a =ServeLoop= struct (retiring the 8-arg
+    clippy warning). 12 new tests (533 total); boundary/clippy/fmt clean.
+    Live smoke: daemon thread count *flat at 26 across three
+    connect/type/quit churn cycles* (each cycle formerly stranded two
+    threads); reconnect saw the persisted buffer; =--mirror= resumed the
+    persisted seat with its caret remapped 5→8 by other clients' edits;
+    =:detach= returned to an independent view; =:cmd shutdown= exited 0 and
+    removed the socket. v1 gaps: effect attribution for demoted commands
+    (inherited from D-7); listener accept thread lingers until process exit;
+    non-Unix teardown keeps the detached-thread status quo; only the single
+    primary is mirrorable (unchanged).
+38. [X] (2026-07-08) completing the message catalog (Slice F-5; design:
+    =docs/protocol.org= §F-5, decisions P4-21..P4-28). *Phase 4 is complete.*
+    Every DESIGN §6.2 message now has a producer and a consumer.
+    *Server-initiated requests ride yield demotion* (P4-21): =iota.prompt= /
+    =iota.clipboard.read= yield like any async primitive, but instead of a
+    tokio job the dispatcher records a =ClientRequests= entry the server
+    relays as =ServerRequest::Prompt=/=ClipboardRead= to the acting client;
+    the =Response= resolves the parked command via the one new seam
+    (=Dispatcher::resolve=) — E_STALE, =C-g= cancellation, and
+    drop-stale-resumptions all inherited unchanged, and =remove_session=
+    resolves a departed client's pending requests with nil. *Clipboard write
+    is fire-and-forget* (P4-22): a =\"+= yank must not demote to await an Ack;
+    transport FIFO makes write-then-read safe. *Clients* (P4-23): optional
+    handlers with decline defaults — the debug client answers prompts
+    interactively from its own stdin and backs =\"+=/=\"*= with an in-memory
+    clipboard (=:clip=); the TUI writes via OSC 52 (hand-rolled base64, no new
+    dep) and applies caret shapes via crossterm. *=ModeChanged=* (P4-24)
+    mirrors the D-9 transition queue into a server-visible =ModeChanges=
+    queue, routed to every session focused on the view (mirrors included);
+    *=CursorStyle=* (P4-25) is Lua paradigm policy (=iota.cursor_style=; vim:
+    bar in insert) riding a view-tagged UI effect; *=LayoutUpdate=* (P4-26) is
+    a deliberately minimal one-window emission on Hello/attach/resize so the
+    type is exercised before the freeze. *vim =\"+=/=\"*= registers* (P4-27)
+    close the D-6a gap on schedule: joined-slot text with a trailing-newline
+    linewise sentinel; declined read → message, no edit. First neutral prompt
+    use: *no-arg =edit= asks =File:= * (and surfaced a real E_STALE
+    interaction, fixed with the documented =buffer:sync()= re-sync rule).
+    *Golden corpus* (P4-28) grew 23 pins to 32 — full catalog coverage, the
+    freeze's regression net — plus convergence, wrong-connection-response,
+    and disconnect-with-pending tests. 58 new tests (591 total);
+    boundary/clippy/fmt clean. Live smoke over a daemon socket: the full
+    =\"+yy= → =:clip= → =\"+p= clipboard round trip; =[block]=/=[bar]= caret
+    tags; the interactive =File:= prompt opening the answered path and
+    cancelling cleanly; TUI DECSCUSR block/bar/reset over a pty, one each.
+    v1 gaps: TUI modal prompt + real layouts (Phase 5); OSC 52 read;
+    request timeouts; the demoted-command attribution gap (async server
+    loop owns it).
+39. [X] (2026-07-08) viewport & scrolling (Slice G-1, first Phase 5 slice;
+    design: =docs/tui.org= — which now carries the full *Phase 5 G-series
+    slice plan* — decisions G1-1..G1-5). Long files became editable.
+    *Follow-caret is a server-side render clamp gated on caret movement*
+    (G1-1): =RenderState= remembers the last-rendered caret; the clamp fires
+    only when the caret moved *and* left the window, which is exactly what
+    lets a mouse-wheel *peek* (G1-4: TUI wheel → =ViewportMoved=, ±3 lines)
+    survive its own render and every mirror broadcast, while the next caret
+    motion snaps the viewport back — no notification-kind plumbing, correct
+    on every render path by construction. *The view carries its viewport
+    height* (G1-2: =View::viewport_height=, last-writer-wins from
+    =Resize=/=Hello=/=AttachView= — the F-3 shared-scroll rule extended to
+    the height that scroll math uses; Lua reads =view:viewport()=). *Page
+    motions are package policy over the D-7 closure-motion seam* (G1-3):
+    vim =C-f=/=C-b= (count × page) and =C-d=/=C-u= (half page), base
+    =PageUp=/=PageDown= — and =d C-f= composes with operators for free,
+    pinned by a test. *The TUI reports its size* (G1-5), fixing the live
+    always-24-rows bug (it had never sent =Resize=; every terminal rendered
+    24 rows). 18 new tests (609 total); boundary/clippy/fmt clean. Live
+    smoke in a 40×100 pty: first paint filled 39 rows; three =C-f= landed
+    the caret at line 117 with 118 at the bottom edge; injected SGR wheel
+    events peeked in 3-line steps and one =l= snapped back; clean teardown.
+    v1 gaps: =scrolloff= setting, vim wheel-drags-caret policy, the
+    =ViewDelta.scroll= reveal optimization (G-5 profiling), horizontal
+    scroll.
+40. [X] (2026-07-08) the release default keymap (Slice G-2; design:
+    =docs/keymap-state-mode.org= §14, decisions G2-1..G2-7). *Decision #33
+    lands*: the no-config default is now =runtime/cua= — a neutral, modeless
+    CUA/nano/vscode-style *sibling package* (G2-1: not base enrichment,
+    which would leak =C-v= paste and shift-selections into vim's insert
+    state through the fallthrough chain). cua redefines the =insert= state
+    with *selection-replacing* input (one undo node via the D-2 group
+    holds); shift-arrows/=C-S-<left/right>= extend through the neutral
+    =iota.op.extend= seam with package-local motion closures (nothing leaks
+    into the shared registry); =C-c=/=C-x=/=C-v= fan out to the system
+    clipboard *and* the ="= register, with paste falling back to the
+    register when the client declines clipboard reads (G2-4 — the flagship
+    default must never have a paste that cannot work; the TUI has no read
+    handler until G-4/OSC-52-read). Copy/cut with no selection take the
+    whole line, linewise. =C-q= is a *server* quit and the TUI's D-10-era
+    local intercept is *removed* (G2-5, pinned end-to-end); =C-o= opens via
+    the F-5 prompt; a one-time status hint (=C-s save · C-o open · C-q
+    quit=) nods at discoverability. =main.rs= falls back to
+    =enable_cua_bindings=; =enable_vim_bindings= stays for tests/configs;
+    vim is demoted to =require("vim")=. 10 new tests (619 total);
+    boundary/clippy/fmt clean. Live smoke in a pty: the default showed the
+    hint, shift-selected + cut + pasted through the register fallback,
+    proved vim absent (=<esc>= then =x= self-inserts), and =C-q= quit
+    through the server; a one-line =require("vim")= config restored
+    =-- INSERT --= and =:q=. v1 gaps (G2-7): TUI prompt for =C-o= (G-4), no
+    =C-f= find (Phase 7), word-step duplicated from vim, no shift-page
+    extends or multi-cursor chords.
+41. [X] (2026-07-08) splits & windows (Slice G-3; design: =docs/tui.org=
+    §G-3, decisions G3-1..G3-7). Real splits, mechanism/policy split intact:
+    *the split tree is Lua policy with fractional geometry* (G3-1 —
+    =runtime/core/window.lua= keeps per-client trees and emits =(view, fx,
+    fy, fw, fh)= fractions plus focus; the server owns cells, so a =Resize=
+    reflows with *no Lua round trip*). Engine additions were exactly the two
+    designed: =ctx.client= threaded through the input router (G3-2; the
+    timeout-pending state records it) and =iota.open_view=. The layout
+    effect (G3-3) registers wire ids, re-points focus, computes *edge-stable*
+    cell rects, stamps per-window viewport heights (=rect−1= for the window
+    status row), emits =LayoutUpdate= (which grew a =focused= field —
+    pre-freeze wire change, golden pin regenerated), and closes
+    no-longer-visible views through the same F-4 =views_to_close= rule
+    (G3-4: one reap owner). Renders generalized focused→visible (G3-5);
+    vim got =C-w s/v/w/q= + =:sp=/=:vs=; the TUI paints per-window status
+    rows with reversed-video focus (G3-6). Three corrections found en route,
+    each pinned: the resync gate needed a *rect-changed* condition (a
+    split's sibling keeps id+version; only its shrunk viewport signals);
+    *splits inherit the splitting view's state* (a vim =:sp= opened an
+    insert-mode window — caught live); *single-window layouts draw no
+    window status row* (vim =laststatus=1= semantics — the server/TUI seam
+    defect between two individually-correct choices). 21 new tests (638
+    total); boundary/clippy/fmt clean. Live smoke (vim, 40×100 pty): =:sp=,
+    one insert painting in *both* windows, =C-w w= + =C-f= paging one while
+    the other held, =C-w q= collapsing back, clean exit. Process note: one
+    agent's out-of-scope fmt-revert clobbered another's uncommitted work
+    (recovered by resuming the agent; delegation rules tightened). v1 gaps:
+    ratios/resize, =:split <file>=, mouse focus, buffer names in status
+    labels, cua/emacs window bindings.
+42. [X] (2026-07-09) input & render polish (Slice G-4; design:
+    =docs/tui.org= §G-4, decisions G4-1..G4-8). The TUI stops feeling like a
+    demo: *bracketed paste* arrives as one normalized =TextInput= (G4-1 —
+    server-side everything existed: =commit_text= coalesces one undo node,
+    the command-line state intercepts pastes into the prompt); *display
+    columns become client math over =unicode-width=* (G4-2 — the wire's
+    char-scalar contract unchanged; CJK carets land on the right cell,
+    verified live at =[1;7H=/=[1;9H= over =日本語=); *line-number gutter +
+    =~= past-EOF markers* (G4-3 — absence from the sparse cache within the
+    viewport ⇔ past EOF, since snapshots send every existing line);
+    *click-to-caret routes through the command seam* as neutral
+    =mouse-click= (G4-4 — =MouseEvent= gained a =view= field, pre-freeze,
+    golden pin regenerated; focus-follows-click stays =window.lua= policy,
+    emitting a layout only on actual focus change; debug-client scriptable);
+    the clamping =buffer:position_to_offset= (G4-5); *hover wheel routing*
+    (G4-6 — pure client policy over the cached layout); the *modal prompt*
+    (G4-7 — crossterm-drawn client chrome on the last row, OSC-52-style
+    frame-buffer bypass; =PromptLine= state machine unit-tested; closes the
+    F-5/G-2 =C-o= gap); *timed message clear* (G4-8 — 5 s client policy,
+    =Client::clear_message=). Two defects caught in orchestrator review +
+    smoke, both pinned: the prompt's bare =Char= arm let chorded chars
+    (=C-a=) self-insert; and =viewport_rows= subtracted the status row
+    unconditionally — a *latent G-3 seam bug* (a collapsed split rendered
+    one row short forever) made visible by the new =~= markers. Discovered
+    en route, deferred: *vim sessions start in the core-default =insert=
+    state* (the package never overrides it for the first view — needs a
+    default-state mechanism; smoke works around with an initial =Esc=), and
+    the base =edit= command errors on nonexistent paths instead of opening
+    an empty buffer. 52 new tests (690 total); boundary/clippy/fmt clean.
+    Live smoke (40×100 pty, both configs): cua — paste/prompt/gutter;
+    vim — wide-caret =ll=, =:sp=, click swapping the reversed status label
+    and parking the caret at the clicked cell, wheel scrolling the
+    unfocused window, =unknown command= clearing after ~5 s idle, clean
+    collapse + =:q=.
+43. [X] (2026-07-09) dogfooding + the freeze checkpoint (Slice G-5;
+    design: =docs/tui.org= §G-5, decisions G5-1..G5-7). *Phase 5 ends; the
+    protocol is 1.0-beta.* The three queued dogfooding fixes: *default
+    view state became engine mechanism* (G5-1: =Editor.default_view_state=
+    + =iota.state.set_default("normal")= in vim — the first view of a
+    session finally starts in =normal=; the G-3 split-inheritance rule
+    still overrides); *=edit= treats NotFound as a new file* (G5-2: empty
+    buffer bound to the path through the same adoption code, ="<path>"
+    [new file]= status, other I/O errors unchanged); *buffer identity
+    rides the wire* (G5-3: =ViewInfo { view, path }=, diffed per
+    connection at =render_view= — the sole snapshot/delta chokepoint — so
+    Hello/split/attach/mid-session =:e= all emit through one comparison;
+    TUI labels became basename-or-=[scratch]=; the last pre-freeze wire
+    change). *The checkpoint*: =:bench= landed in the debug client
+    (send_key→tick round trips over the real protocol); release numbers —
+    self-insert p50 39µs / p99 160µs, vim =l= p50 28µs, =C-f=
+    full-snapshot paging p50 62µs — beat the §6.5 1ms server budget ~25×
+    at median, so *every dispatch contingency stays unbuilt* and
+    =ViewDelta.scroll= stays deferred, both now with evidence
+    (many-cursor remains the unprofiled trigger). *The corpus armed*:
+    =GOLDEN_CORPUS_DIGEST= (FNV-1a 64 over the 33 pins) lives beside
+    =PROTOCOL_VERSION= — a post-freeze pin edit fails two tests and
+    forces a deliberate =version.rs= touch; digest verified by
+    independent recomputation; the major-mismatch =Hello= rejection got
+    its end-to-end test. *=PROTOCOL_VERSION= = (1, 0)* (three
+    version-carrying pins regenerated once, after G5-3; the min-minor
+    negotiation gained a scoped =unnecessary_min_or_max= allow — the min
+    is the P4-20 rule, not dead code). *The debug client is kept
+    permanently* (G5-7: protocol harness + bench host; CLAUDE.md Rule 4
+    amended). One cross-chunk seam caught mid-slice: vim-starts-in-normal
+    turned a server test's reach-normal =Esc= into a no-op and hung its
+    blocking receive — the test lost the =Esc=. 22 new tests (712 total);
+    boundary/clippy/fmt clean. Live smoke (40×100 pty, vim,
+    screen-reconstructed): normal-mode start proven (=ihello= → =hello=
+    + =-- INSERT --=), =:sp= double-=[scratch]= labels, =:e= nonexistent
+    → =[new file]= + both windows re-labelled with the basename, =:w=
+    created the file, clean exit; =protocol 1.0= banner over the debug
+    client.
+44. [X] (2026-07-10) *the async server loop* (Slice AL-1, design:
+    =docs/async-loop.org=, decisions AL1-1..AL1-8) — the standing
+    cross-cutting refactor since D-7. The as-built loop needed no
+    =tokio::select!=: the P4-8 merged event channel *is* the select
+    (AL1-1); background completions ring a doorbell waker that enqueues
+    =ServerEvent::Wake= (AL1-2), so a slept command resumes with *no
+    further input* — previously invisible to the loop until someone
+    typed. =pump= left =after_input= entirely (AL1-3): every Lua
+    excursion is now an *attributed segment* (initial dispatch, one
+    =pump_one= resume, one =fire_next_due= timeout firing) whose
+    =UiEffects=/=ClientRequests= drain to the segment's *owner* — the
+    server-side =command_owners= map is fed by the dispatcher's
+    =take_newly_demoted()= (first park only, so ownership survives
+    re-parks). Closes: scheduler-resume misattribution, the
+    timeout-branch effect swallow, the P4-21 slept-then-prompted gap,
+    and the same-tick quit+prompt edge (quit segments drain their
+    requests as owner-gone). Owner disconnect leaves commands running;
+    their effects drop, prompts resolve =nil=. *Background parsing*
+    (AL1-6/7/8): =TextStore::clone_box= (the D2 abstraction's first
+    snapshot primitive), =parse_snapshot= on the scheduler for attaches
+    over =SYNC_PARSE_MAX= (64 KiB — measured: rust grammar ~4–5 MB/s, so
+    ~15 ms inline ceiling; iota's two largest sources dogfood the
+    background path), generation-stamped install with =catch_up= edit-log
+    replay (overflow → respawn from a fresh snapshot); pending reads as
+    detached, so highlighting degrades to unstyled via the existing
+    =line_spans= version guard — no highlight.rs change needed. No wire
+    changes; the frozen corpus is untouched. Deferred, named: async
+    save / file-IO yield effects (*AL-2 candidate*: =__effect="io"=
+    vocabulary; =ViewHandle:save= still blocks, =load_buffer= still
+    mlua-async), non-blocking socket sends (/closed 2026-09-08, Slice
+    F-6 — =docs/protocol.org=, item 76/), backgrounding the
+    overflow reparse, C-g wiring clearing =command_owners=.
+45. [X] (2026-07-10) *file-IO effects* (Slice AL-2, design:
+    =docs/async-loop.org= §8, decisions AL2-1..AL2-7) — file IO joined the
+    dispatcher's yield-effect vocabulary; after this slice Lua suspends
+    exactly one way. *Staged effects* (AL2-1): =IoStaging= app-data holds
+    payloads; Lua sees tokens — a save's bytes move into the job at
+    spawn, a read's decoded text stages back for a main-thread
+    =apply_load=. =ResumeValue::Outcome= + multi-value resumption carry
+    the §9 =nil, err= convention across the park boundary (AL2-2). *Save*
+    (AL2-3): =stage_save= (path adoption, lossy/pathless refusal, encode,
+    version capture) → =write_atomic= on the scheduler → =commit_save=
+    clearing =modified= *iff the version is unchanged* — a mid-write edit
+    keeps the buffer dirty; one in-flight write per path (refusal beats
+    racing renames). *Edit* (AL2-4): staged read + wholesale main-thread
+    apply; the G5-2 NotFound→new-file rule survives; bare =:e= now parks
+    twice (prompt, then read). *Durability* (AL2-5): every serve-loop
+    exit funnels through a bounded (5 s) in-flight-write drain — proven
+    end-to-end by save-then-immediate-quit tests and live smoke. *Wart
+    deletion* (AL2-6): =iota.load_buffer=, =BufferHandle:save=, their
+    =exec_async= tests, and mlua's =async= feature are gone; =error.rs=
+    shed the orphaned =LuaOutcomeExt=. Ordering fallout absorbed: the
+    G5-3 ViewInfo tests and the walking-skeleton save test now assert on
+    the resumed segment (the invariant itself unchanged). 751 workspace
+    tests (+12), clippy/fmt/boundary clean, corpus untouched; smoke 8/8
+    (=:w= prompt-return ~3 ms, byte-exact file, =:w=+=:q= back-to-back
+    still lands the file, scratch p50 38 µs). Deferred: C-g sweep now
+    covers =io_effects::clear= beside =command_owners= (standing note);
+    save-in-flight refusal has no retry queue (deliberate).
+46. [X] (2026-07-10) *grammar growth* (Slice TS-6, design:
+    =docs/treesitter.org= §9.1, TS6-1..TS6-5): markdown (block grammar —
+    the inline grammar is TS-7's injection layer), toml, json. Curated
+    capture coverage via an enumerating coverage-guard test (a grammar
+    upgrade that renames captures fails loudly); new =heading=/=link=/
+    =raw= theme groups; =string.special.key → property= override; the
+    E-3 grammarless markdown mode gained its grammar keeping its
+    settings/keybinding payload; toml/json =language_mode= entries.
+    757 workspace tests; live smoke: this repo's own =Cargo.toml= and
+    =README.org= paint through detection → mode → grammar over the AL-2
+    async read. "Language modes" from the Phase 6 list needed nothing —
+    the E-slices' framework already detects and attaches.
+47. [X] (2026-07-10) *background highlighting: measured and declined*
+    (=docs/treesitter.org= §6.5, DESIGN §12 amended). The §12 sentence
+    targeted the wrong phase: span queries measure 31 µs/keystroke and
+    ~7 µs/line bulk (289 µs per 40-line repaint), while the term that
+    scales with buffer size is the *incremental reparse* (409 µs at
+    200 KiB) — which cannot leave the render path without per-keystroke
+    stale-text flicker and fits the budget with headroom. Backgrounding
+    spans would add a job + doorbell + unstyled-then-styled double
+    render to save under 5 % of budget. Keystroke highlighting stays
+    interactive; the named contingency is deferring =changed_ranges=
+    accumulation off the hot frame. =measure_highlight_phases= stays as
+    a permanent =#[ignore]='d harness (re-measure when TS-7 multiplies
+    per-line query work). Docs-only + measurement; no behavior change.
+48. [X] (2026-07-10) *injections* (Slice TS-7, design:
+    =docs/treesitter.org= §11, TS7-1..TS7-7; as-built §11.3): markdown
+    fenced code, the =markdown_inline= grammar over paragraphs, and toml
+    front-matter, as a layer forest inside =Syntax= — the §10 buffer-side
+    seam held. Registry-gated silent skipping (unknown fence languages
+    degrade like unmapped captures); depth bounds itself through which
+    grammars register injection queries; =line_spans= merges layers
+    after the root under the existing later-paint-wins rule (=@none=
+    gained clear-paint semantics — the block grammar double-captures
+    fences). *The slice's headline is the §6.5 harness catching the
+    design being wrong by 100×*: the faithful one-tree-per-language
+    implementation measured 144 ms/keystroke on 200 KiB fenced markdown
+    — tree-sitter's incremental reuse fails entirely for multi-range
+    single-tree layers (a pure-shift reparse costs the same as a full
+    one). Amended in-slice to per-REGION trees (29 µs unseeded parses),
+    changed-window-scoped discovery, and arithmetic range shifting for
+    untouched regions; reconcile is now 326 µs and the residual ~1.3 ms
+    is tree-sitter-md's own root reparse (a TS-6-born grammar property,
+    linear in size, in budget at realistic doc sizes; §6.5 contingency
+    named). 772 workspace tests (a reparse-counter regression test pins
+    a prose edit reparsing zero fence regions); live smoke: root, inline
+    layer, and rust fence layer all painting in one screen. Deferred:
+    fence-aware navigation/text objects (root-only per TS7-7), a Lua
+    policy hook over which injections activate.
+49. [X] (2026-07-13) *Phase 7 design closure* (=docs/search.org=,
+    decisions S-1..S-12, slices SR-1..SR-6). Regex engine over
+    materialized store slices (contingencies named, harness decides);
+    the editor's *first view-scoped overlay store* for match
+    highlighting, painted into the existing styled-span bake (no
+    protocol change); incremental search as a command-line-shaped
+    keymap state; replace-all as one normalized batch/undo node;
+    whole-buffer scope over the AL-1 snapshot/generation machinery;
+    streaming project search via a re-parking =search_wait= effect.
+50. [X] (2026-07-13) *search engine* (Slice SR-1, design:
+    =docs/search.org= §3–4; as-built §16). =regex= became a direct
+    workspace dep; =iota-core/search.rs= (spec/compile/execute,
+    =MATCH_CAP= 10k), =Buffer::{find_all, find, replace_all}= — replace
+    as one batch through =Buffer::apply= (one version/remap/undo node),
+    with the overlap-drop rule unreachable by construction (the engine
+    suppresses empty-at-match-end matches, stronger than designed).
+    Lua: =buffer:find_all/find/replace_all= (bulk tables;
+    =nil, {code, message}= for =bad_pattern=/=too_many_matches=),
+    =iota.query()= builder (spec under =.spec= — no field/method
+    collisions), =select_all_matches= gained regex/case/word flags.
+    =measure_search= (permanent, =#[ignore]='d) sized the S-2
+    threshold: copy+scan ≈ 85 µs at 1 MiB sparse; *per-match
+    enumeration* (~75 ns/match) is the dominant term and =MATCH_CAP=
+    bounds it at ~0.8 ms — the 512 KiB placeholder stands (numbers in
+    =docs/search.org= §7). 803 workspace tests (+31); clippy/fmt clean;
+    live smoke: release debug client with an =init.lua= exercising
+    find/replace/builder/nil-err at config load. Deferred per design:
+    =in_syntax_node= raises loudly; query compile caching (S-1
+    contingency, unneeded at measured cost).
+51. [X] (2026-07-13) *match overlays* (Slice SR-2, design:
+    =docs/search.org= §5; as-built §16). The editor's first view-scoped
+    overlay store: =View.overlays= (namespace → version-stamped byte
+    ranges + opaque style ids) plus an *overlay epoch* — bumped on
+    set/clear/stale-drop, compared per connection in =RenderState=, so
+    overlay changes (which damage no lines) force a snapshot and
+    view-sharing mirrors each catch up. Stale overlays drop wholesale
+    on the first render after an edit (honest blank, no remap; S-4).
+    =merge_overlays= (render.rs) paints after syntax+injection spans
+    through the now-=pub= =highlight::paint= — the third client of the
+    HL-6 later-paint-wins merge; namespaces in name order, two-pointer
+    O(lines+spans). Groups resolve by *name* via
+    =iota.syntax.style_for_group= → same =StyleRegistry= / style-table
+    push (zero protocol change; corpus untouched); =search.match= /
+    =search.current= theme entries. Lua:
+    =view:set_overlay/clear_overlay= (validated offsets, unknown groups
+    degrade like unmapped captures). 813 workspace tests (+10);
+    clippy/fmt clean; live smoke: debug client shows =cat= matches
+    painted bg #3e4452 via a config command and cleared again.
+52. [X] (2026-07-13) *incremental search UI* (Slice SR-3, design:
+    =docs/search.org= §6; as-built §16). The =search= keymap state —
+    command-line-shaped (=fallback=/=commit= accumulate the pattern) —
+    over a per-view session: live overlay + =current/total= count echo,
+    live jump riding the G1-1 follow-caret clamp, accept/cancel with
+    origin restore, no-match restores origin too (incsearch's rule).
+    =search-next/prev= re-run per repeat (S-3; count-aware, wraps with
+    a message), toggles (=search-toggle-regex/case/word=),
+    =search-select-all= (the kakoune bridge), =search-clear=.
+    =iota.history= ring landed as the shared primitive — the command
+    line adopted it in the same slice, closing its documented v1
+    history gap. Packages: cua =C-f= ("Find: " prompt, match selected)
+    + =F3=/=S-F3=; vim =/ ? n N * #= (bare caret via =select=false=,
+    =keep_highlight= + =smart_case=). 820 workspace tests (+7);
+    clippy/fmt clean; live smokes: vim =/dog= → =1/2= with
+    current/match painted distinctly, =n= swaps to =2/2=; cua =C-f cat=
+    → =Find: cat  1/2=, overlay clears on accept.
+53. [X] (2026-07-13) *replace UX* (Slice SR-4, design:
+    =docs/search.org= §8; as-built §16). The =replace= command (one
+    batch/undo node via =buffer:replace_all=; whitespace-tokenization
+    limit documented, =:s///= stays Phase 10) and
+    =replace-interactive=: a per-view query-replace session over the
+    =replace-pending= state — y/n/!/q, candidate painted
+    =search.current= over the remaining matches, cursor → end no wrap.
+    An accept is a *scoped replace_all over exactly the candidate's
+    range* (one apply/undo node, capture expansion for free); the scan
+    advances by the buffer-length delta and steps a boundary on
+    zero-width insertions. Each =y= is its own undo node (S-7, test
+    pinned). 824 workspace tests (+4); clippy/fmt clean; live smoke:
+    y/n/y/q walks =cat cat cat cat= → =dog cat dog cat= with live
+    candidate paint, then =replace= batches the rest.
+54. [X] (2026-07-13) *background scope* (Slice SR-5, design:
+    =docs/search.org= §7; as-built §16). =search_jobs.rs= (snapshot +
+    generation + doorbell, sibling of =syntax_jobs.rs=; no catch-up
+    replay — stale results respawn from a fresh snapshot per S-3;
+    superseded jobs observe their token between matches per S-12).
+    =SEARCH_SYNC_MAX= 512 KiB published to Lua as
+    =iota.search.__sync_max=; over it the session searches an
+    anchor-centered window of that size synchronously, echoes =n+?=,
+    and =view:search_scan= backgrounds the whole-buffer scan; results
+    land through =iota.search.__install= (full overlay, cross-window
+    live jump, final count). The install's echo attributes to the
+    session's recorded =ctx.client= through =after_segment=; the
+    overlay-epoch bump makes =render_buffer_windows= a real repaint.
+    Repeat/select-all/replace commands stay whole-buffer-sync by
+    design (one-shot commands, the =set_language= tolerance). 837
+    workspace tests (+13); clippy/fmt clean; =measure_search= re-run —
+    numbers hold, threshold stands; live smoke: =/zebra= on a 600 KiB
+    buffer echoes =0/0+?= without blocking, then the async install
+    jumps to line 4700 with the match painted and =1/1=.
+55. [X] (2026-07-14) *project search* (Slice SR-6, =docs/search.org=
+    §9; as-built §16): =ignore=-crate walker job over the workspace
+    root with an open-buffer snapshot overlay (canonical-path keyed);
+    =search_wait= effect + =workspace:search_async= streaming handle;
+    =*search*= results buffer in a split with a =search-results= mode
+    (=<cr>= jump into the origin window, =q= cancel+close). Notable
+    as-builts: resumption is *job-side* (a waiter closure around the
+    dispatcher's resume gate — zero server diff, works headless), not
+    the drain step §9 sketched; no batch timer (a waiter exists only
+    while the consumer is parked, so batch size self-adapts); new
+    minimal =iota.workspace= surface (decision #9), server roots the
+    implicit workspace at its cwd; =iota.window.split= gained a buffer
+    arg + =focus_view=; results cursor pinned to the first match
+    (right-gravity ride found in smoke); results view rests in
+    =normal= where defined (state keymap outranks mode keymap — vim's
+    insert =<cr>= would shadow the jump). Caps: per-file =MATCH_CAP= +
+    global =PROJECT_ENTRY_CAP= (100k lines), both echoed as
+    =(clipped)=. 850 workspace tests (+13); clippy/fmt clean; live
+    smoke under cua *and* vim: stream → =<cr>= jump lands at
+    line:col with the language mode firing → =q= closes back to the
+    origin window. Deferred, recorded in §16: §8.1's gather-async
+    =replace_all= over threshold (its own small slice); never-saved
+    buffer paths invisible to the walk.
+56. [X] (2026-07-14) *Phase 7 coda* (Slice SR-7, =docs/search.org=
+    §8.1 machinery + as-built §16): gather-async/apply-sync
+    =replace_all= over =SEARCH_SYNC_MAX=. =replace_jobs.rs= staging
+    (=io_effects='s token shape holding a =search_jobs=-style
+    snapshot); =buffer:stage_replace= compiles + snapshots
+    synchronously (typos report before anything parks), the
+    =replace_gather= effect builds the op batch on a worker
+    (between-match cancellation per S-12), =buffer:commit_replace=
+    applies under a version guard — a stale version returns a
+    re-gather signal, bounded at 3 rounds then an honest give-up.
+    Tier decision in =iota.search.replace_all= (reads =__sync_max=,
+    the session's rule); the =replace= command rides it; range-scoped
+    specs stay sync. Zero server diff — staging installs inside
+    =search_jobs::install_with_threshold=, and the resumed apply
+    renders through the ordinary demoted-segment path. Notable find:
+    §8.1's =Editor::transact= was missing from *both* tiers — a
+    buffer-level replace coalesced into a pending typing burst (one
+    =u= undid both), because nothing on the buffer-level path breaks
+    decision-16 groups; =Editor::transact_buffer= (view-less,
+    hold-aware) now wraps both applies. 865 workspace tests (+15);
+    clippy/fmt clean; live smoke: =:cmd replace zebra horse= on a
+    600 KiB buffer renders unchanged text on its own tick (demoted,
+    keystroke pipeline unblocked), then the drain shows =horse= and
+    =4 replacements=. *Phase 7 closes.*
+57. [ ] (opened 2026-07-14): *alpha checkpoint review* —
+    Phase 7 was the last pre-ALPHA phase. The review is drafted as the
+    *Alpha Checkpoint Review* section below: decisions AC-1..AC-8
+    covering the name go/no-go, scope triage (blocker vs known-issue),
+    license, publication mechanics, versioning/distribution, stability
+    promises, Phase 0 leftover disposition, and the Phases 8–12
+    re-plan. AC-1 (name) gates all publication work. Progress
+    2026-07-28: AC-1 (name kept), AC-3 (AGPL-3.0-or-later, landed as
+    commit =30cd608=), AC-2 (triage complete; =C-g= cancel is the sole
+    blocker), AC-5 (no crates.io at alpha; prebuilt binaries; platform
+    test before release) all DONE. Open: AC-4, AC-6, AC-7, AC-8.
+    Progress 2026-07-29: AC-5 tag ruling clarified (plain =v0.1.0=);
+    AC-4 canonical home ruled (GitHub-canonical); the AC-2 blocker
+    (item 58) cleared — nothing on the alpha critical path remains
+    but the open rulings.
+    Progress 2026-07-29 (later, =0e93cfb=): AC-4/6/7/8 ruled — *all
+    eight ACs decided, review cookie [8/8]*. What remains before the
+    tag is execution, not decisions: README rewrite,
+    =ARCHITECTURE.org= + =CONTRIBUTING.org= split (AC-4), =CHANGELOG=
+    (AC-6), secrets scan over the history, dogfooding, then tag
+    =v0.1.0= / flip public / announce (timing Ryan's own, AC-8).
+58. [X] (opened 2026-07-28, closed 2026-07-29): *global C-g cancel*
+    (slice CG) — the sole AC-2 alpha blocker; the standing AL-1 gap.
+    CG-1 (2026-07-28, =5abcbf0=): design as =docs/async-loop.org= §9,
+    decisions CG1-1..CG1-8. CG-2 (2026-07-29): implementation landed
+    as designed — =UiEffect::CancelPending= + =iota.cancel_pending()=,
+    the =run_cancel_sweep= handler at the segment-tail end (CG1-4
+    order), the CG1-5 orphaned-write eviction, core =cancel= command +
+    =C-g= in base and the commandline/search states. Verify gauntlet:
+    874 workspace tests green (7 new, incl. the CG1-2 two-client pin
+    and the CG1-1 chord pin), clippy clean, golden corpus untouched at
+    33 pins, live smoke =:cmd nap= + =:bench 1 C-g= → "Quit — cancelled
+    1" with no late wake, scratch p50 unchanged (~38 µs). *The alpha
+    blocker is cleared.*
+59. [X] (opened and closed 2026-07-29): *window scripting tools*
+    (slice W-1) — the AC-2 disposition of the G-3 gaps ("users should
+    have the tools to do this themselves"). Design =c14b018=
+    (=docs/tui.org= §W-1, decisions W1-1..W1-6), implementation
+    =951e6c1=: split-tree weights (ratio splits; split halves the
+    focused share, close gives back proportionally), the
+    =iota.window.resize= primitive (nearest-dividing-ancestor walk,
+    0.05 floor clamp) + neutral =resize-window= command + vim
+    =C-w +/-/</>= chords, =save=/=restore= as plain no-IO Lua tables
+    (unresolved leaves get a pathless scratch — never a stamped path),
+    engine surfaces =iota.buffers()= and =view:buffer()= (W1-5,
+    amended as-built). Zero wire changes, corpus untouched; 885
+    workspace tests (11 new incl. the 0.6/0.4 → 14/10-row server cell
+    pin); live smoke "roundtrip ok: 0.60/0.40". Interactive polish
+    beyond this — mouse-drag separators — is the shipped known issue.
+60. [X] (2026-07-29): *KNOWN-ISSUES.org seeded* — the AC-2 follow-on
+    (items 2–3). Correction en route: AC-2 item 3's text ("fences
+    degrade to block styling") predated TS-7 landing (item 48,
+    2026-07-10) — fences highlight for real. The *actual* injection
+    residue shipped as the known issue: navigation/text
+    objects/indent read the root tree only inside a layer (TS7-7),
+    and fences in unbundled languages stay unstyled (TS7-2's silent
+    skip). Plus mouse-drag window resize (the W-1 primitive exists;
+    the TUI gesture does not).
+61. [X] (2026-07-29): *publication docs* — the AC-4/AC-6 execution
+    items. =CHANGELOG.org= seeded: the AC-6 stability promise up top
+    (protocol frozen; Lua surface may break until BETA, every break
+    listed) plus the =[0.1.0]= alpha section written now rather than
+    retrofitted. =ARCHITECTURE.org= + =CONTRIBUTING.org= created per
+    the AC-4 ruling — CLAUDE.md is agent-only orientation from here
+    (its document map says so and registers the public docs; the
+    struck AC-7 doc rows updated). =README.org= rewritten six phases
+    forward: alpha banner, honest feature matrix ("no emacs package
+    yet" per AC-2 item 6; =:s= deferral stated plainly), the
+    frozen-protocol differentiator public (AC-6), install (source +
+    nix; binaries at tag per AC-5), quick start, config example, no
+    "Emacs successor" framing. AC-4 cookie now [3/5]; still open
+    there: merge =dev= → =main= + the pre-publication secrets scan,
+    and the hygiene box (issue templates, contribution stance,
+    conduct policy). CONTRIBUTING.org ships a default alpha stance —
+    bugs/issues welcome, features start as discussions — for Ryan to
+    adjust with the hygiene ruling.
+62. [X] (2026-08-06): *pre-publication secrets scan + the merge* — the
+    AC-4 execution tail. Scan: gitleaks 8.30.1 over the full history
+    (=--log-opts=--all=, 122 commits — =dev='s 109, =main='s initial,
+    and the stale branches' unique commits), *no leaks found*; a
+    complementary all-refs filename sweep for sensitive-looking paths
+    (=.env=/keys/=secret=/=credential=/…) matched only
+    =runtime/core/history.lua= (the SR-3 history ring — false positive
+    on "history"). Ryan then merged =dev= → =main= keeping the
+    slice-by-slice history per the AC-4 ruling, and deleted the three
+    stale remote branches (=crates=, =editor-ui=, =minibuffers=) the
+    scan had covered. The hygiene box closed the same day (rulings +
+    execution recorded inline in AC-4): =test_config/= gitignored,
+    Contributor Covenant 2.1, bug-report issue form + Discussions
+    redirect, stance kept as shipped. *AC-4 cookie [5/5] — every
+    checkpoint execution item is done.* What remains before the tag
+    is Ryan's alone: the web-UI residue (=GH_PAT= secret,
+    =CODEBERG_REPO= variable, Codeberg retirement, enabling GitHub
+    Discussions), the AC-5 macOS/Windows platform test, dogfooding,
+    then tag =v0.1.0= / flip public / announce.
+63. [X] (opened 2026-08-06): *LSP integration* (Phase 9,
+    pulled forward per AC-8) — the last architecture-invalidating risk
+    checkpoint ("imperceptible-latency LSP or revisit the two-domain
+    model before beta"), taken before the completion framework while
+    change is cheap. Design drafted as =docs/lsp.org= (decisions
+    L-1..L-12, slices LS-1..LS-6): actor-per-server =iota-lsp= crate
+    (the CLAUDE.md actor exception's first real use; transport behind
+    a trait so tests run against a scripted in-memory peer); *zero
+    editor-protocol wire changes* — =DiagnosticsUpdate= stays reserved,
+    diagnostics live as a mark-backed engine paint layer through the
+    TS-3/SR-2 span bake (marks so squiggles remap instead of
+    flickering; the SR-2 drop-on-edit rule is right for search and
+    wrong here), lists are SR-6 results buffers, hover/signature use
+    the message area; requests ride the AL-2 yield-effect vocabulary
+    (=LspStaging= tokens, E_STALE/attribution/C-g inherited unchanged,
+    CG sweep extended); document sync is debounced full-text over
+    =clone_box= snapshots serialized off-thread, with the incremental
+    =LspEdit= log a *measured* contingency (TS-7 lesson); utf-8
+    =positionEncoding= negotiated, UTF-16 conversion confined to the
+    crate (§13's rule); MC §9 multi-cursor policies adopted verbatim;
+    workspace edits apply gather-async/apply-sync, all-or-nothing
+    under per-buffer version guards (L-9), unopened files through the
+    io-effect path; =willSaveWaitUntil= declined on goal-#2 values.
+    LS-6 is the checkpoint itself: a permanent =measure_lsp= harness
+    with three named gates so the verdict is a number. LS-1 landed
+    2026-08-06: =crates/iota-lsp= (codec/message/transport/instance),
+    26 crate tests over the scripted peer covering the full proof
+    list; lifecycle transitions single-threaded in =pump()=, EOF
+    fails pending requests as synthesized =SERVER_DIED= responses,
+    =Drop= is the kill-switch escalation. =iota-core= dep and the
+    child-process transport deferred to LS-2 (as-built, =docs/lsp.org=
+    §14). LS-2 landed 2026-08-06: registry/ensure/document-sync
+    (=iota-lua/lsp.rs= + =runtime/core/lsp.lua=), (server, root)
+    instances, debounced full sync with the version-compare barrier,
+    =buffer-save= typed event (E-2 gap closed) + didSave,
+    =:lsp-status=/=:lsp-restart=; dirty tracking landed as a derived
+    =after_segment= sweep rather than a mutation-path hook (as-built
+    §14). 11 scripted-peer integration tests; live smoke green:
+    rust-analyzer ready on this repo, sync traffic logged. Next:
+    LS-3 (diagnostics) and LS-4 (effect vocabulary + read-only
+    features), parallel-safe per G-3. Closed 2026-08-24: LS-3..LS-6
+    all landed (item 74); the risk checkpoint PASSED — verdict and
+    gate numbers in =docs/lsp.org= §14.
+64. [X] (2026-08-11): *GUI design closure + slice GC-P* — GUI client
+    design drafted 2026-08-10 as =docs/gui.org= (decisions GU-1..GU-10,
+    slices GC-P/GC-0..GC-5; rendering-stack shortlist A/B recorded as
+    a 2026-08 snapshot that expires; GUI code itself stays post-1.0).
+    GC-P, the one freeze-sensitive piece, landed 2026-08-11 ahead of
+    LS-3 so diagnostics paint gets the vocabulary from day one:
+    protocol =Style= widened (GU-1 — =underline= kind enum
+    Line/Curl/Dotted/Dashed/Double, =underline_color=,
+    =strikethrough=), breaking under positional encoding →
+    =PROTOCOL_VERSION= (1,0)→(2,0) under the beta waiver, corpus
+    regenerated 33→34 pins (new widened-vocabulary pin) + digest;
+    engine =StyleDef= mirrors the kinds protocol-free; theme specs
+    additively accept =underline = <bool|kind string>=,
+    =underline_color=, =strikethrough= (parse unit-tested). TUI
+    degrades all kinds to plain underline (ratatui 0.29 cells carry
+    no kind; color + strikethrough map); debug client renders the
+    kitty-style variant SGRs (=4:3=/=4:4=/=4:5=, =21=, =9=, =58;2=).
+    GU-2 rode along: DESIGN §6.3's =scroll_offset: f32= reservation
+    retired — smooth scrolling is client-side animation between
+    line-quantized viewport states. Live smoke green: undercurl+color
+    and double+strikethrough painted end-to-end through the debug
+    client at protocol 2.0.
+65. [X] (2026-08-13): *Slice GC-0 — GUI rendering-stack spike* — the
+    GUI deliberately taken up; GC-0 built both shortlist stacks as
+    designed (=spikes/gc0-a= winit+wgpu+glyphon, =spikes/gc0-b=
+    winit+vello+parley; own workspaces outside the lint wall, clients
+    of =iota-client= over a real daemon socket per Rule 2).
+    Ecosystem re-verified first (§9 amendment): winit 0.31 still
+    beta → pinned 0.30.13; glyphon 0.12 rides wgpu 30 while vello 0.9
+    holds wgpu 29 — the stacks can share a winit loop but not a GPU
+    device. Exit criteria: ligatures across style-span boundaries,
+    CJK, color emoji (shared ZWJ-sequence gap), HiDPI at forced
+    scale 2 (metrics double, grid halves), 219 KB syntax-highlighted
+    fixture typed into and scrolled; preedit overlay wired in both,
+    live IME deferred to GC-3 (no IME daemon on host). Measured at
+    197×101 cells: typing round trip ~440 µs p50 for both (server
+    cost is stack-independent); prep p50 336 µs (A) vs 1590 µs (B)
+    warm-cache; no-cache reshape ~3.7 ms for both (HarfRust
+    convergence — the per-line layout cache is what matters).
+    *Decision (GU-6 resolved): shortlist A builds GC-1*; full record
+    with the costs of the choice in =docs/gui.org= §5. Found and filed
+    (=KNOWN-ISSUES.org=): the style table does not replay to
+    late-joining connections (=take_new_styles= drains a global
+    queue) — the third client exposed an F-2 multi-client gap the TUI
+    can never see; fix due at latest with LS-3 diagnostics across a
+    mirror pair. Dev shell grew the GUI closure (wayland, xkbcommon,
+    vulkan-loader, libGL, X11 libs, pkg-config+fontconfig). Next:
+    GC-1 walking skeleton on stack A (GU-5 wake hook lands there).
+66. [X] (2026-08-14): *Slice GC-1 — GUI walking skeleton* —
+    =crates/iota-gui= (workspace member, full lint wall; CI boundary
+    check extended), wired as =iota --gui [--font --font-size]= and
+    =--gui --mode connect [--mirror]=. GU-5 landed as an exported
+    channel handle: =ClientTransport::receiver_clone= →
+    =Client::inbound_receiver= + =apply_message=; a forwarder thread
+    posts server messages into winit's user-event queue — no =tick()=
+    on any GUI path, TUI untouched. Paint: shaped-line cache keyed by
+    span vector (compare-at-lookup, viewport-bounded eviction; no
+    wrap, so resize invalidates nothing), span bg/underline/
+    strikethrough + carets + hit-testing all through one shaped
+    layout (GU-7); block caret gets a reverse-video cluster overlay;
+    status bar with the TUI's message-else-status policy and a
+    =WaitUntil= message timeout. 17 new unit tests (key twin, cell
+    metrics, cache invalidation, byte/char columns, GU-5 forwarder).
+    Live smoke on the release binary: XTEST via the winit X11 backend
+    injects *real* keys and clicks (the scripted-input door GC-0
+    found closed on Wayland) — typing renders; a click inside ち in a
+    CJK string placed the caret on that char with a double-width
+    block (GU-4 end-to-end); socket =--mirror= against a daemon
+    verified GU-5 pushes repaint unprompted. Found and filed
+    (=KNOWN-ISSUES.org=): with any second client connected, the first
+    client's =TextInput= is silently dropped (=Key= events work) —
+    reproduced with two debug clients, no GUI involved; the mirror
+    smoke also re-confirmed the GC-0 style-replay gap. /Amended
+    2026-08-14: the TextInput finding was retracted — see item 67./
+    Next: GC-2 (animation/pacing) or LS-3 — the GUI can now dogfood
+    diagnostics paint.
+67. [X] (2026-08-14): *TextInput multi-client investigation —
+    retraction, not a fix*. Instrumenting every hop (server input arm,
+    Lua =commit_text=/=insert_replacing=, per-connection
+    =render_view= emissions) proved the server correct: the commit
+    lands, the acting client gets the damaged-line delta, the mirror
+    re-syncs via the P4-10 snapshot — across sibling views, true
+    mirrors, ±highlighting, in-process and socket, pre-registered and
+    accept-path connections. The GC-1 report was a harness artifact:
+    the =-f= async load render (AL-2 split) desynced the lockstep
+    debug client's display one render behind; the smoke's refresh sat
+    in the same pipe chunk as the insert (violating the SR-6
+    sleep-interleaving rule), so drains missed by microseconds; and
+    =:q= exited without a final drain, freezing the stale frame into
+    the log. Landed: debug client drains+reprints on quit (the
+    harness's final state is now truthful); three regression tests
+    (=TextInput= and self-insert under a second connection; the full
+    mirror-smoke shape end-to-end over the accept path, cua + async
+    =edit= + =End= + =TextInput=, sentinel-drained per AL-2);
+    =KNOWN-ISSUES.org= entry withdrawn; GC-1 record corrected. Bonus
+    real fix found on the way: a GUI content-driven repaint that lost
+    its surface skipped the frame without re-requesting a redraw —
+    applied state could freeze off-screen; skips now re-request. The
+    GC-0 style-replay gap stands, unaffected. Next: GC-2 or LS-3 as
+    before.
+68. [X] (2026-08-14): *Slice GC-2 — GUI animation & pacing* —
+    design first (gui.org §4 "Animation & pacing" + decision GU-11:
+    blink is server policy via =CursorStyle.blink=, smooth caret
+    *motion* declined — the wire's cursor set is identity-free), then
+    the code: =anim.rs= (exponential-decay scroll interpolator,
+    τ=50 ms, additive retarget, one-viewport clamp, snap past one
+    screen; blink phase math — all pure over injected clocks, 7 unit
+    tests) and =stats.rs= (=IOTA_GUI_STATS=1= per-frame percentile
+    summary). One observation point feeds the interpolator: the
+    primary view's =top_line= diffed across message apply — wheel
+    echo, keyboard scroll, snapshot re-sync, and mirror pushes all
+    animate through it. Paint gained an offset-aware visible range
+    (edge lines from the sparse cache) with quad + =TextBounds=
+    clipping at the status bar; carets place on a signed row and skip
+    quads in the hidden blink phase (unfocused: blink paused, alpha
+    halved). Pacing per GU-8: idle = =Wait= (zero frames, measured);
+    discrete deadlines (message timeout + blink flip) merge into one
+    =WaitUntil= resolved by state comparison; live animation =
+    redraw-after-present, platform-paced, dt clamped ≤50 ms. Vsync:
+    Fifo + =desired_maximum_frame_latency=1=. =iota --gui
+    --no-animate= disables all client-clock presentation. Measured
+    (release, 1896×2058, 60 Hz): animation interval p50 16.63 ms
+    (locked to refresh, p95 17.0), prep p50 725 µs; acquire wait
+    15.3 ms animating vs *41 µs* quiescent — the latency-1 park
+    absorbs the frame budget without touching keystroke latency.
+    Blink: 499.4 ms measured flip cadence, ~72 µs/repaint. Mirror
+    smoke: 31 animated frames driven entirely by a debug client over
+    a socket daemon; =--no-animate=: zero animating frames. The same
+    input-free mirror topology measured the *native Wayland backend*
+    (fullscreened: 27 frames, p50 16.8 ms — frame callbacks pace it)
+    and surfaced a finding recorded in the gui.org GC-2 record: an
+    off-view Wayland surface gets no frame callbacks, so pushes apply
+    to the cache but paint nothing until visible — the event-driven
+    design succeeding (invisible window = zero frames), verified by a
+    GU-5 trace probe, not a wake-path bug. Full gauntlet green (958
+    tests). Harness lessons: =xdotool key/type --window= silently
+    degrades to XSendEvent when the pointer (and so niri's focus)
+    drifts elsewhere — modifiers stop tracking and =Focused(false)=
+    suppresses blink; park the pointer in the window first. On native
+    Wayland, =niri msg action fullscreen-window= is what forces a
+    smoke window on-view (=focus-window= alone did not). Next: GC-3
+    (IME/clipboard/prompt) or LS-3.
+69. [X] (2026-08-14): *Windows CI, round 2 — path semantics*. The
+    Lua-escaping fix cut windows-latest from ~a dozen failures to
+    two, both real: (1) project-search entries carried native
+    separators (=sub\b.txt=) — production now emits =/=-canonical
+    relative paths via a camino components join (parsed under the
+    platform's rules, so a Unix filename containing a literal
+    backslash survives); docs/search.org §9 records the contract, and
+    the existing Linux test asserting =sub/b.txt= becomes the pin.
+    (2) The results-jump test canonicalized its root, and Windows
+    =canonicalize= returns =\\?\=-verbatim paths on which Win32 skips
+    separator normalization — the Lua =root .. "/" .. rel= join
+    produced an unopenable path; the fixture helper now sheds the
+    prefix. /Open policy item:/ any *real* verbatim workspace root
+    breaks the same Lua joins — a Windows path-normalization boundary
+    needs deciding before any Windows release; recorded, not
+    scheduled. Also: CI test jobs now run =--no-fail-fast= — Windows
+    had only reached 9 of Linux's 26 test binaries before stopping
+    (iota-protocol/-server/-treesitter/-tui and the root crate have
+    never yet run there), so red runs were revealing one crate per
+    push; expect the next push to surface whatever was hiding behind
+    iota-lua.
+70. [X] (2026-08-14): *Windows CI, round 3 — the socket transport*.
+    =--no-fail-fast= let the never-yet-run crates speak: five
+    failures, one cause — =interprocess='s Windows backend rejects
+    filesystem paths as pipe names ("not a named pipe path"; pipes
+    live in the flat =\\.\pipe\= namespace). =listen=/=connect= now
+    map through =platform_socket_name=: identity on Unix, flattened
+    pipe name on Windows, written with =cfg!= so both branches
+    compile (and cross-check) on every host. Round-trip, peer-close,
+    and both daemon tests need only the naming fix — clients depart
+    via Goodbye and full handle-close does propagate EOF on Windows.
+    =dropping_a_split_end_disconnects_the_peer= is now =cfg(unix)=,
+    matching the =Drop= doc's recorded non-Unix gap: named pipes have
+    no half-close, so a dropped-in-process end cannot signal its peer
+    (it would have *hung* the suite, not failed) — peers that exit
+    still propagate EOF, the path real disconnects take. Open
+    Windows-transport items recorded in the helper doc: pipe ACLs vs
+    P4-7's directory hardening, the uid-0 machine-global default
+    name, drop-side teardown. These joined the verbatim-root item as
+    the "port iota-server to Windows for real" work — none block CI.
+71. [X] (2026-08-14): *Slice GC-3 — GUI text-input depth: IME,
+    clipboard, modal prompt* — design first (gui.org §4 "Text input
+    depth" + decision GU-12), then the code, per the standing
+    rhythm. /Inline preedit/ replaces GC-1's paint-over overlay (its
+    recorded mid-line-overlap defect): the caret line reshapes with
+    the composition *spliced into the span vector* (=splice_preedit=,
+    pure + unit-tested; styles resolve through a synthetic side
+    table, never the palette), so span quads, caret x, and GU-7's
+    one-layout invariant hold over the spliced buffer; the preedit
+    cursor renders (bar at =begin=, active segment =begin≠end= gets a
+    brighter backdrop + =Double= underline kind, =None= hides);
+    =set_ime_cursor_area= tracks the composing caret's rect,
+    deduplicated. /Clipboard/: arboard (=default-features=false= +
+    =wayland-data-control=) behind the P4-23 hooks — the GUI answers
+    =ClipboardRead= for real, the TUI's declined capability; ="*"= →
+    PRIMARY on Linux, all else the system clipboard. /Modal prompt/
+    (GU-12): the GUI cannot block in =on_prompt= — the answering
+    keys arrive on the loop the callback would block — so =Prompt=
+    requests are intercepted before =apply_message= and answered
+    later through the new additive =Client::respond=; overlay box
+    with a caret-bearing line editor (=PromptInput=, pure, TUI G4-7
+    set + Left/Right/Home/End/Delete), FIFO queue, cancel-on-close;
+    server pushes keep painting under it (the TUI queues — structural
+    payoff of deferral). winit 0.31 revisit resolved: stay on 0.30.
+    *Found + fixed a latent GC-1 bug:* glyphon's =render= leaves its
+    own pipeline/vertex buffer bound, so every over-text quad since
+    GC-1 actually re-drew a slice of glyph vertices — a visual no-op
+    that masked it until the prompt box failed to appear; quad state
+    now re-binds after each text draw. Live smoke (xdotool/XTEST):
+    prompt round trip incl. cancel; clipboard both directions
+    asserted by an external =xclip= on each end; *live IME* via an
+    ephemeral nixpkgs fcitx5+anthy XIM server — composition keys
+    vanish into the IM grab, =Ime::Commit("あいうえお")= renders via
+    =TextInput=, and fcitx's candidate window lands at the exact
+    caret rect (80,10) fed by =set_ime_cursor_area=. App-side
+    /preedit events/ remain unproducible on this host (XIM negotiated
+    IME-drawn preedit; wtype reaches neither winit nor the Wayland IM
+    grab) — splice rendering rests on its unit tests until a human
+    types under a Wayland IME; recorded in the gui.org GC-3 record's
+    verification matrix. Input =log::trace= on key/IME events stays —
+    it settled delivery-vs-apply questions twice in one session.
+    Full gauntlet green (26 test binaries; 42 in iota-gui, +12 this
+    slice). Next: GC-4 (layout & mouse) or LS-3.
+
+72. [X] (2026-08-20): *Slice GC-4 — GUI layout & mouse: split
+    rects, click-to-caret, hover wheel, scale, titles* — design
+    first (gui.org §4 "Layout & mouse"), then the code; the semantics
+    were all decided in the TUI slices (G3-6/G4-4/G4-6/G5-3), so the
+    slice is a port from cell space to pixel space and the shape
+    survived intact. Paint runs per window off the cached =Layout=
+    resolved once into pixel rects (=WinRect= /
+    =layout_win_rects= / =win_at= — paint, click, and wheel read the
+    same struct); per-window status rows in real splits (basename
+    labels, focused row =0x4C6A92=), content quads and glyphs
+    clipped to each window's text rect (=clip_quad_rect=), carets in
+    the layout-focused window only. The shaped-line cache keys on
+    =(view, line)= — the single-view keying would collide the moment
+    two buffers paint in one frame — with multi-anchor eviction.
+    The GC-2 scroll interpolator became a per-=ViewId= map fed by a
+    per-view =top_line= diff at the same one observation point
+    (=ScrollAnim::snap= removed; clearing the map is the snap).
+    Click hit-tests the window under the pointer and names its view
+    on the wire — focus-follows-click stays server Lua. Wheel is
+    hover-routed with the fractional accumulator forfeited on view
+    changes. Scale gets the full treatment (rescale + immediate
+    surface reconfigure from the actual inner size + cache/IME-rect
+    drops + re-report). OS title tracks the focused view's basename,
+    deduped. *First slice smoked wholly on the headless-Xvfb
+    discipline* (never the live session): split + labels + exact
+    focused-row bytes; click in the unfocused split landed the caret
+    on the exact clicked char and swapped focus (pixel-verified);
+    five wheel notches scrolled the hovered unfocused window —
+    animated by its own interpolator, 25 animating frames — while
+    the focused half changed zero pixels; titles tracked
+    open/:e/click-focus; =WINIT_X11_SCALE_FACTOR=2= doubles metrics
+    with the grid identical (GU-4 under scale) and 32 px-shaped
+    glyphs. Recorded gap: a *mid-run* =ScaleFactorChanged= is
+    unproducible on this host (xrdb/xrandr fired no winit event on
+    Xvfb) — the arm first runs live on a real mixed-DPI move.
+    Server-side observation filed for the vim package's polish list:
+    =edit= replaces the focused view's *buffer* wholesale and
+    =:vsplit= shares that buffer, so =:e= in a split flips both
+    windows (passive caret rides insertion gravity to EOF, viewport
+    follows) — rendered faithfully; two windows over two buffers
+    needs a vim-parity =:e= server-side, no GUI change. Full
+    gauntlet green (26 test binaries; 50 in iota-gui, +8 this
+    slice). Next: GC-5 (AccessKit) or LS-3.
+
+73. [X] (2026-08-20): *Slice GC-5 — GUI accessibility: AccessKit
+    tree over the read model* — design first (gui.org §4
+    "Accessibility" + decision GU-13), stack re-verified from tagged
+    upstream source the same day (accesskit 0.24.1 /
+    accesskit_winit 0.33.2 — the winit adapter never left the 0.30
+    line, so the pinned 0.30.13 pairs as-is; =NodeBuilder= is long
+    gone, =TreeUpdate.tree_id= is new, =Role::TextRun= né
+    =InlineTextBox=). The tree exposes the *viewport*, not the
+    document (GU-13: the sparse line cache is the client's honest
+    knowledge; no new wire surface, read-only v1 — a no-op action
+    handler is contract-sanctioned and read-out provably rides tree
+    diffing). Pure =access.rs= builder (255-char run chunks with
+    per-char geometry off the shaped layout — GU-7's one-layout
+    invariant now covers the AT; ids pure functions of
+    (window, line, chunk); trailing =\n= per the hard-break
+    contract dissolves the end-of-line caret edge case), full-tree
+    pushes inside =update_if_active= at every applied message +
+    prompt edges + resize/scale (zero cost with no AT), the adapter
+    riding the GU-5 user-event door with the panic-enforced
+    create-before-visible ordering. *One upstream semantic caught
+    live:* a =Role::Label='s accessible name resolves from =value=,
+    not =label= (=label_comes_from_value=) — the status label read
+    empty on AT-SPI until switched. *Headless AT-SPI smoke with no
+    upstream precedent* (AccessKit's own CI never stands up real
+    AT-SPI): private Xvfb + private session bus +
+    at-spi-bus-launcher/registryd + IsEnabled flip + pyatspi
+    walker — document text exact, caret offsets exact (15+15+2=32),
+    =object:text-caret-moved= events at 15/30/31/32 under vim
+    motions (the Orca signal, end to end), :vsplit → two entries,
+    prompt → modal dialog owning tree focus, live status label
+    mirroring message-else-status. Environment traps recorded:
+    unix-socket path cap (~107 bytes) forces a short
+    XDG_RUNTIME_DIR — overflow made *every* component fail with the
+    GUI adapter no-oping silently, the recorded footgun on cue.
+    Unverified, recorded: real Orca speech (wire-level only);
+    accesskit_windows/macos first cross-check on CI push. Full
+    gauntlet green (62 tests in iota-gui, +12 this slice). GC slices
+    complete — the GUI client is feature-complete for v1 scope.
+74. [X] (2026-08-24): *LSP slices LS-3..LS-6 — Phase 9 complete,
+    risk checkpoint PASSED.* All four remaining slices landed in one
+    day against the LS-2 base: LS-3 diagnostics (mark-backed
+    =DiagnosticStore=, paint between injections and overlays, counts,
+    =]d=/=[d= + echo, results-buffer list), LS-4 the =lsp= effect
+    vocabulary + read-only features (park/resume over =LspStaging=
+    tokens, hover/goto/references/signature, cross-file goto through
+    the =edit= path), LS-5 mutating features (L-9 three-stage
+    workspace-edit apply incl. unopened files through detached-buffer
+    io, rename/formatting/code-action pick; guard re-anchored to the
+    request-time flushed snapshot — the literal last-flushed check
+    races the debounce), LS-6 workspace symbols + the permanent
+    =measure_lsp= harness + the churn sweep verification. Zero
+    editor-protocol wire changes across the phase (corpus at 34 pins
+    throughout — the tested property held). *The L-11 checkpoint,
+    measured (release, scripted peer = main-thread cost only; live
+    dogfood for the composed form):* gate (a) keystroke sync hot path
+    arm/no-op/flush p50 2/0/0 µs, composed live =:bench= on the
+    227 KB =iota-server/lib.rs= with tree-sitter + rust-analyzer
+    active p50 783 µs (AL-1's 666 µs re-measured per §11), scratch
+    bench unchanged with/without LSP registered (~357 µs both, same
+    binary); gate (b) doorbell→painted diagnostics 0.5/4.0/12.1 ms at
+    100/1 000/5 000 (=DIAGNOSTIC_CAP=) — the frame budget now
+    /derives/ the cap; gate (c) hover round trip ~13 µs main-thread
+    total (send 10, stage 1, resume 2). *Verdict: the async
+    architecture delivers imperceptible-latency LSP; the two-domain
+    model stands; no revisit before beta.* Full as-builts and
+    findings in =docs/lsp.org= §14. 1032 workspace tests green.
+    Remaining Phase 9 tie-off: the completion /source/ ships with
+    Phase 8 against the §12 seam.
+75. [X] (opened 2026-08-24, closed 2026-08-25): *Completion framework*
+    (Phase 8) — design
+    closed as =docs/completion.org= (decisions CP-1..CP-12, slices
+    CS-1..CS-5), the first phase built /on/ the validated two-domain
+    model rather than as a test of it. The popup is *server-painted
+    via a generic anchored panel* — the first additive protocol
+    change since the freeze ((2,0) → (2,1), the P4-20 minor
+    negotiation exercised for real): styled rows + a /logical/ anchor
+    in =CursorMarker= vocabulary, the client owning placement only;
+    the semantic =CompletionMenu= message stays deferred on the L-2
+    trigger. Sources per the =docs/lsp.org= §12 seam, merged and
+    error-isolated; a session is per-view mark-anchored state updated
+    by an after-segment engine sweep (the =note_edits= shape) —
+    gather in background, filter in the interactive domain, apply
+    sync; candidates live in a Rust store filtered by
+    =nucleo-matcher=, Lua reading one page (=CANDIDATE_CAP=
+    provisional 10 000; CS-5's gate derives the real number the way
+    the frame budget derived =DIAGNOSTIC_CAP=); trigger mechanism is
+    paradigm-neutral with base defaulting to manual; popup keys are a
+    completion-category keymap layer (the priority slot reserved
+    since Phase 0), no state change; MC §9 adopted verbatim. *No
+    snippet engine*: =snippetSupport: false= declared so plain-text
+    inserts are protocol-correct, a tolerant stripper as defense;
+    engine deferred, trigger Phase 10 parity or user demand. The LSP
+    source rides L-3/L-4/L-9 unchanged with resolve-at-accept for
+    auto-import (closes the Phase 9 tie-off, slice CS-3). The command
+    line is completion site two — =ctx= abstracts "text being
+    completed", and the =EchoArea= anchor variant is pinned now
+    because adding it later is breaking under positional encoding
+    (the GU-1 lesson).
+    *Progress:* CS-1 landed 2026-08-25 — sessions, the (2,0)→(2,1)
+    panel addition (corpus 37 pins; the server now /retains/ the
+    negotiated minor, which it used to discard, and gates panel arms
+    on it), the completion keymap layer, sync buffer-word source,
+    literal multi-cursor accept. Scratch =:bench= p50 38 µs — the
+    no-session sweep is free. As-builts and named gaps in
+    =docs/completion.org= §12. CS-2 landed 2026-08-25 — the
+    =nucleo-matcher= store in =iota-core/completion.rs= (CP-4 rank
+    chain, match-position bolding, kind/detail columns, the
+    =(clipped)= footer, =CANDIDATE_CAP= 10 000 provisional), the CP-5
+    settings incl. the auto trigger (engine-cached gate + one policy
+    consult; a new =setting-changed= hook feeds the cache), the
+    state-transition death, and the Unicode prefix anchor — two CS-1
+    gaps closed. No wire change; corpus stays at 37 pins. Bench
+    sample: 237 KB buffer, session re-ranking ~2.2 k candidates,
+    keystroke p50 283–314 µs vs 199 µs without (+~100 µs). CS-3
+    landed 2026-08-25 — the LSP source on the §12 seam (*closes the
+    Phase 9 tie-off, AC-8's leftover*): parked gathers as spawned
+    trampoline commands (=iota.command.spawn= /
+    =Dispatcher::drain_spawns=; requests overlap on the wire, installs
+    land by generation against the /current/ prefix), =isIncomplete=
+    re-query with =$/cancelRequest= supersession, per-candidate
+    =textEdit= left-extension, the CP-8 stripper, and resolve-at-accept
+    through the L-9 single-buffer guard. Discovery: rust-analyzer
+    withholds import completions unless =resolveSupport= defers
+    documentation or detail — declared =["documentation",
+    "additionalTextEdits"]= (the codeActionLiteralSupport lesson
+    again). Live: =self.= members and a flyimport auto-import via the
+    parked resolve, through the debug client. No wire change; corpus
+    at 37 pins. As-builts in =docs/completion.org= §12. CS-4 landed
+    2026-08-25 — sites and the remaining sources (CP-10 proven): the
+    engine session gained buffer/commandline site variants (=EchoArea=
+    panels, Lua-driven prefix pushes — no sweep on a path that already
+    runs Lua per keystroke), the path source on a new =list_dir= io
+    arm (resolves like =:e=; dot-basenames ride =replace_before=), the
+    eight-line command source, and completion-aware commandline keys.
+    Discovery: state maps shadow the completion layer — vim's insert
+    =<cr>= recording wrap swallowed accept, fixed with a declining
+    =when= (fallthrough); =.=-repeat of accepted text is a named
+    Phase 10 gap. Live: =:e src/ma= + =Tab= opens the file end to
+    end. CS-5 landed 2026-08-25, closing the phase — the permanent
+    =measure_completion= harness (the =measure_lsp= lineage), the
+    CP-11 gates all PASSED, and the C-g sweep extended over
+    sessions/parked sources (=completion::clear= as
+    =run_cancel_sweep='s last leg — an =allow_empty= session whose
+    gathers die with =cancel_all= would otherwise leak forever).
+    Discovery: =CANDIDATE_CAP= (10 000 → *4 000*) is derived by the
+    LSP *batch-install* frame budget (~3.6 µs/item of boundary
+    crossing; 5 000 would blow the frame), not gate (a)'s keystroke
+    budget as designed — the =DIAGNOSTIC_CAP= story repeating.
+    Keystroke re-rank is 81 ns/candidate (+0.33 ms at cap, ~30%
+    headroom composed); accept 17 µs, resolve tail 55/1/25 µs.
+    Composed dogfood =:bench= with a live session ~0.5 ms p50 vs
+    ~0.37 ms without. Tests: a seeded-interleaving session/edit
+    property (§11's promise), the LS-6-form churn test (parked
+    trampoline / spawn-queue gather under an invisible session / a
+    dead session's late batch), engine =clear= coverage. No wire
+    change; corpus at 37 pins. Verdict and as-builts in
+    =docs/completion.org= §12. *Phase 8 complete.* The 2026-09-08 code
+    review's accept-coordinate fixes landed as CS-6 and its source /
+    admission fixes as CS-7 without reopening the phase — item 77.
+76. [X] (2026-09-08): *Slice F-6 — non-blocking socket sends* (review
+    2026-09-08 finding P2; design: =docs/protocol.org= Slice F-6,
+    decisions P4-29..P4-32). =SocketEnd::write_frame= did a blocking
+    =write_all= on the caller's thread — the single serve/Lua thread —
+    so one suspended client froze every other session past the
+    measured 176 KiB kernel buffer. Each connection now has a writer
+    thread owning the send half behind a =bounded(QUEUE_FRAMES=1024)=
+    queue with an 8 MiB byte budget and two slots for frames larger
+    than the budget (bound: =QUEUE_BYTES + 2 × MAX_FRAME=); an
+    overflow *evicts* — mark dead, =shutdown(2)=, =Err(Disconnected)= —
+    landing on the existing =remove_session= teardown, so no message
+    is ever dropped individually and the G5-3/HL-4/CP-1 ordering
+    obligations hold. =Drop= gains a bounded 500 ms flush window so a
+    final =Shutdown= still reaches a healthy peer. In-process transport
+    intentionally unchanged (unbounded, cannot block). Twelve new tests
+    (protocol + server); no wire change, corpus untouched. Live smoke:
+    one debug client =SIGSTOP=ped, the other typed 60 × 16 KiB and
+    stayed responsive; the daemon logged the eviction. Deferred, named:
+    inbound queues (reader channel and merged event channel still
+    unbounded — a /flooding/ client still grows the daemon),
+    suspend-and-resync coalescing, client auto-reconnect, Windows
+    named-pipe teardown parity, the now-unused =parking_lot= dependency
+    of =iota-protocol= (removal changes =Cargo.lock=).
+77. [X] (2026-09-08): *Code review 2026-09-08 remediation* — the
+    findings of =docs/code_review_2026_09_08.org= landed as one branch
+    per independent cluster (=review-2026-09-08/*=), each checked by an
+    independent verification pass before merging:
+    - RV-B1 — the atomic-save contract (=iota_core::io::write_atomic=,
+      design =docs/async-loop.org= AL2-8): mode preserved for an
+      existing regular file, symlink followed to its referent, new
+      file at 0o666 & ~umask, non-regular targets refused, parent
+      directory fsynced, hard links explicitly not preserved.
+      Unix-gated with a =#[cfg(not(unix))]= twin body. Eight tests,
+      six of which reproduced the bug first.
+    - RV-B2 — the L-9 save tail's failure branch (=docs/lsp.org= L-9):
+      a detached gather buffer closes only on a confirmed write; every
+      other outcome keeps it, records ={ path, code, message }= in the
+      new =failed= list, and opens a window on it (SURFACE_CAP 4) so it
+      is reachable — there is no buffer list and =:e= cannot switch to
+      an open buffer. Named gap: completion's resolve tail has no
+      client id, so its kept buffers get the report but no window.
+    - CS-6 — the completion accept coordinate model
+      (=docs/completion.org= CP-9 + §12 CS-6 as-built): both ends of a
+      server =textEdit= honoured through =extend_left=/=extend_right=
+      re-derived from the live anchor and caret; eager
+      =additionalTextEdits= converted at response time against a
+      retained request snapshot and remapped across typed-ahead, then
+      applied inside the accept's undo hold and refused whenever a
+      remapped edit meets the live replaced span; resolved extras keep
+      their post-insert contract; unsupported range forms drop the
+      candidate with a warning; non-raising =matches_before= /
+      =matches_after= probes make a secondary cursor inside a
+      multibyte character a plain insert. CP-11 gates re-measured
+      inside their envelopes.
+    - RV-K1 — per-connection style-table high-water mark replacing the
+      global =take_new_styles= drain; the =KNOWN-ISSUES.org= entry is
+      closed and =docs/gui.org= §5 annotated.
+    - RV-B7 — =mode-defined= hook event so a mode-carried
+      =completion.auto= arms the engine cache; the cache is also
+      computed at load.
+    - RV-B8 — =JobGuard= built before =handle.spawn= and the jobs lock
+      released across the spawn (a shut-down runtime drops the future
+      inline), so an early abort leaves no slot and never deadlocks.
+    - RV-I1 — README/ARCHITECTURE status reconciled with shipped
+      Phase 8/9; CHANGELOG =[Unreleased]= back-filled; the wire
+      version (2.1) distinguished from the frozen discipline.
+    - CS-7 — see the =docs/completion.org= §12 CS-7 as-built (store
+      admission by priority, the bounded and tiered buffer-word source,
+      session-state ownership).
+78. [X] (2026-09-10): *CI green again — Windows round 4, macOS, and a
+    Linux flake*. Every test job had been red since LS-6 (2026-08-24);
+    four independent causes, none of them in the Linux fast path:
+    - /Windows, LSP (11 tests):/ =iota_lsp::uri= encoded a Windows path
+      as =file://C%3A%5CUsers…= — no leading slash, separators and the
+      drive colon escaped — and decoded it back to =\main.rs=, so every
+      server location, rename target and save path pointed under the
+      drive root. =file_uri=/=uri_to_path= now implement RFC 8089 the
+      way rust-analyzer and VS Code do (=file:///C:/…=, UNC as the
+      authority, =\\?\= stripped, =%3A= tolerated) over
+      platform-parametrised =encode=/=decode= helpers, so the Windows
+      branch is unit-tested on every host (the =platform_socket_name=
+      precedent from #70). The tests that expected paths as strings
+      (Lua asserts, echo texts) now build them with native joins —
+      camino's =join= appends the argument verbatim, so
+      =root.join("src/main.rs")= is mixed-separator on Windows and only
+      component equality hid that.
+    - /Windows, completion (2 tests):/ the Lua path source's token class
+      admitted neither =\= nor =:=, so a drive path split at the wrong
+      place and =list_dir= resolved a relative fragment. Separator
+      class, patterns and trigger chars are derived once from
+      =package.config=; the Unix branch is byte-identical.
+    - /macOS (1 test):/ =set_read_timeout= on the evicted client's
+      socket after eviction — xnu's =sosetoptlock= refuses every
+      =setsockopt= with EINVAL once both shutdown flags are set, which a
+      full peer close produces via =unp_disconnect=; Linux accepts it.
+      The timeout is now set while the socket is healthy.
+    - /Linux (1 test, intermittent):/ =a_peer_hangup_is_not_an_eviction=
+      spun 500 =yield_now= iterations waiting for the writer thread to
+      hit EPIPE; a loaded 2-vCPU runner exhausted them before the
+      thread ran. The test now queues one frame and waits on the
+      writer's own =drained= report — the event that makes the next
+      send fail — with a 5 s bound (~16× the measured headroom under
+      full CPU contention); a mutation setting =evicted= on the write
+      error still fails it.
+    Observed once during the local gauntlet, not fixed:
+    =repeated_sweeps_under_churn_leave_no_residue= (LS-6) tripped its
+    50 ms settle assertion under a full-workspace run and passed 5/5
+    whole-crate reruns including two under CPU stress — a
+    load-sensitive settle window to watch, not a CI failure yet.
+    /It became one on the KS-7 push (2026-09-11, run 34642186526:
+    Linux only; Windows, macOS and lint green), fixed 2026-09-22. The
+    rename rounds' cancelled gather still owes one resumption — the
+    file read takes =move |_cancel|= and always reports — and
+    =Dispatcher::pump_blocking= answers =true= for a stale resumption
+    it discards, so under load the straggler landed inside the 50 ms
+    negative settle and read as a resumed command. The rename arm now
+    takes that resumption with a positive 5 s wait right after the
+    sweep (the parked count that follows proves it resumed nothing),
+    leaving the settle to catch only a genuine resume; the stress that
+    failed it 7/150 passes 0/150. The search turned up a second load
+    flake, once in 265 runs:
+    =save_in_flight_refuses_then_succeeds_after_completion= raced a
+    real five-byte write for its refusal — =finish_write= clears the
+    in-flight marker on the job thread the moment the bytes land — and
+    now holds the marker by hand for the refusal, then runs the
+    dispatched save to completion for the acceptance./
+79. [X] (opened 2026-09-10, closed 2026-09-28): *Review avenues F1–F7 — disposition.* [3/3]
+    The seven feature avenues of =docs/code_review_2026_09_08.org=
+    ("Feature avenues to explore"), assessed against the code on
+    2026-09-10 — one read-only research pass per avenue, the
+    load-bearing claims re-read in the source. None is infeasible and
+    none is one slice: each cuts into pieces the current code supports
+    outright, pieces a scheduled phase already owns, and pieces that
+    need a design decision first. The later pieces are folded into the
+    Phase 10–12 paragraphs and the demand-gated list below, each tagged
+    with its avenue. Three pieces earn a slice before Phase 10 opens —
+    each closes a shipped known issue or prevents data loss, and needs
+    no decision beyond its own slice:
+    - [X] /F2 — the navigation contract and a buffer switcher/ (Lua
+      only, ~2 slices). /Landed 2026-09-11 as one slice: =iota.buffer=
+      in =runtime/core/window.lua= (=show=/=open=/=find=/=kill=/=list=,
+      the leaf swap with a per-buffer caret mark and a per-view
+      alternate), =edit= switches or opens a new buffer and =reload= is
+      the old in-place load, LSP and project jumps ride =open=, a
+      =buffer= completion source, =list-buffers= / =buffer= /
+      =buffer-next= / =buffer-prev= / =buffer-alternate= /
+      =kill-buffer= with vim (=:b :bn :bp :bd :ls :e!=) and emacs
+      (=C-x b=, =C-x k=, =C-x C-b=) spellings; =iota.io.resolve= for
+      path identity; the state-hook drain after resumed segments the
+      contract exposed. Eight tests in =crates/iota-lua/buffers.rs=.
+      The jump list (Phase 10's KS-8) landed on it the same day./
+      =iota.io.edit= reloads the target into the
+      view's /current/ buffer as one undo node (=apply_load=,
+      =crates/iota-lua/view.rs=), so the buffer shown before is not
+      kept open — every cross-file LSP jump and project-search jump
+      goes through it, and =:e= in a split flips both windows (item
+      72). The primitive exists: =iota.buffers()= (W1-5), and
+      =iota.window.restore= already resolves a path to an open buffer
+      and opens a fresh view on it. The slice: =edit= resolves to an
+      open buffer first (=:e= on the file already shown becomes a
+      switch, not a reload — a reload needs its own spelling, =:e!=);
+      a neutral =iota.window= leaf-swap helper (a new view on the
+      target buffer, the old view left to the G3-4 visibility diff,
+      which keeps a session's primary view alive; the old buffer's
+      caret kept as a buffer mark so switching back lands where it
+      left — and since =Editor::undo= restores the caret only on the
+      node's acting view, a swapped-away view's edits undo without the
+      caret jump, in scope with that bookkeeping); a buffer list
+      command plus a =buffer= source on the commandline completion
+      site (=:b <Tab>= — the F5 picker, cheap once the list exists);
+      an alternate-buffer toggle. Closes the =KNOWN-ISSUES.org=
+      "windows only four" entry (its "Phase 11" is superseded —
+      amended): kept buffers become reachable through the list, so the
+      failure tail can stop opening splits for them (=SURFACE_CAP=
+      exists as much to keep the screen from filling with splits as to
+      reach the buffers). The =keymap.rs= tests pinning reload-in-place
+      change deliberately.
+    - [X] /F1 — save-time conflict detection/ (~1 slice, core + Lua,
+      no wire). /Landed 2026-09-24 as one slice (=docs/async-loop.org=
+      §8.5): a =FileIdentity= (mtime, size, Unix dev/inode) on the
+      =Buffer=, recorded by the load before it reads and by every write
+      from the temp file it renames; =write_atomic= checks an
+      =Expected= (=Any= / =NoFile= / =File=) in the same closure as the
+      rename and fails =ChangedOnDisk=; the job resumes the shim with a
+      =changed_on_disk= code; =iota.io.save(view, path, { force })=; the
+      =save= command prompts "overwrite? (y/n)" and retries forced, vim
+      =:w!= forces outright, emacs =C-x C-w= delegates to =save= (and so
+      prompts for an existing file, and now fires =buffer-save=); a
+      save-as onto an existing file is the same refusal. LSP batch saves
+      keep a conflicting buffer with the code, no prompt./
+      Nothing records file identity at load (=load_buffer=,
+      =crates/iota-core/io.rs=) and nothing checks it at save, so a
+      file another program edited since it was opened is overwritten
+      silently. Record mtime + size (+ inode on Unix) at load and after
+      each successful write; the write job compares before
+      =write_atomic= and fails with a =changed_on_disk= code; the
+      =save= command prompts to overwrite and retries with =force=.
+      The watcher-driven /reload/ prompt is Phase 11 (below; landed
+      PS-4, 2026-09-29); this is the cheap half, the one that prevents
+      the loss.
+    - [X] /F7 — grapheme boundaries as a motion unit/ (~1 slice, core
+      + Lua, no wire). /Landed 2026-09-28 as one slice
+      (=docs/text-units.org=): =TextUnit::{Char, Grapheme}= and
+      =Buffer::next_boundary= / =prev_boundary= / =is_boundary= /
+      =snap_to_boundary(offset, unit)= in core over
+      =unicode-segmentation=, driven chunk by chunk;
+      =buffer:next_boundary(offset, unit?)= and =view:move= /
+      =delete_backward= / =delete_forward= take =unit= with the cluster
+      as the default and ="char"= the opt-out, so every package's
+      motions flipped at once; vertical motion floors to a cluster
+      start; =iota.text.graphemes= / =drop_last= for the prompts, the
+      insert record and replace-mode type-over; the TUI's column math
+      follows ratatui's per-cluster painting and its style edges are
+      aligned to clusters; the fixture at
+      =tests/fixtures/graphemes.tsv= runs in core, the TUI and the GUI.
+      Deviation: vim takes the cluster too — Neovim 0.11's unit — not a
+      composing-mark table./
+      =prev_boundary_in=/=next_boundary_in=
+      (=crates/iota-lua/view.rs=) and the =buffer.rs= pair step one
+      Unicode scalar, so backspace over a combining sequence or a ZWJ
+      emoji deletes one scalar of it and =left=/=right= stop inside
+      the glyph; no grapheme primitive exists in the workspace (no
+      direct =unicode-segmentation= dependency — the crate is already
+      in the lock via ratatui and the GUI stack). Add one in core and
+      expose a =grapheme= unit beside =char= for motions and deletes;
+      base/cua adopt it, vim keeps its own unit (a base character plus
+      its composing marks — package policy, not a core default). Ship
+      with a shared combining/ZWJ/CJK fixture set run against both
+      clients' column math (=iota-tui/width.rs=, =iota-gui/paint.rs=),
+      which have one combining-mark test between them today. Distinct
+      from the wire column unit I4 pinned — that pin stands.
+80. [X] (opened 2026-09-10, closed 2026-09-28): *Keybinding packages* (Phase 10) — design
+    opened as =docs/keybinding_packages.org= (decisions K-1..K-14,
+    slices KS-1..KS-9). One doc for the phase's three feature families:
+    explainable keys (F3, the opener — an explain variant of the trie
+    walk, =desc= beside the command registry, the router's pending
+    state moved into Lua app data behind a read-only accessor,
+    =describe-key= in an argument and a live-capture form, command
+    and settings browsers on the results session), the vim package's
+    completion (an audit table of what exists against a stated v1 bar
+    — a shared three-class word scanner, the missing motions/objects/
+    operators/edits, visual-line, =:s= with ranges and flags), and the
+    emacs package (a second modeless package on the cua template:
+    universal argument as package state, the region as a selection
+    with a server-painted =selection= style — a gap cua and vim share
+    today — a kill ring over the register store, =last-command=
+    bookkeeping in the package). Parity is a scenario table run under
+    every package (K-13). Macros (a neutral record/inject mechanism)
+    and the F2 jump list are designed but sequenced last: the jump list
+    waited on item 79's navigation contract (both landed 2026-09-11).
+    The BETA bar (§12) requires item 79's three now-slices as well as
+    KS-1..KS-7.
+    *Progress:* KS-1 landed 2026-09-10 — =desc= beside the command
+    registry with the 48-command core backfill and
+    =iota.command.describe=/=names=; =iota.keymap.explain= (the trace:
+    every candidate in walk order, =when= verdicts incl. skipped and
+    raising ones, winner, capture, continuation) beside an untouched
+    =walk=; the router's pending map moved into Lua app data
+    (=RouterState=) behind =iota.keymap.pending=, borrows never held
+    across a Lua call; =describe-key= in an argument form and a
+    live-capture form (a new neutral =exclusive= state flag keeps mode
+    and base maps from claiming its keys); =results_session= gained a
+    per-fill =on_select=; =list-commands= and =list-settings=. Nine
+    tests, 1257 green, live in the debug client under vim and cua.
+    As-built in =docs/keybinding_packages.org= §13. Verified by one
+    independent pass: three doc claims corrected, and a pre-existing
+    defect fixed — a raising =when= predicate left the sequence
+    pending and an armed deadline re-firing. KS-2 landed 2026-09-10 —
+    =completion-accepted= fired once per buffer-site accept; vim's
+    recorder rewrites the open insert session (or dirties it when the
+    replaced span predates the session), so =.= replays the accepted
+    candidate; the CS-4 parity gap closes. Two tests. K-10 landed
+    2026-09-10 ahead of KS-6 — the server paints every non-collapsed
+    cursor's span in a =selection= theme group, repainting on a
+    signature of the cursors' spans (no wire change; a collapsed
+    caret adds nothing); cua's shift-selection and vim's visual mode
+    are visible in every client for the first time. KS-3 landed
+    2026-09-10 (an implementer agent against §4, an independent
+    verification pass after) — the =iota.text= scanner shared by vim
+    and cua, word/WORD motions and objects, =^ gg G H M L { } %=,
+    =j=/=k= as linewise operator motions, counted =C-d=/=C-u=, =ip=/=ap=,
+    bracket and quote objects with a count, visual =i=/=a=; 29 tests.
+    Its verification (one opus pass, every finding reproduced) refuted
+    six points — a multibyte end-of-buffer raise, the backward bracket
+    match one level off, phantom-line clamps in the vertical and
+    screen motions, =3dG=, =dj=/=dk= at the edges, =dap= on the last
+    paragraph — and a cua regression the commit had claimed away; all
+    fixed 2026-09-11 with eleven tests (=docs/keybinding_packages.org=
+    §13). KS-5 landed 2026-09-10 — =runtime/vim/ex.lua= over a neutral
+    command-line =parse= hook and a core =first_per_line= search flag:
+    =:s= with ranges, flags and groups (engine regex syntax), =:N=,
+    =:wq :x :q! :noh=; =C-w h/j/k/l= and =C-w o= over new neutral
+    window helpers; the README's =:s= row flips to ✅. KS-6 landed
+    2026-09-10 — =runtime/emacs/init.lua= as §5 designed (universal
+    argument as package state, the region as a painted selection, a
+    kill ring over the register store with clipboard write-through,
+    =last-command= in the package, an =<esc>= map mirroring =M-=);
+    nine tests; README/ARCHITECTURE/search/tui/async-loop pointers
+    reconciled. The vim binding =desc= backfill (148 leaves plus the
+    generated object and find keys) landed after KS-6. KS-8 landed
+    2026-09-11 on item 79's navigation contract — a per-window ring
+    in =runtime/core/window.lua= (=iota.jumps=), pushed by buffer
+    switches, search accepts, vim's =:N= and emacs's =C-SPC=; vim
+    =C-o=/=C-i=/=C-^=, emacs =C-u C-SPC=; three tests. KS-4 landed
+    2026-09-11 (implementer-built, verified): => < = g~ gu gU=, =~ r X
+    J o O A I gi gv=, visual-line =V=, replace =R=, the paste caret,
+    vim's =<esc>= step-back; the parity table gained a =vim_caret=
+    column; one verifier pass found seven wrong answers (multi-cursor
+    carets, last-line linewise resting, =J= beside empty lines, =o=
+    asking the wrong line for its indent, =X= crossing the line start,
+    the replay's =<esc>=), each fixed with a test — operator defs gained
+    a =rest= hook for it; 39 tests. A live report the same evening:
+    base's editing keys fell through into vim's modal states (=<bs>=
+    erased in normal mode) — every non-insert state now claims them
+    with vim's meaning. KS-7 landed 2026-09-10/11 — the parity table
+    (=crates/iota-lua/parity.rs=: fifteen rows under vim, emacs and
+    cua, an =answers= column for emacs's prompting =M-%=), the
+    =test_support= extraction, the doc reconcile, §12 as a checklist;
+    the Breaking audit found nothing. KS-9 landed 2026-09-24 — the
+    neutral record/inject mechanism (a per-view recording the router
+    appends to after each key, one injection FIFO the server drains at
+    the head of =after_segment= as ordinary input, =MACRO_LIMIT= as
+    queue cap and drain budget, a raising key aborting the replay,
+    =capture= as a predicate for vim's =q=), vim's =q{reg} q @{reg}
+    @@= with counts and =qA= append over the register store, emacs's
+    =F3 F4 C-x ( ) e= with the universal argument; twenty-four tests
+    plus one in the server (=docs/keybinding_packages.org= §7, §13).
+    Item 79's F1 landed 2026-09-24 and F7 2026-09-28
+    (=docs/text-units.org=). The closing commit landed 2026-09-28:
+    README's status quote and release-stage line, KNOWN-ISSUES's title,
+    CHANGELOG's Phase 10 header and ARCHITECTURE's status read beta; §12
+    stands at 8/8 — BETA.
+
+81. [X] (opened 2026-09-28, closed 2026-10-12): *Workspaces and sessions* (Phase 11) — design
+    opened as =docs/workspaces_sessions.org= (decisions WS-1..WS-23,
+    slices PS-1..PS-7). One doc for the phase's four families:
+    workspaces (exclusive per-buffer membership in core with a reverse
+    index, the active workspace resolved from the buffer, placement by
+    longest root prefix with loose files, VCS-marker detection at
+    startup and on =workspace-open= only, settings keyed by workspace
+    id, a neutral command family, no project-local Lua), sessions (one
+    Lua-literal file per workspace root under a new XDG state
+    directory, layout with per-window cursors plus buffers, positions
+    and history rings; snapshot-on-close replaces DESIGN §3.2's
+    grace-period GC; restore as a client-run command before the file
+    argument; save on quit, shutdown, workspace close and the journal
+    tick), external change (a =notify= watcher on the parent
+    directories of open files as a fifth AL1-1 wake source, identity-
+    gated so our own saves never fire, auto-reload of clean buffers with
+    carets kept, a flag on dirty ones, =reload= prompting on a modified
+    buffer, watcher effects delivered to every observer of the buffer),
+    crash recovery (a content-snapshot journal on an idle-driven Rust
+    timer with a ceiling, cleanup on every clean transition, hot exit,
+    recovery offered and never forced), and the workspace-edit preview
+    (the staged touched-file list gating the apply behind one
+    confirmation). No wire change. Grounded by seven researchers
+    (six on the tree, one on Neovim/Emacs/Helix/Kakoune/Zed/VS Code)
+    and one independent verification pass over the doc.
+    *Progress:* PS-1 landed 2026-09-28 — =iota.paths= (config, state,
+    =key=), =resolve_state_dir= and =Server::set_paths=, the =iota.fs=
+    read/write/remove effects over three new staged job kinds sharing
+    the one-writer-per-path rule and the shutdown drain, and the
+    =iota.serialize=/=deserialize= codec. Fifteen tests, workspace
+    green, live smoke through a scratch =IOTA_STATE=. As-built in
+    =docs/workspaces_sessions.org= §12. Two verification passes the same
+    day (the doc, PS-1's code) refuted a dozen claims — the client's
+    first-render tick racing a restore, quits that never reach Lua,
+    ownerless segments dropping a reload's message, a direct reader of
+    the flat settings table, canonical roots never prefixing lexical
+    paths, a leaked in-flight marker from a non-parking context, a
+    read cap a FIFO bypassed — all folded into the decisions and the
+    PS-2 commit (§12's verification note). PS-2 landed 2026-09-28 —
+    the =buffer_workspace= index and constructors in core, the plural
+    =iota.workspace= surface and =runtime/core/workspace.lua= (detect,
+    open, placement by component prefix, startup re-rooting, the five
+    commands), =ctx.workspace=, settings keyed by workspace id with
+    the default as the bufferless answer, the LSP fallback root per
+    buffer, the Phase 1 test un-ignored unchanged. Eleven Lua tests,
+    six core, one marker walk; live smoke from a repository
+    subdirectory. PS-3 landed 2026-09-29 — the session module
+    (=runtime/core/session.lua=: one file per root under =sessions/=,
+    save, restore, the position store, the =client-detach= and
+    =before-quit= handlers), =last_pos= folded into full cursor sets
+    kept as marks, =iota.window.save(ctx, { cursors = true })= with
+    the clamp-and-snap restore, snapshots captured before both server
+    close paths and carried on =view-closed=, =client-detach= as an
+    ownerless dispatched coroutine before every =remove_session=,
+    =iota.quit=/=shutdown= as Lua wrappers over =iota.__quit=/
+    =__shutdown= running =before-quit=, =buffer:views()=, the
+    first-render viewport clamp, =session-restore [file]= from
+    =run_client= with the =--mirror= gate, a save before
+    =workspace-close=, the session key from the canonical root
+    (=iota.io.canonical=). One opus verification pass the same day
+    reproduced save-place overriding jump targets, a parked session
+    write holding later detach handlers, caret-only changes skipped at
+    session end and double restores on a fresh daemon, among ten
+    refutations — all fixed with discriminating tests before the
+    commit; a mirror-only first-render clamp edge is recorded.
+    Twenty-eight Lua tests, three canonical-path, six server, one
+    render; workspace green, clippy clean; live smoke: two files, a
+    split, a moved caret, =:q=, restart → "restored 2 buffers (0
+    missing)" and the same split and carets through a probe command.
+    PS-4 landed 2026-09-29 — the file watcher (=crates/iota-lua/
+    watch.rs=: a =notify= owner thread routing by the directory's
+    filesystem spelling, a debounce deadline and a retry tick, a
+    per-segment path reconcile, the self-trigger guard over pending
+    writes), =DiskState= in core, the =file-changed= hook, the
+    =recovery.lua= policy (a clean buffer reloads with every window's
+    carets kept, a modified one keeps its text and says so, a removal
+    is a message; racing reloads resolved by generation),
+    =iota.buffer.reload=, =reload= asking before it discards and
+    =reload!=, and buffer-addressed =iota.status=/=message= reaching
+    every client showing the buffer. One opus verification pass the
+    same day reproduced a detach-report recursion that crashed the
+    server, directories removed and made again never re-watched, two
+    spellings of one directory losing events, symlinked files
+    unwatched, a stale announcement, =reload <own path>= emptying a
+    buffer and a C-g-orphaned save reported as foreign — all fixed
+    with discriminating tests, three tests that could not fail
+    rewritten. Sixty-two tests; workspace green, clippy clean; live
+    smoke: a temp-and-rename replacement reloads with the caret kept,
+    a modified buffer keeps its text, the =reload= prompt.
+    PS-5 landed 2026-09-29 — the crash-recovery journal
+    (=crates/iota-lua/journal.rs=: a snapshot of every modified buffer
+    under =<state>/journal/=, named per process and buffer so no
+    process overwrites another's, written three seconds after the last
+    change or at a thirty-second ceiling on a Rust timer, removed on
+    every transition to clean by the per-segment sweep, flushed twice
+    at the serve loop's exit — hot exit), the journal format and
+    =FileIdentity='s header form in core, the foreign listing and the
+    journal read as staged io jobs, and in Lua the recovery offers (one
+    prompt at the end of every restore, one per file at =edit=; equal
+    journals deleted unasked; =y= one undo node, modified, the adopted
+    journal replaced by the buffer's own once that lands; =n= keeps
+    it), =recover-list=/=recover-discard=, =recovery.journal=, the hot-
+    exit report, and the session's save on the journal tick. The
+    design was amended first: a journal keyed by path alone would have
+    been overwritten the moment a user who declined its recovery typed.
+    One opus verification pass the same day refuted adoption on three
+    shapes (the same row recovered twice, two buffers on one path, a
+    journal discarded while asked) — fixed with provisional adoption
+    and names that carry the buffer, the reproductions kept as tests;
+    integration had caught a replaced journal left behind at exit.
+    A hundred and thirteen new tests across Lua, engine, core, staging
+    and server; workspace green, clippy clean; live smoke: =kill -9=
+    after typing, restart, the text back with =y=, the file untouched,
+    a quit that keeps it, and a quit a moment after typing that the
+    exit flush still journals.
+    PS-6 landed 2026-09-29 — the workspace-edit preview: =lsp-rename=
+    and =lsp-code-action= list the files a staged edit touches in the
+    results window (=<path>  <n> edits  open|load=) and ask once
+    before applying (=lsp.confirm_edits=, =multi= by default: asked
+    when the edit reaches a second file or one not open); =n= discards
+    the staging, the rows are rewritten with each file's outcome and
+    =<cr>= opens one. A target changing during the human-paced wait
+    refuses the whole edit as stale: the version guard for open
+    buffers, a new disk-identity pin in the L-9 staging for files not
+    open (so a file another program rewrote never takes the server's
+    edits at stale positions), and a check for a file opened
+    meanwhile under any spelling. One opus verification pass the same
+    day reproduced =<cr>= on a row switching a window onto a gather
+    buffer the save then closed, and a symlinked spelling escaping the
+    opened-meanwhile check — both fixed with the reproductions as
+    tests, and five untested behaviors pinned. Nineteen scripted-peer
+    tests, each behavior mutation-checked; workspace green, clippy
+    clean; live smoke under a scripted LSP fixture: decline, then
+    accept, across an open and an unopened file.
+    PS-7 landed 2026-10-12 — the closing reconcile. The parity table
+    gained a per-row stage and four rows (=reload= on a modified file
+    answered =n= and =y=; a two-file rename declined and accepted) under
+    vim's =:= and emacs's =M-x=, and those rows found vim's ex parser
+    cutting every hyphenated command name at the hyphen (=:lsp-rename=
+    ran =lsp=) — fixed with a test; the serializer's userdata refusal,
+    the =PROTOCOL_VERSION= (2, 1) pin, the watcher's owner-thread
+    coercion pin and the journal's spawned-body scan close §10. Every
+    doc pointer in PS-7's list reconciled, three KNOWN-ISSUES entries,
+    README and ARCHITECTURE at Phase 11. Live smoke: a split layout
+    with a two-cursor set restored across a quit, a journal offered and
+    accepted after =kill -9=; =:bench 500= on a 319 KB buffer with the
+    journal and the watcher armed, p50 197 µs. 1739 tests, clippy and
+    fmt clean. Phase 11 DONE; CI on the three hosts recorded after the
+    push.
+82. [X] (opened 2026-09-29): *Interactive commands* — design opened as
+    =docs/commands.org= (decisions MX-1..MX-12, slices MXS-1..MXS-2),
+    a digression between PS-2 and PS-3 pulled forward from Phase 12's
+    "command discovery". Commands declare their parameters as data
+    (=params= on =define=; the body receives them as function
+    arguments; =ctx.args= unchanged); a front door in the registry
+    slot coerces what was given and reads the rest in the
+    =command-line= state — one entry, N prompts, per-type completion
+    and history, the continuation in the submitting keystroke's
+    segment so macros replay — and =iota.prompt= stays for
+    confirmations only. No Rust change, no wire change. MXS-1 is the
+    mechanism with eight commands converted; MXS-2 the migration of
+    every argument-shaped prompt (emacs =C-x C-w=, =C-x b=, =M-%=, LSP
+    rename and symbols, the settings browser) and the reconcile.
+    /Scheduled into Phase 12 by DP-31 (accepted 2026-10-12); MXS-1
+    landed 2026-10-12 (=docs/commands.org= §12): =params= on =define=,
+    the front door, the reader with per-type completion and history,
+    the eight conversions. MXS-2 landed 2026-10-12 (its §12): the rest
+    of §7 declared — twelve core commands plus =reload!=,
+    =session-restore= and =recover-discard= — emacs =write-file= named,
+    =M-%= and =C-x b= bound to the shared commands, =M-x= keeping the
+    universal argument with the package's =cmd()= names registered
+    (DP-6's clause, pulled forward from RS-3), the settings browser row
+    through =set-option=, every description stripped of usage text. No
+    =iota.prompt= reads an argument; the six that remain are y/n
+    confirmations. Item closed./
+83. [ ] (opened 2026-10-12): *Documentation and polish → 1.0* (Phase 12) —
+    design opened as =docs/documentation_and_polish.org= (decisions
+    DP-1..DP-32, slices RS-1..RS-12). One doc for the phase's five
+    kinds of work: a help system derived from the registries at
+    runtime (=help=/=apropos= as one front door, =describe-command= as
+    the unit, =iota.keymap.continuations= and =bindings_for= over the
+    three maps =walk= consults, a hook registry, a =source= on commands
+    stamped by the loader since the debug library is not loaded, every
+    package reaching help and the command line — cua has no route to
+    any command today); the generic panel seam (=iota.panel= as a
+    producer store with priorities and a merged epoch, completion the
+    highest-priority producer and otherwise untouched; hover, signature
+    help and the code-action pick migrate, which-key rides a second
+    router deadline); display polish (tabs expanded client-side at a
+    client-local width with =tab_width=/=indent.use_tabs= on the
+    server — the TUI paints a tab as one cell today and likely renders
+    tab-indented files shifted; horizontal scroll client-side with no
+    wire change; soft wrap decided post-1.0 with the design fork
+    recorded); the manual under =docs/manual/= (seven org files, the
+    binding, settings and hook tables generated between markers by
+    tests, the Lua API reference hand-written and pinned by an
+    inventory test over ~300 entries, surround as the extending
+    guide's worked example); measurement and release (=IOTA_STATS=,
+    budgets from first numbers, =1.0.0= as the first tag ever cut, the
+    1.0 promise, a tag-triggered binary workflow, the GUI labelled
+    experimental, Windows "tested in CI"). No wire change: the phase
+    leaves the protocol at (2, 1); the two F7 messages are recorded
+    with triggers. Recommends the parked item 82 (MXS-1/MXS-2) into the
+    phase between RS-2 and RS-3 — Ryan's call. Grounded by five
+    research passes over the tree.
+    Progress 2026-10-12: RS-1 (panel), RS-2 (which-key), MXS-1/MXS-2
+    (interactive commands, item 82) landed. Progress 2026-10-15: RS-3
+    (help) landed — =help=/=apropos=, =describe-command=,
+    =describe-mode=, =list-modes=/=list-hooks=/=list-bindings=, the hook
+    registry, command =source= and =alias=, =bindings_for=, every
+    package reaching help and the command line, the three DP-11 error
+    echoes; as-built in the design's §12. Later 2026-10-15: RS-4
+    (tabs — the live check found the TUI garbling tab-indented lines,
+    not merely shifting them; =--tab-width=, tab stops in both clients,
+    settings =tab_width= and =indent.use_tabs=) and RS-5 (horizontal
+    scroll in both clients, per view, nothing on the wire) landed.
+    Later still: RS-6 (=docs/manual/= — the index and seven pages, the
+    generated key, settings and hook tables pinned by tests with the
+    =IOTA_UPDATE_MANUAL= rewrite path, the =desc= gate green after
+    nineteen backfills) landed. Then RS-7 (the Lua API reference:
+    =docs/manual/lua_api.org= in full, 326 entries by module, the
+    inventory test over a server-equivalent runtime and a test-time
+    scan of the =UserData= impls, =DESIGN.org= §9's module list
+    corrected, the =__= rule in CONTRIBUTING) landed. Then RS-8
+    (surround: =require("surround")=, the three commands over
+    =iota.op.run=, the pair registry and text objects, the extending
+    guide with its three recipes loaded from the page by the tests;
+    four additive seams — =iota.state.keymap=, =iota.op.pending=,
+    =collect='s region builder, =iota.vim.repeatable=) landed. Then
+    RS-9 (the guides: getting started and configuration written in
+    full, the vim and emacs difference sections; README, ARCHITECTURE
+    with a crate map, CONTRIBUTING, =docs/protocol.org='s versioning
+    section, =iota --help=, =main.rs='s doc and the bug template
+    brought current; four scans in =manual.rs= — links and paths,
+    variables and flags, hyphenated names, the public-pointer rule)
+    landed. Then RS-10 (measurement: =IOTA_STATS= with the phases,
+    first render and RSS; =measure_startup=; the keystroke
+    re-measurement at one and fifty cursors — p50 22 µs and 160 µs,
+    which closes G5-4's many-cursor item with the contingencies still
+    unbuilt; the budgets pinned in the design's §12) landed. RS-11
+    continues; RS-12 last.
+    Progress 2026-11-03: RS-11 closed; RS-12 opened and stops before the tag (Ryan's scope). Rulings: DP-15, DP-17, DP-29 as written; DP-26 keeps =[0.1.0]= as its own CHANGELOG section. CI round 5 turned macOS and Windows green (three production fixes — resolved workspace roots, the watcher's baseline for a rebound buffer, a strict journal identity parse — plus LF checkouts and portable test paths); the version is 1.0.0, the release text is at 1.0 and =release.yml= exists. Left: the =v1.0.0= tag and what follows it (the design's §12), and a ruling on surround's =Tag:= prompt against §11's prompt criterion.
+
+* DONE Phase 0: Pre-Code Design Closure
+:PROPERTIES:
+:EFFORT: 4 weeks (HARD timebox)
+:END:
+
+** Goal
+Close the remaining design documents at ~70% quality and stop. Phase 1 code
+corrects them. If the timebox expires, ship what exists and begin Phase 1
+anyway — design accretion is currently the project's largest risk.
+
+** DONE Deliverables [/]
+(All items were triaged in the *Alpha Checkpoint Review*: the name
+decision is AC-1; the two documents and the obsolete-file deletion are
+AC-7.)
+
+*** DONE =docs/multiple-cursor-semantics.org=
+CLOSED: [2026-06-30 Tue]
+Cursors × operators × counts × registers × undo × LSP × *views ×
+clients* + degenerate cases. Drafted 2026-06-30, grounded in the
+cursor/mark/undo code; prerequisite for keymap Slice C. Decisions
+MC-1..MC-6 logged; ~70% per the Phase 0 timebox.
+
+*** CANCELLED =docs/reference-extension.md=
+Surround-style extension written against the intended Lua API; must
+"compile under review". Struck (AC-7, 2026-07-29): the API it was
+meant to validate exists — repurposed as a real post-alpha surround
+extension, no standalone design doc.
+
+*** CANCELLED =docs/lua-stdlib-design.md=
+Expand =DESIGN.org= §9 into the full module/naming/error-convention
+spec. Struck (AC-7, 2026-07-29): folded into the Phase 12 Lua API
+reference; conventions live in =DESIGN.org= §9.
+
+*** DONE Name decision
+CLOSED: [2026-07-28 Tue]
+Keep "iota" (accepting the gchp/iota collision and searchability cost)
+or rename. Must be final before the repo is public. *(Deferred
+2026-07-08: decide at the very end, immediately before publication —
+no earlier work depends on it.)* Resolved 2026-07-28 (AC-1): keep
+"iota".
+
+*** DONE Delete =iota.txt= and =iota-features.txt= from the project folder
+Confirmed intentionally removed (AC-7, 2026-07-29).
+
+* DONE Core Phases [/]
+
+** DONE Phase 1: Foundation + Walking Skeleton [/]
+:PROPERTIES:
+:EFFORT: 2-3 months
+:CUMULATIVE: ~4 months
+:END:
+
+*** Goal
+The primitive data structures, the Lua runtime, the protocol skeleton, and a
+crude end-to-end editing loop. By the end of this phase you can *type into
+iota and save a file* — through the protocol — even though the client is
+deliberately ugly.
+
+*** DONE Rust Implementation
+- [X] Cargo workspace: =iota-core=, =iota-lua=, =iota-protocol=,
+  =iota-server=, =iota-client=, =iota-debug-client= (plus placeholder
+  =iota-tui=); workspace lints + =clippy.toml= per =CLAUDE.md=; CI boundary
+  check (no client crate depends on =iota-core=)
+- [X] Buffer behind =TextStore= abstraction (=DESIGN.org= §2.2)
+  - [X] Batch edit application with reverse-positional normalization
+  - [X] Buffer version counter (§2.3)
+  - [X] Encoding detection / UTF-8 transcode / =lossy_load= policy
+- [X] Mark system (position remapping, §4.3) — cursors are built on marks
+- [X] Cursor/view model: views own cursor lists; multi-cursor from day one
+- [X] Undo tree with acting-view cursor state; default boundary policy
+  (per-command + insert coalescing)
+- [X] =mlua= (Lua 5.4) integration; coroutine scheduler with yield demotion
+  (=DESIGN.org= §4.2); =E_STALE= staleness enforcement; =buffer:transact=
+- [X] Tokio runtime; interactive/background domain split
+- [X] Async file I/O primitives (atomic save, encoding-aware load)
+- [X] Protocol skeleton: =Hello=, =KeyEvent=, =TextInput=, =ViewDelta=,
+  =ViewSnapshot=, =MessageAreaUpdate= over the in-process transport
+- [X] Debug client: raw-mode single window, renders =ViewDelta=s, sends
+  input. Throwaway by design; protocol-disciplined by rule.
+
+*** DONE Lua Implementation
+- [X] =iota.buffer=, =iota.cursor=, =iota.region=, =iota.mark= APIs
+- [X] Multiple-cursor operations (apply per cursor; normalized in Rust)
+- [X] Error-handling foundation: pcall at dispatch boundary, debug flag,
+  message-area reporting
+
+*** DONE Tests
+- [X] Property tests: buffer ops, undo round-trip incl. cursor state, mark
+  validity (invariants 3–6 in =DESIGN.org= §15)
+- [X] =#[ignore]=d two-workspace settings test (un-ignored Phase 11)
+- [X] Golden-message corpus seeded (one-line =ViewDelta= invariant)
+
+*** Milestone
+Open a file with the debug client, type, see it render through protocol
+messages, undo, save. All primitives also exercisable from headless Lua
+tests.
+
+** DONE Phase 2: Modal Primitives and Keymap [/]
+:PROPERTIES:
+:EFFORT: 2-3 months
+:CUMULATIVE: ~7 months
+:END:
+
+*** Goal
+State machine, operator/motion/text-object framework, keybinding system —
+per =DESIGN.org= §8. States are view-scoped.
+
+*** DONE Rust
+- [X] Key parsing (modifiers, special keys, chord sequences)
+- [X] Raw input event types finalized in =iota-protocol=
+
+*** DONE Lua
+- [X] State machine (view-scoped states, transitions, state-local keymaps,
+  entry/exit hooks)
+- [X] Keymap system: trie resolution, ambiguity timeout, count accumulation,
+  =when= predicates, fallthrough, modifier support
+- [X] Operator framework (region in, effects out; operator-pending dispatch;
+  char/line/block-wise)
+- [X] Motion framework (region out; counts; operator composition)
+- [X] Text objects (inner/around; registration)
+- [X] Registers (server-global; clipboard via client mediation)
+- [X] Command registry + minimal command prompt
+- [X] =.=-repeat as semantic record (=DESIGN.org= §8.2)
+
+*** Milestone
+=d3w= (vim-style) and =C-k= (emacs-style) both definable purely in Lua,
+with counts, against the same primitives — *demonstrated live in the debug
+client*, not only in tests.
+
+*** Risk Checkpoint
+Are the primitives flexible enough for both styles? Is the Rust/Lua boundary
+within budget (=DESIGN.org= §5) under keyrepeat in the debug client? Last
+cheap point for fundamental changes to the editing model.
+
+** DONE Phase 3: Settings, Modes, and Hooks [/]
+:PROPERTIES:
+:EFFORT: 1-2 months
+:CUMULATIVE: ~9 months
+:END:
+
+*** DONE Lua
+- [X] Settings: define/resolve per =DESIGN.org= §10 (global → workspace →
+  mode → buffer-local); introspection
+- [X] Mode system: categories, priority, composition, activation predicates,
+  file-type detection (extension/shebang/modeline)
+- [X] Hook system: typed hooks, ordered handlers with dependencies, error
+  isolation, introspection
+- [X] Config loading: =init.lua= entry point, =require= paths
+
+*** Milestone
+A =markdown= mode activates for =.md= files with buffer-local settings,
+keybindings, and enter/exit hooks.
+
+** DONE Phase 4: Protocol Hardening and Client/Server Split [/]
+:PROPERTIES:
+:EFFORT: 2-3 months
+:CUMULATIVE: ~12 months
+:END:
+
+*** Goal
+Promote the in-process transport to real IPC, complete the message catalog,
+and build session management. The protocol exists since Phase 1; this phase
+makes it production-shaped. It does NOT freeze here.
+
+*** DONE Rust
+- [X] Full message catalog (=DESIGN.org= §6.2), MessagePack-RPC requests +
+  notifications, framing
+- [X] =iota-server= binary: connection lifecycle (accept, authenticate,
+  detach, reconnect), multi-client sessions
+- [X] Shared-view attachment (mirroring) and per-client views (=DESIGN.org=
+  §3.2)
+- [X] IPC via =interprocess=; in-process transport retained for tests
+- [X] Protocol test suite: sync, reconnection, version negotiation
+
+*** Milestone
+=iota --daemon= + =iota --connect= from two terminals (debug client): both
+see shared state; independent views by default; mirrored views on request.
+
+*** Risk Checkpoint
+Multi-client semantics sanity: do independent views and mirroring behave per
+the semantics doc? Latency accounting over real sockets vs in-process
+(=DESIGN.org= §6.5). Protocol remains CHANGEABLE until end of Phase 5.
+
+** DONE Phase 5: Terminal Client [/]
+:PROPERTIES:
+:EFFORT: 2-3 months
+:CUMULATIVE: ~15 months
+:END:
+
+*** DONE Rust (=iota-tui=) — G-1..G-5, 2026-07-08/09
+- [X] ratatui + crossterm rendering from =ViewDelta=/=ViewSnapshot=
+- [X] Input capture incl. bracketed paste → protocol events
+- [X] Viewport management, cursor styles, status line, message area
+- [X] Splits/windows rendering from =LayoutUpdate=
+
+*** DONE Lua — G-1..G-5, 2026-07-08/09
+- [X] Window management (splits, navigation, layout) — interactive resize
+  and layout save/restore deferred (§G-3 gaps)
+- [X] Status line content
+- [X] Base keybinding set (movement, insert, save, quit, buffer switch,
+  command prompt, window ops) — the cua release default (G-2)
+
+*** Milestone — reached 2026-07-09
+Daily-drivable-for-the-brave terminal editor. The debug client is *kept*,
+having proven it pays rent: the scriptable protocol harness and the
+=:bench= latency host (G5-7).
+
+*** Risk Checkpoint — PROTOCOL FREEZE — passed 2026-07-09 (Slice G-5)
+The TUI stressed the protocol with real rendering; the G-4 smoke's
+dogfooding fixes landed (G5-1..G5-3); the corpus is armed
+(=GOLDEN_CORPUS_DIGEST=) and protocol 1.0-beta is declared. Editing is
+not sluggish — keystroke p50 ~40µs, ~25× under the §6.5 budget — so the
+pre-authorized dispatch contingencies stay unbuilt (evidence in
+=docs/tui.org= §G-5 as-built). Dogfood daily from here.
+
+** DONE Phase 6: Tree-sitter Integration
+:PROPERTIES:
+:EFFORT: 2-3 months
+:CUMULATIVE: ~18 months
+:END:
+
+Per =docs/treesitter.org= (expands =DESIGN.org= §12): incremental parsing off
+the buffer's =SyntaxEdit= log; query execution in Rust; highlighting as
+background-domain span tables; structural navigation and ts text objects;
+indentation; language modes for Rust, Python, Lua, JavaScript, Markdown.
+
+The foundation slice (TS-1: crate, edit stream, incremental sync, rust/lua
+grammars, node introspection surface) was pulled forward and landed
+2026-07-06, followed the same day by TS-2 (queries), TS-3 (highlighting),
+TS-4 (retained node handles + structural motions/text objects), and TS-5
+(indentation) — see steps 18–22 in the Phase 1 status list. Remaining here:
+injections, additional grammars, language modes (needs Phase 3 hooks), and
+moving *highlight* work to the background domain — the parse half landed
+2026-07-10 (Slice AL-1, item 44: background attach parse over a store
+snapshot; the loop is now async in the merged-event-channel sense, so the
+highlighting move is unblocked).
+
+** DONE Phase 7: Search and Replace
+:PROPERTIES:
+:EFFORT: 1-2 months
+:CUMULATIVE: ~20 months
+:END:
+
+Per =DESIGN.org= §14, expanded in =docs/search.org= (design closed
+2026-07-13): incremental search, regex/case/word toggles, single / all /
+interactive replace, viewport match highlighting, history, query builder
+for extensions, streaming project-wide search. Slices SR-1 (engine) →
+SR-2 (overlays) → SR-3 (incremental search UI) deliver the visible
+feature; SR-4 (replace UX), SR-5 (background scope), SR-6 (project
+search), SR-7 (gather-async replace-all, the phase coda) complete the
+phase. *Phase closed 2026-07-14.*
+
+*** Release: ALPHA
+Usable editor with syntax highlighting, structural navigation, and search.
+No LSP/completion. Brave early adopters welcome.
+
+* DONE Alpha Checkpoint Review (opened 2026-07-14) [8/8]
+
+Phase 7 closed 2026-07-14; the ALPHA gate above ("usable editor with
+syntax highlighting, structural navigation, and search — no
+LSP/completion") is *functionally met*: Phases 1–7 closed, five bundled
+grammars (rust/lua/markdown/python/javascript, TS-6), protocol frozen at
+1.0-beta with the corpus armed (G-5), keystroke p50 ~40µs. What is not
+met is *release state*: no =LICENSE= file exists, =README.org= still
+describes Phase 1 ("not yet a usable end-to-end editing loop"), =main=
+on the codeberg remote holds a single initial commit while everything
+lives on =dev=, and the name decision is still open.
+
+Each AC below is one decision. To resolve: cycle the heading to DONE and
+record the ruling inline as a =Decision (YYYY-MM-DD):= line. Decisions
+of record (name, license, stability promises) also get a row in
+=CLAUDE.md='s decision log. Suggested order of attack: AC-1 → AC-3 →
+AC-2 → AC-8 → AC-4/5/6/7 → tag, flip public, announce. AC-1 gates all
+publication work.
+
+** DONE AC-1: Name go/no-go (the Phase 0 deferral, now due)
+
+Keep "iota" — accepting the gchp/iota collision (~1.4k stars, dormant,
+same Rust-terminal-editor niche) and the searchability tax (Greek
+letter, cryptocurrency, English idiom) — or rename before anything goes
+public. Facts that sharpen the original Phase 0 note:
+
+- Eight crates are prefixed =iota-=, the binary is =iota=, the docs use
+  the name throughout. A rename today is a mechanical afternoon; a
+  rename after announcement is a community event.
+- The =iota= name on crates.io is almost certainly claimed by the older
+  editor. Keeping the name takes crates.io publication off the table (or
+  forces an awkward prefix) — interacts with AC-5.
+- The decision criterion is not "is the old iota active?" (it isn't) but
+  "will every search for this editor return someone else's?"
+Decision (2026-07-28): we keep "iota" — it's a small name collision and
+it's a good name. Recorded in =CLAUDE.md= (decision-log row; the "note
+on the name" now records the resolution) — commit =30cd608=.
+
+** DONE AC-2: Alpha scope — blocker vs known-issue triage [7/7]
+
+The functional gate is met, but the docs record deferred gaps. Each
+needs an explicit disposition: *alpha blocker*, *documented known issue*
+(a KNOWN-ISSUES list shipped with the release), or *silent deferral*.
+Tick each box once ruled on; amend the proposed disposition inline.
+
+1. [X] Global =C-g= cancel wiring (the standing AL-1 gap; search.org
+  S-12 deliberately did not smuggle it in). Proposed: the *one* alpha
+  blocker — goal #2 promises never-blocking, and a universal cancel key
+  is core UX for that promise. Typing-as-cancel covers search only.
+  Its own small slice. We will implement this now.
+1. [X] Interactive window resize + layout save/restore (G-3 gaps).
+  Known issue, but users should have the tools to do this themselves.
+1. [X] Tree-sitter injections (treesitter.org §10 — markdown fences
+  degrade gracefully to block styling). Mark as known issue.
+1. [X] Never-saved buffers invisible to the project-search walk (SR-6,
+  item 55). From a UX perspective, I wouldn't expect in-memory buffers to be project-searchable unless they were associated with a workspace and searchable within the context of a workspace.
+1. [X] =:s= absent from the vim runtime (deferred to the Phase 10 vim
+  package's parser). Per plan; note in the vim bindings
+  reference, not a known issue.
+1. [X] Emacs runtime package absent (=runtime/= has base/core/cua/vim).
+  Per plan (Phase 10); state plainly in the README feature
+  matrix.
+1. [X] Dogfooding bar: G-5 said "dogfood daily from here" — that was
+  five days before this checkpoint opened. Decide whether N weeks of
+  daily-driving is an explicit gate criterion before strangers arrive,
+  or whether "brave early adopters" carries that job.
+  My decision: if I can't use it daily then early adopters certainly couldn't. I will try it myself.
+
+Decision (2026-07-28): all seven dispositions ruled inline above. The
+sole alpha blocker is global =C-g= cancel — spawned as slice CG (item
+58: design CG-1 extends =docs/async-loop.org=, implementation CG-2).
+Follow-on work items: window-layout scripting tools (item 2) and the
+=KNOWN-ISSUES= list (items 2–3); the rest are doc notes.
+
+** DONE AC-3: License
+
+No =LICENSE= file exists; the repo cannot go public without one.
+Candidates and the philosophical fork each represents:
+
+- *MIT OR Apache-2.0 dual* — Rust ecosystem default; maximally
+  permissive; closed forks allowed.
+- *MPL-2.0* — Helix's choice; file-level copyleft keeps core
+  improvements open without infecting extensions or configs.
+- *GPL-3.0 / AGPL* — Zed-style strong copyleft.
+
+Wrinkle specific to iota's architecture: user =init.lua= files and
+third-party extensions link against the Lua stdlib, and users copy
+=runtime/= code into their configs as a matter of course. Whatever the
+core gets, =runtime/= probably wants to be unambiguously permissive so
+extension authors never have to think about it — decide whether to split.
+Decision (2026-07-28): we go the AGPL — extensions should necessarily
+be open source. Variant: =AGPL-3.0-or-later= (FSF default); no
+permissive split for =runtime/=. Landed in commit =30cd608=: =LICENSE=
+(verbatim gnu.org text), =[workspace.package]= license inherited by all
+nine packages, a CI license-metadata check beside the boundary check,
+and the =CLAUDE.md= decision-log row.
+
+** DONE AC-4: Publication mechanics [5/5]
+All post-AC-1. Facts on the ground: origin is
+=codeberg.org/ryf/iota=; =.github/workflows/= already carries =ci.yml=
+(fmt, clippy, tests, and the Rule-2 boundary check) plus =mirror.yml= —
+so a GitHub presence already half-exists for CI. /(Overtaken 2026-07-29:
+origin is =github.com/rfaulhaber/iota=; see the canonical-home decision
+below.)/
+
+- [X] Merge =dev= → =main= before flipping public. Keep the
+  slice-by-slice history? (Honest, well-written engineering history —
+  proposed: keep — but publishing history is irreversible; run a
+  secrets scan over it first regardless.)
+  - Executed 2026-08-06 (item 62): secrets scan clean (gitleaks over
+    all refs, 122 commits, plus a filename sweep); merged keeping the
+    slice history; stale remote branches (=crates=, =editor-ui=,
+    =minibuffers=) deleted.
+- [X] Which internal docs ship publicly: the README currently points to
+  =CLAUDE.md= as the orientation document. Keep an agent-flavored doc as
+  the public architecture overview, or split into =ARCHITECTURE.org= +
+  =CONTRIBUTING.org= with =CLAUDE.md= kept as the agent shim? Same call
+  for this plan file (proposed: publish it — honest status lists build
+  trust).
+  - [X] Decision (2026-07-29): CLAUDE.md will remain the agent shim and should only apply to agents. We'll create an ARCHITECTURE.org + CONTRIBUTING.org.
+  - Executed 2026-07-29 (item 61): both files created; CLAUDE.md's
+    document map marks itself agent-only; the plan file ships (the
+    README links it as "phase history and honest status").
+- [X] README rewrite — mandatory; it is six phases stale. The
+  positioning policy applies: iota on its own terms, no "Emacs
+  successor" framing.
+  - Executed 2026-07-29 (item 61): rewritten six phases forward —
+    alpha status banner, honest feature matrix (incl. "no emacs
+    package yet", AC-2 item 6), the frozen-protocol differentiator
+    stated publicly (AC-6), install/quick-start/config, links to the
+    new public docs. No successor framing.
+- [X] Canonical public home: codeberg-canonical with GitHub mirror (the
+  current shape), or GitHub-canonical? Where do issues live?
+  - Decision (2026-07-29): *GitHub-canonical* — repo moved back from
+    Codeberg; origin is =github.com/rfaulhaber/iota=. =mirror.yml=
+    (Codeberg→GitHub pull mirror) deleted: with GitHub canonical its
+    =git push --mirror= would overwrite live refs with stale Codeberg
+    state. =ci.yml= reworked the same day: lint/invariant gates once on
+    Linux, tests on Linux every push, macOS/Windows tests gate =main=
+    only (private-repo minute multipliers), fmt check restored,
+    boundary check now inspects the resolved graph via =cargo tree=,
+    =--locked= throughout. Residual cleanup: delete the =GH_PAT= secret
+    and =CODEBERG_REPO= variable in GitHub settings, and retire the
+    Codeberg repo (or mark it a mirror) so nothing pushes from it.
+- [X] Hygiene: untracked =test.lua= in the working tree; issue
+  templates; "contributions welcome" vs "not yet"; conduct policy.
+  - Executed 2026-08-06 (item 62): =test_config/= (the successor to
+    the stale =test.lua= note) gitignored as the local dogfood config;
+    =CODE_OF_CONDUCT.org= = Contributor Covenant 2.1 (canonical text,
+    contact =ryf@sent.as=); =.github/ISSUE_TEMPLATE/= bug-report form
+    (version/platform/config/repro, debug-client nudge, KNOWN-ISSUES
+    pointer) + =config.yml= routing feature ideas to GitHub
+    Discussions (blank issues stay enabled); contribution stance kept
+    as CONTRIBUTING.org shipped it, plus a Conduct section linking the
+    covenant. Ruled by Ryan 2026-08-06, all three per recommendation.
+
+** DONE AC-5: Versioning and distribution
+
+- Tag scheme: workspace is =0.1.0=; tag =v0.1.0-alpha=? Cheap decision,
+  made once.
+  - The former (2026-07-28; clarified 2026-07-29): tag is plain
+    =v0.1.0=, matching the workspace version — no pre-release suffix.
+    The alpha *is* 0.1.0; the next release bumps the version rather
+    than re-tagging the 0.1.0 line.
+- crates.io: proposed *no publication at alpha* — install paths are the
+  flake, =nix run=, and =cargo install --git=. Also decouples AC-1 from
+  crates.io name availability.
+  - For now we will not publish to crates.io (2026-07-28)
+- Platform statement: Linux is dogfooded; macOS presumably compiles;
+  Windows (named pipes via =interprocess=) has never been exercised.
+  Proposed: an explicit "Linux/macOS; Windows untested" line — costs
+  nothing, prevents the worst first-issue experience.
+  - This will be tested before release (2026-07-28)
+- Binaries: prebuilt releases or source-only at alpha? Source-only is
+  defensible for "brave early adopters."
+  - Pre-built binaries (2026-07-28)
+
+** DONE AC-6: Stability promises to early adopters
+
+- Protocol: already frozen at 1.0-beta with =GOLDEN_CORPUS_DIGEST=
+  armed — state it publicly; it is a genuine differentiator for a
+  client/server editor.
+- Lua config API: Phases 8–10 (completion, LSP, keybinding packages)
+  *will* churn it. The honest promise: "config may break until BETA;
+  breaking changes listed per release." Proposed: start a =CHANGELOG=
+  at alpha (none exists) — retrofitting one is miserable.
+  - Decision (2026-07-29): we will create a CHANGELOG
+
+** DONE AC-7: Phase 0 leftovers disposition [3/3]
+
+- [X] =docs/reference-extension.md= — its original purpose (validate an
+  API that didn't exist) is moot; the API exists. Proposed: strike the
+  *document* deliverable and repurpose as *writing surround as a real
+  runtime extension* post-alpha — extension-authoring litmus test,
+  demo, and documentation in one.
+  - [X] Decision (2026-07-29): I agree with this proposal, let's do that
+- [X] =docs/lua-stdlib-design.md= — the stdlib exists and =DESIGN.org=
+  §9 records the conventions. Proposed: strike; fold into Phase 12's
+  Lua API reference.
+  - [X] Decision (2026-07-29): agreed, the Lua API reference will be the canonical reference for iota's Lua API, no superfluous docs needed
+- [X] =iota.txt= / =iota-features.txt= — absent from the repo; confirm
+  gone from the project folder and check off in Phase 0.
+  - [X] Decision (2026-07-29): intentionally removed
+
+** DONE AC-8: Re-plan Phases 8–12
+
+The plan defers sequencing to now ("Re-plan at alpha"). Current order:
+completion → LSP → vim/emacs → workspaces → docs. The real questions:
+
+- *Pull LSP earlier?* Phase 9 carries the last architecture-invalidating
+  risk checkpoint ("does the async architecture deliver
+  imperceptible-latency LSP? If not, revisit the two-domain model
+  before beta"). The TS-1 precedent applies: pulling the risky
+  integration forward de-risked it while change was still cheap. LSP is
+  the only remaining feature that could *invalidate* architecture
+  rather than merely extend it.
+  - Decision (2026-07-29): Let's pull the LSP earlier, the LSP implementation could reveal some pretty heavy design issues
+- *Pull the vim package earlier?* Adoption-wise it is what early
+  adopters ask for first, and =runtime/vim= already has a real
+  skeleton. Counter-argument from the paradigm-neutrality principle:
+  building one package deep before the other risks bending the engine
+  toward it.
+  - Decision (2026-07-29): Vim package should be deprioritized before all the other work, but we should still aim to implement it, as attempting to
+    implement it could result in discovering a design / feature gap
+- *What can alpha feedback reorder?* Decide in advance which phases are
+  feedback-movable (completion UX, keybinding priorities) and which are
+  fixed (the LSP risk checkpoint).
+- *Announcement:* soft-launch (public repo, no post) vs posting
+  (lobsters/HN/r/rust) — really a decision about issue-triage bandwidth
+  during Phases 8–9. The plan's standing rule applies either way:
+  milestones, not dates.
+  - Decision (2026-07-29): I'll make this decision independently of the work we do here. I will likely soft-launch when I feel
+    comfortable doing so, probably after some time of daily driving, and then make an announcement when I feel that that is solid
+    enough
+
+* TODO Post-Core Phases [3/5]
+(Sequencing below is intent, not schedule. Re-plan at alpha.)
+
+** DONE Phase 8: Completion Framework (1-2 months)
+CLOSED: [2026-08-25 Tue]
+Source interface; buffer-word / path / command sources; popup; fuzzy
+filtering; keybindings.
+*Phase gate — PASSED 2026-08-25 (CP-11, plan item 75):* popup-open
+keystroke +0.33 ms worst-case at =CANDIDATE_CAP= (derived 4 000, by the
+batch-install frame budget); trigger→panel and an install at cap inside
+one frame; accept µs-class; composed dogfood =:bench= with a live
+session ~0.5 ms p50. Gate numbers in =docs/completion.org= §12.
+/(Design closed 2026-08-24 as =docs/completion.org= — decisions
+CP-1..CP-12, slices CS-1..CS-5; plan item 75. Includes the Phase 9
+tie-off: the LSP completion source against the =docs/lsp.org= §12
+seam.)/
+
+** DONE Phase 9: LSP Integration (2-3 months)
+CLOSED: [2026-08-24 Mon]
+Per =DESIGN.org= §13. Diagnostics, goto/references, hover, signature help,
+rename, code actions, formatting, workspace symbols, completion source.
+*Risk checkpoint — PASSED 2026-08-24 (LS-6, plan item 74):* the async
+architecture delivers imperceptible-latency LSP — keystroke p50 783 µs
+on a 227 KB buffer with sync active, diagnostics install inside one
+frame at the cap, request round trips ~13 µs of main-thread cost. The
+two-domain model stands; no revisit before beta. Gate numbers in
+=docs/lsp.org= §14.
+/(Pulled forward ahead of Phase 8 per AC-8, 2026-07-29. Design closed
+2026-08-06 as =docs/lsp.org= — decisions L-1..L-12, slices LS-1..LS-6;
+plan items 63 and 74. The completion source ships with Phase 8 against
+the §12 seam.)/
+
+** DONE Phase 10: Vim and Emacs Keybinding Packages (2-3 months)
+CLOSED: [2026-09-28 Mon]
+Both packages built purely on core primitives (scope as v1 plan: vim
+states/operators/motions/text-objects/registers/=:= commands; emacs
+movement/kill-ring/mark/=C-x= prefix). Parity integration tests.
+*Release: BETA — reached 2026-09-28 (the bar: =docs/keybinding_packages.org= §12, 8/8).*
+/Pulled in from the 2026-09-08 review's avenues (item 79):/
+- F3 — explainable keys and discovery, as the phase's /opening/
+  slices: =describe-key= (an explain variant of =iota.keymap.walk=
+  reporting the candidate maps in order, each =when= result, the
+  winner, capture and fallthrough, plus the router's live pending
+  tokens/count/register through a new read-only accessor — only the
+  =has_pending= test hook exists today); a =desc= field on
+  =iota.command.define= and on bindings (reserved in
+  =docs/keymap-state-mode.org= §12, set nowhere yet), backfilled per
+  package; command and settings browsers on the results-buffer pattern
+  (=iota.settings.describe=/=definitions= already carry
+  type/default/doc; commands carry nothing). Parity work needs the
+  trace more than users do, which is why it opens the phase rather
+  than waiting for Phase 12's help system.
+- F2 — a neutral position ring (jump list): a short addendum to
+  =docs/keymap-state-mode.org= §9.5 (named marks) first — per-view or
+  per-client scope, entries whose buffer closed, a cap — then one
+  slice; vim's =C-o=/=C-i= and emacs's mark ring are
+  package policy over it. Marks die with their buffer, which is why
+  item 79's navigation contract lands first. /Landed 2026-09-11 as
+  KS-8 (per window, not per view — the buffer switch swaps the leaf's
+  view); =docs/keybinding_packages.org= §8./
+- F6 — record completion-accept text into vim's open =.=-repeat
+  session (the CS-4 gap, =runtime/vim/init.lua=; half a slice). The
+  snippet engine keeps CP-8's trigger — parity work that needs it, or
+  user demand — and gets a design doc first: a field/region
+  abstraction over point marks, Tab/S-Tab as a neutral state,
+  cancellation, the LSP snippet grammar, MC §9's still-speculative
+  multi-cursor rule.
+/(Design opened 2026-09-10 as =docs/keybinding_packages.org= —
+decisions K-1..K-14, slices KS-1..KS-9; plan item 80. Closed
+2026-09-28: KS-1..KS-9 and item 79's three now-slices landed, and the
+closing commit flipped the status lines to beta.)/
+
+** DONE Phase 11: Workspaces and Sessions (1-2 months)
+CLOSED: [2026-10-12 Mon]
+/Closed 2026-10-12 (PS-7, =docs/workspaces_sessions.org= §11): PS-1..PS-7
+landed between 2026-09-28 and 2026-10-12, each with its live smoke; the
+two-workspace test runs un-ignored; the protocol stays at 2.1; the
+keystroke budget holds with the journal and the watcher armed. Release
+stage stays /beta/; Phase 12 → 1.0./
+Workspace management UI over the already-plural settings API; switching;
+session persistence (incl. detached-view cursor snapshots); project
+detection. Un-ignore the Phase 1 two-workspace test — it must pass without
+API changes.
+/Pulled in from the 2026-09-08 review's avenues (item 79):/ one
+persistence design doc before the code — sessions, crash recovery,
+external change — since all three own the same on-disk state:
+- F2 — session reopen: =iota.window.save=/=restore= tables are already
+  plain and userdata-free (W-1); the phase adds the file, the
+  load-at-startup policy, and the detached-view cursor snapshots
+  =DESIGN.org= §3.2 names, which supersede the buffer-mark bookkeeping
+  item 79's switcher uses.
+- F1 — crash recovery (an autosave journal: format, cadence, cleanup,
+  its interaction with =lossy_load= and the undo tree) and
+  watcher-driven external-change detection (=notify= is in the
+  suggested-dependency table and in no =Cargo.toml=; a new wake source
+  per =docs/async-loop.org=; reload prompts over the file identity item
+  79's save-time check records).
+- F1 — a workspace-edit preview, last in the phase: a touched-file
+  list on the results buffer is cheap and is the deliverable; a diff
+  preview needs a diff engine core does not have, so it waits for
+  demand.
+/(Design opened 2026-09-28 as =docs/workspaces_sessions.org= —
+decisions WS-1..WS-23, slices PS-1..PS-7; plan item 81.)/
+
+** TODO Phase 12: Documentation and Polish (2-3 months)
+Guides (getting started, configuration, mode authoring, both keybinding
+references, Lua API reference, contributor architecture overview); built-in
+searchable help, keybinding introspection, command discovery; profiling,
+memory/startup audits, dogfooding fixes. *Release: 1.0.*
+/(Design opened 2026-10-12 as =docs/documentation_and_polish.org= —
+decisions DP-1..DP-32, slices RS-1..RS-12, the 1.0 bar in its §11;
+plan item 83. The F7 pair below is resolved there as client-side
+horizontal scroll with no wire change and soft wrap post-1.0; the
+=LineUpdate= successor and a =ViewOptions= message are recorded as
+trigger-gated (2, 2) additions, not built.)/
+/Pulled in from the 2026-09-08 review's avenues (item 79):/
+- F5 — a generic anchored-panel API. Today =render::panel= consults
+  only =completion::panel= and the re-emit is keyed to completion's
+  epoch alone (=crates/iota-server/render.rs=, =lib.rs=), so a second
+  surface needs a producer list and a merged epoch, plus its own small
+  keymap category for selection. Signature help (a one-line echo
+  today), hover (a one-line echo plus an overflow results buffer, L-2)
+  and the code-action pick (a numbered prompt) migrate onto it. First
+  cut: one panel per view, completion wins; two at once is CP-1's named
+  wire revisit (a panel id). /Landed 2026-10-12 as RS-1
+  (=docs/documentation_and_polish.org= §12): =iota.panel=, hover and
+  signature help on the panel, the pick as a =pick= state./
+- F3 — which-key pending-prefix candidates on that panel, once =desc=
+  is backfilled (landed with Phase 10: core, vim and emacs bindings all
+  carry one) and =walk= can enumerate continuations. /Landed 2026-10-12
+  as RS-2 (=docs/documentation_and_polish.org= §12):
+  =iota.keymap.continuations=, which-key as a second router deadline
+  with =which_key.delay=, a painted pure-prefix hint cancelling the
+  ambiguity timeout, the base/cua/command-line/search and operator
+  registry =desc= backfill; a closed view's pending entry no longer
+  spins the loop./
+- F7 — tab stops: a client-local display width (=\t= counts one cell
+  in =width.rs=; the GUI has no tab code) and a Lua =expandtab=
+  setting; a server-authoritative width shares the settings-on-the-wire
+  gap with the line-number toggle (=docs/tui.org= G-4).
+- F7 — horizontal scroll and soft wrap, designed together: the
+  column-clipped =LineUpdate= that closes the long-line known issue is
+  a /new/ message (structs encode positionally, so a field on
+  =LineUpdate= would break the wire; the (2,1)→(2,2) minor bump follows
+  CP-1's precedent), and soft wrap is D5's deferred =View= state — both
+  redefine "one viewport row". The one F7 piece to pull forward on the
+  first long-line dogfood complaint: today a caret past the window
+  width is clipped, not scrolled.
+
+** Demand-gated slices (unphased)
+Named by their own design records as "when demand shows", not
+scheduled; each gets a design pass before code.
+- F4 — injection-aware structural editing (=KNOWN-ISSUES.org=
+  "Injections highlight — but only highlight", TS7-7). The forest has
+  the lookup — =Layer::node_at=/=ancestors_at= exist under
+  =#[cfg(test)]= in =crates/iota-treesitter/lib.rs= — but the public
+  =Syntax= API and the retained =SyntaxNode= handle (no layer
+  discriminant) resolve against the root tree only, and the Lua text
+  objects and =indent_at= built over them inherit that.
+  Design first (a =docs/treesitter.org= TS-8 section): handle
+  staleness when a region drops and rebuilds (TS7-4), node identity at
+  a fence delimiter, cursors in different layers (absent from the MC
+  doc), and how a fence's indent composes with its host's. Then three
+  slices in order — layered lookup, text objects, indentation
+  (selection expansion is a new command family, not an extension).
+  Grammar growth for silently-skipped fence languages (TS7-2) is
+  independent and can land any time.
+- F7 — GUI accessibility actions: =ActionRequested= is a
+  contract-sanctioned no-op (GU-13); =SetTextSelection= → the =Mouse=
+  path is the recorded mapping. GU-13 says never to front-run an AT
+  workflow, so this waits for one.
+
+* Timeline Summary
+
+| Phase                    | Duration         | Cumulative     | Confidence                        |
+|--------------------------+------------------+----------------+-----------------------------------|
+| 0. Design closure        | 4 wk (timeboxed) | 1 mo           | High (it's a timebox)             |
+| 1. Foundation + skeleton | 2-3 mo           | ~4 mo          | Planning-grade                    |
+| 2. Modal primitives      | 2-3 mo           | ~7 mo          | Planning-grade                    |
+| 3. Settings/modes/hooks  | 1-2 mo           | ~9 mo          | Planning-grade                    |
+| 4. Protocol/split        | 2-3 mo           | ~12 mo         | Planning-grade                    |
+| 5. Terminal client       | 2-3 mo           | ~15 mo         | Planning-grade                    |
+| 6. Tree-sitter           | 2-3 mo           | ~18 mo         | Sequencing only                   |
+| 7. Search                | 1-2 mo           | ~20 mo         | Sequencing only                   |
+| ALPHA                    |                  | ~20 mo nominal | Externally: say "when it's ready" |
+| BETA (8-10)              |                  | 2026-09-28     | Reached                           |
+| 11. Workspaces/sessions  |                  | 2026-10-12     | Done                              |
+| 12 → 1.0                 |                  | ~33 mo nominal | Re-plan at beta                   |
+
+Solo-project reality: nominal numbers assume sustained focus with no
+surprises. For any external commitment, multiply by 1.5–2 or, better, commit
+to milestones rather than dates.
+
+* Aspirational Features (Unscheduled)
+Unchanged from v1: transient framework → magit-like git integration; GUI
+client; package management; collaborative editing (CRDT-backed =TextStore=);
+AI/LLM integration. Listed for vision; not scheduled; several are good
+community contributions once the Lua API is stable.
+
+* Parallel Work Opportunities
+- Phases 6 and 7 are independent once 5 lands.
+- Vim and emacs packages (Phase 10) are independent of each other.
+- Documentation accrues continuously; Phase 12 is the editing pass.
+- Aspirational design work may start once the core stabilizes (post-alpha).
+- Item 79's three slices are independent of each other; Phase 10's
+  jump list (KS-8) landed on its navigation contract (2026-09-11), and
+  Phase 10's BETA bar requires all three. Phase 10's F3 slice gates the parity
+  work rather than running beside it.

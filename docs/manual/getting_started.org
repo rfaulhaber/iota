@@ -1,0 +1,150 @@
+#+TITLE: Getting started
+#+SUBTITLE: For iota 1.0.0
+
+iota is a text editor with a Rust core and a Lua runtime: the editing
+commands, keybindings and modes you use are Lua, and your configuration
+is the same kind of Lua. This page gets you from nothing to editing a
+file, and tells you how to ask the editor itself for the rest.
+
+* Install
+iota is one binary, =iota=: the terminal editor, the server behind it
+and the experimental GUI client in one. Three ways to get it:
+
+- *A release archive.* Each tagged release attaches an archive per
+  platform — Linux x86_64 and aarch64, macOS x86_64 and Apple silicon,
+  Windows x86_64 — with a =SHA256SUMS= file beside them. Unpack it and
+  put =iota= on your =PATH=.
+- *Cargo.* Stable Rust is the only requirement; the tree-sitter
+  grammars are compiled in.
+  #+begin_example
+  cargo install --git https://github.com/rfaulhaber/iota iota
+  #+end_example
+  From a checkout, =cargo build --release= leaves the binary at
+  =target/release/iota=.
+- *Nix.* The repository is a flake: =nix run github:rfaulhaber/iota=
+  runs it, =nix build= in a checkout builds it, and =nix develop= is
+  the development shell.
+
+* First launch
+#+begin_example
+iota                  # a scratch buffer
+iota notes.txt        # open a file (created on the first save)
+#+end_example
+
+The window is the buffer with a status line under it; messages from
+the editor appear below that. Type to insert. =C-s= saves, asking for
+a path when the buffer has none; =C-q= closes the editor. A file whose
+extension the editor knows — =.rs=, =.lua=, =.toml=, =.json=, =.md= —
+is highlighted and indented by its grammar as soon as it opens.
+
+What you are using is the default package: a modeless editor in the
+style of nano and desktop editors, with the keys most of them share.
+If an =init.lua= exists it has run already, and when it fails to load,
+the message area says so and the default package loads instead; the
+log has the full error (the next page).
+
+* The default keys
+The whole table is [[file:keys_default.org][Keys: the default package]];
+these are enough to get around.
+
+| Keys                   | Does                                      |
+|------------------------+-------------------------------------------|
+| arrows, =<home>=, =<end>= | Move; =C-<left>= / =C-<right>= by words   |
+| =S-= + a movement key    | Extend the selection the same way         |
+| =C-a=                    | Select the whole buffer                   |
+| =C-x=, =C-c=, =C-v=      | Cut, copy, paste                          |
+| =C-z=, =C-y=             | Undo, redo                                |
+| =C-f=                    | Find as you type; =<f3>= / =S-<f3>= next and previous match |
+| =C-n=, =C-p=             | Open the completion menu, then move through it |
+| =C-s=, =C-o=             | Save; open a file by path                 |
+| =M-x=                    | Run a command by name                     |
+| =<f1>=                   | Help                                      |
+| =C-g=                    | Cancel whatever is pending                |
+| =C-q=                    | Close the editor                          |
+
+Everything the editor can do is a command, and =M-x= reaches any of
+them by name, with completion: =split= and =vsplit= open windows,
+=buffer= switches between open files, =set-option= changes a setting
+for the current buffer, =lsp-hover= asks a language server. A command
+that needs an argument asks for it. Keys are only the commands a
+package chose to bind.
+
+* Choosing a package
+A keybinding package is Lua loaded on top of the editor's neutral
+core. Three ship, and one line in =init.lua= picks one:
+
+#+begin_src lua
+require("vim")     -- modal editing: normal, insert, visual, counts, registers, ex
+require("emacs")   -- the emacs model: C-x and M- chords, the mark, the kill ring
+require("cua")     -- the default package, named
+#+end_src
+
+Under vim the file keys are =:w=, =:e= and =:q=, and =:= reaches every
+command by name; under emacs they are =C-x C-s=, =C-x C-f= and
+=C-x C-c=, and =M-x= reaches the commands. Each package has its own
+keys page, [[file:keys_vim.org][vim]] and [[file:keys_emacs.org][emacs]],
+and each ends with what differs from the original. A fourth
+package, =require("surround")=, adds the commands that wrap, change and
+strip the brackets or quotes around text, and binds nothing until you
+give it keys — [[file:extending.org][Extending iota]] has the recipe
+for each package.
+
+The next page, [[file:configuration.org][Configuration]], is where
+=init.lua= lives and what goes in it.
+
+* Asking the editor for help
+The editor describes itself from its own registries, so what help says
+is what is loaded — your =init.lua= included.
+
+- =<f1>= opens the help index: the version, the package driving, how
+  to reach the command line from here, how much is registered, and a
+  menu of the help commands below. Under every package =<f1>= is help;
+  under emacs so is =C-h ?=.
+- =help <word>= (also =apropos=) searches the commands, settings, keys,
+  modes and hooks for a word, and =<cr>= on a result opens it.
+- =describe-command <name>= says what a command does, where it was
+  defined, what it takes and every key that runs it in the active
+  package.
+- =describe-key= waits for a key sequence and explains what it does
+  right now: which keymaps were consulted and which binding won.
+  Under emacs it is =C-h k=.
+- =list-bindings= lists every key reachable in the current view;
+  =list-commands=, =list-settings=, =list-modes= and =list-hooks= list
+  the registries, and =<cr>= on a row describes it.
+- A prefix key left pressed — =C-x= under emacs, =C-w= under vim —
+  shows the keys that can follow after a moment (the =which_key.delay=
+  setting).
+
+Under vim these are ex commands: =:help save=, =:describe-command
+save=. Under the default package, =M-x= then the name.
+
+* Where state lives
+The editor writes to two directories and reads one socket, each with
+an environment variable that moves it (the full list is on the
+[[file:configuration.org][Configuration]] page):
+
+- *Configuration:* =$IOTA_CONFIG=, else =$XDG_CONFIG_HOME/iota=, else
+  =~/.config/iota=. Holds =init.lua= and anything it requires. Nothing
+  is written here.
+- *State:* =$IOTA_STATE=, else =$XDG_STATE_HOME/iota=, else
+  =~/.local/state/iota=. Holds =sessions/= — one file per project root,
+  with the windows, the open files, the carets and the command history
+  the next launch restores — and =journal/=, the unsaved changes an
+  editor that crashed leaves behind, which the next launch offers
+  back. Without a state directory the editor still runs; sessions and
+  journals are simply off.
+- *The socket:* =$IOTA_SOCKET=, else =$XDG_RUNTIME_DIR/iota/default.sock=,
+  else =/tmp/iota-<uid>/default.sock=. Used only when the editor runs
+  as a daemon with clients attached.
+
+Diagnostics go to standard error under =RUST_LOG= (~RUST_LOG=info~ is
+a good level for a bug report); the terminal editor owns the screen,
+so redirect them: =iota 2> iota.log=.
+
+* Platforms
+Linux and macOS are supported and daily-driven. Windows builds and
+passes the full test suite in CI; it is tested in CI, not daily-driven.
+The terminal client is the editor; =iota --gui= opens the experimental
+GUI client, the same editor in a window without the completion, help
+and which-key panels, which is outside the 1.0 promise and whose flags
+may change.

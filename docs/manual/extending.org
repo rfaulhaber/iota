@@ -1,0 +1,402 @@
+#+TITLE: Extending iota
+#+SUBTITLE: For iota 1.0.0
+
+Everything the editor does is defined in Lua against the same API your
+=init.lua= uses, so extending iota is writing the same kind of code the
+editor is built from. This guide walks the API in the order an
+extension author meets it, using the surround extension as the worked
+example: a package that ships with the editor, is written against the
+public API alone, and is loaded with =require("surround")=.
+
+Code here goes in =init.lua= or in a file it requires. Every function
+named is an entry of the [[file:lua_api.org][Lua API reference]], which
+says what each one takes and returns; this page says how they fit
+together. The convention throughout: a programmer error raises, an
+environmental failure returns ~nil, err~, and a function that waits on
+the outside world is marked [yields] in the reference and may be
+called from a command body but not from a key handler's synchronous
+tail.
+
+* Commands
+A command is a named function of one table, ~ctx~, which carries the
+acting client, the view, its buffer and its state name. Registering
+one makes it reachable from the command line, from =M-x=-style
+browsers, from keybindings by name and from other Lua.
+
+#+begin_src lua
+iota.command.define("upcase-word", function(ctx)
+  local buf = ctx.buffer
+  for _, cur in ipairs(ctx.view:cursors()) do
+    local from, to = iota.text.word_at(buf, cur.head, "word")
+    buf:transact(function()
+      local word = buf:slice(from, to)
+      buf:delete(from, to)
+      buf:insert(from, word:upper())
+    end)
+  end
+end, { desc = "Upcase the word at each caret" })
+#+end_src
+
+The =desc= is what =list-commands=, =describe-key= and which-key show;
+leave it off and the browsers show a blank. A command that takes
+arguments declares them, and the registry does the asking:
+
+#+begin_src lua
+iota.command.define("insert-date", function(ctx, format)
+  ctx.view:insert(os.date(format))
+end, {
+  desc = "Insert the date at each caret",
+  params = { { "format", prompt = "Format: ", default = "%Y-%m-%d" } },
+})
+#+end_src
+
+With =params=, the body receives the parsed values after ~ctx~.
+Whatever the caller did not supply — a binding that names the command
+and nothing else, or =:insert-date= with no argument — is read in the
+command line with the declared prompt, with history and completion
+when the parameter asks for them. The first element of a parameter is
+its name; =type= ("string", "number", "path", "buffer", "command",
+"setting" or "choice"), =optional=, =default=, =complete= and
+=validate= are the rest. ~iota.command.run(ctx, "insert-date",
+{ "%H:%M" })~ runs one from Lua.
+
+Edits made through ~ctx.view~ apply at every cursor as one batch and
+one undo node; edits made through the buffer are single and need
+~Buffer:transact~ to group them. Prefer the view when the command is
+about the cursors, as the one above would have been better written.
+
+* Keybindings
+A keymap is a trie of key tokens whose leaves are binding nodes:
+~{ run, desc, when, capture }~. ~run~ is a command name or a function
+of ~ctx~; ~desc~ is the one line help shows; ~when(ctx)~ is a
+predicate that lets the key fall through to the next map when it
+declines; ~capture = true~ reads the key after this one into
+~ctx.arg~. Every other key of a node is the next token of a longer
+sequence, so prefixes are nested tables.
+
+Tokens are the key's name: a printable character is itself, modifiers
+are spelled =C-=, =M-= and =S-= (=C-x=, =M-s=), and special keys are
+bracketed (=<esc>=, =<cr>=, =<tab>=, =<f1>=, =<left>=).
+
+Two places take bindings. ~iota.keymap.base~ is the map every state
+falls through to after its own and the active modes'; a user binding
+goes there when it should hold in every state:
+
+#+begin_src lua
+iota.keymap.base["<f5>"] = { run = "upcase-word", desc = "Upcase the word" }
+iota.keymap.base["C-c"] = {
+  ["d"] = { run = "insert-date", desc = "Insert the date" },
+}
+#+end_src
+
+A package's state has its own map, which wins over base, and
+~iota.state.keymap(name)~ is that live trie, to bind into the same
+way. This is how a binding is given to vim's normal state alone, or
+to the emacs package's one =insert= state:
+
+#+begin_src lua
+iota.state.keymap("normal")["g"]["s"] = { run = "upcase-word", desc = "Upcase the word" }
+#+end_src
+
+A modal package's insert state falls through to base, so a printable
+key bound in base shadows typing it: bind such keys in the state they
+belong to. =describe-key= explains any sequence — every map it walked,
+which one won and why — and the [[file:keys_default.org][keys pages]]
+list every shipped binding.
+
+* Modes
+A mode is a buffer-scoped bundle: a keymap, settings and hooks that
+apply while the mode is active on a buffer. Modes are activated by
+file type or by hand, and categories order them when several are
+active — a =ui= mode's keys win over a =language= mode's.
+
+#+begin_src lua
+iota.mode.define("markdown", {
+  category = "language",
+  activate = { extensions = { "md", "markdown" } },
+  settings = { ["indent_width"] = 2 },
+  keybindings = {
+    ["C-c"] = { ["b"] = { run = "surround-add", desc = "Emphasize" } },
+  },
+  hooks = {
+    enter = function(payload) iota.status("markdown") end,
+  },
+})
+#+end_src
+
+~activate~ is either a table of ~extensions~ and a ~shebang~ pattern
+or a function of ~{ path, first_line }~. The ~settings~ apply as the
+buffer-local layer while the mode is active; the ~keybindings~ sit
+between the state's map and base. ~iota.mode.active(buffer)~ lists
+what is on, and ~iota.mode.enter~ / ~iota.mode.exit~ switch one by
+hand.
+
+* Hooks
+A hook is a typed event with ordered, error-isolated handlers. The
+editor declares the events it fires — the generated table in
+[[file:configuration.org][Configuration]] lists them with their
+payloads — and an extension declares its own:
+
+#+begin_src lua
+iota.hook.declare("surround-changed", {
+  desc = "A pair was added, changed or deleted",
+  payload = { "buffer", "pair" },
+})
+
+iota.hook.add("buffer-save", function(payload)
+  iota.message("saved " .. payload.path)
+end, { id = "announce-save" })
+#+end_src
+
+~iota.hook.run(event, payload)~ fires one. A handler that raises is
+reported and its siblings still run; ~opts.after~ and ~opts.before~
+order a handler against others by id; ~iota.hook.remove(event, id)~
+takes one out. Declaring makes an event documented and listed by
+=list-hooks=; it does not make it fire.
+
+* States
+A state is where a view's keys resolve first. The default package has
+one, =insert=; vim has =normal=, =insert=, =visual= and
+=operator-pending=; an extension defines one when it needs the next
+key, whatever it is, to mean something other than what the state's
+map and base say. The definition:
+
+#+begin_src lua
+iota.state.define("surround-pair", {
+  exclusive = true,
+  timeout = false,
+  keymaps = {
+    ["<esc>"] = { run = function(ctx) finish_read(ctx) end, desc = "Cancel: no pair" },
+  },
+  fallback = function(ctx)
+    local read = finish_read(ctx)
+    if read then read.fn(ctx, ctx.key) end
+  end,
+})
+#+end_src
+
+This is the surround package's own one-key reader, as it stands in
+the package: ~finish_read~ is its helper, which takes the per-view
+record of who asked and restores the state the view was in.
+~exclusive~ means only this map is consulted, so an unbound key
+reaches ~fallback~
+instead of a mode's or base's binding; ~timeout = false~ means a
+prefix waits forever rather than for the ambiguity timeout; the
+~fallback~ receives the key no map bound, as ~ctx.key~. The other
+fields: ~on_enter(ctx)~ and ~on_exit(ctx)~, fired after the command
+that switched state returns; ~settle(ctx)~, run after every command
+that leaves the view in the state, for a promise about the caret the
+state keeps; ~commit(ctx)~, which receives committed
+text such as a paste in ~ctx.text~ instead of the buffer; and
+~count = "prefix"~, which makes leading digits a count for the next
+binding, as vim's normal state has it.
+
+~View:set_state(name)~ switches; ~View:state()~ reads;
+~iota.state.set_default(name)~ is the state every new view starts in,
+which a modal package claims after defining it. The surround reader
+remembers the state it was entered from and returns to it, so it
+works under any package.
+
+* Operators and text objects
+The toolbox a modal package is built on, under =iota.op=, with three
+registries beside it. A /motion/ is ~fn(buf, head, count)~ returning a
+target offset, whether the target is inclusive, and optionally
+"linewise". A /text object/ is ~fn(buf, head)~ returning a region
+~{ from, to }~. An /operator/ is a table: ~apply(region, ctx)~
+returning the edits for one cursor's region, ~after~ (the state to
+rest in), ~collect(ctx, regions, region_fn)~ (run once, on the
+pre-edit regions, before the batch lands), ~rest~ and ~desc~.
+
+#+begin_src lua
+iota.textobject.define("il", function(buf, head)
+  local line = buf:byte_to_line(head)
+  local from = buf:line_to_byte(line)
+  return { from = from, to = from + buf:line_content_len(line) }
+end, { desc = "Inner line: the line without its newline" })
+
+iota.operator.define("upcase", {
+  desc = "Upcase the region",
+  after = "normal",
+  apply = function(region, ctx)
+    local text = ctx.buffer:slice(region.from, region.to)
+    return {
+      { op = "delete", start = region.from, ["end"] = region.to },
+      { op = "insert", at = region.from, text = text:upper() },
+    }
+  end,
+})
+#+end_src
+
+Nothing here presumes vim's verb-then-object order. The core of it is
+~iota.op.run(ctx, op, region_fn)~: it gathers every cursor's region
+with ~region_fn(buf, cursor)~ against the text as it is, asks ~apply~
+for each cursor's edits, and applies them all as one batch and one
+undo node, with the carets resting on each region's start. Because
+every region is computed before any edit lands, cursors never see
+each other's edits half-applied. An edit is ~{ op = "insert", at,
+text }~ or ~{ op = "delete", start, end }~ in pre-edit offsets; a
+delete and an insert at the same offset are listed delete first.
+
+Over that, the verb-then-object pieces: ~iota.op.enter(ctx, name)~
+makes an operator pending and switches to the =operator-pending=
+state; ~iota.op.complete_motion~, ~complete_textobject~ and
+~complete_linewise~ finish it; ~iota.op.pending(ctx)~ says which
+operator is pending; ~iota.op.cancel(ctx)~ drops it. For the
+object-then-verb order, ~iota.op.apply_selection(ctx, name)~ applies
+an operator to each cursor's selection, and a selection-first package
+ignores the pending pieces entirely.
+
+An operator that cannot edit until it knows one more thing — surround
+adds a pair it has not been told yet when the region arrives — returns
+no edits from ~apply~, keeps the ~region_fn~ its ~collect~ receives,
+and edits later by running ~iota.op.run~ again with it. The worked
+example does exactly this.
+
+* The worked example: surround
+=runtime/surround/init.lua= adds, changes and deletes the pair around
+text: the parentheses, brackets, braces and angle brackets, the three
+quote characters, and tags. Load it with =require("surround")=. On
+its own it binds nothing; it gives every package the same surface, and
+each package's recipe below binds it in that package's idiom.
+
+- The commands =surround-add <pair>=, =surround-change <from> <to>= and
+  =surround-delete <pair>=, which prompt for what they are not given.
+  Add surrounds each cursor's selection, or the word under a collapsed
+  caret. Change and delete find the pair enclosing each caret: brackets
+  nest and are found anywhere in the buffer; quotes follow vim's rule
+  and are found on the caret's line; a caret on either half counts as
+  inside. With several cursors every one is edited in one batch and
+  one undo node; a caret with no enclosing pair is reported and
+  skipped.
+- A pair is named by its key: either bracket of a bracket pair, =b=
+  and =B= for parentheses and braces as in vim, a quote character, or
+  =t= for a tag. To add a tag, name it: =surround-add "<em>"= wraps in
+  =<em>…</em>=, and =surround-add t= asks for the tag.
+- The functions the commands wrap, ~iota.surround.add(ctx, pair,
+  region_fn)~, ~iota.surround.change(ctx, from, to)~ and
+  ~iota.surround.delete(ctx, pair)~, for a recipe that has the pair in
+  hand; ~add~ takes a region builder so an operator can hand it the
+  region a motion chose.
+- Text objects =i<key>= and =a<key>= for every registered pair,
+  including =it= and =at=, defined only where the package in use has
+  not defined the same name itself, so vim's own =i"= keeps vim's
+  rules.
+- ~iota.surround.register(open, close, opts)~ for your own pairs and
+  ~iota.surround.pairs()~ to list them. The halves may be any text:
+
+#+begin_src lua
+local surround = require("surround")
+iota.surround.register("**", "**", { keys = { "*" }, desc = "bold" })
+iota.surround.register("<<", ">>", { desc = "guillemets" })
+#+end_src
+
+- ~iota.surround.read(ctx, fn)~, the one-key reader of the States
+  chapter: the next key, whatever it is, is handed to ~fn(ctx, key)~
+  with the view back in the state it was in.
+
+The package is the tutorial's proof: every ~iota.*~ call it makes and
+every method it calls on a handle is an entry of the reference, and a
+test fails when one is not, so what it does, you can do.
+
+** Under vim
+vim-surround's keys: =ys{motion}{pair}= adds, =cs{from}{to}= changes,
+=ds{pair}= deletes, and =.= repeats each. All three are =s= after one
+of vim's own operators, so the recipe binds one key in the
+=operator-pending= state and asks ~iota.op.pending~ which operator it
+followed. =ys= is the deferred operator of the previous chapter: it
+takes the motion through vim's own completion, then reads the pair.
+
+#+name: recipe-vim
+#+begin_src lua
+require("surround")
+
+-- `ys{motion}{pair}`: an operator that gathers its region through vim's
+-- motions and text objects, then asks for the pair before it edits.
+iota.operator.define("surround-add", {
+  desc = "Surround the region with a pair",
+  apply = function() return {} end,
+  collect = function(ctx, _regions, region_fn)
+    iota.surround.read(ctx, function(c, pair)
+      local resolved = iota.surround.add(c, pair, region_fn)
+      if resolved then
+        iota.vim.repeatable(c, function(c2) iota.surround.add(c2, resolved, region_fn) end)
+      end
+    end, { resting = "normal" })
+  end,
+})
+
+-- `s` after `y`, `c` or `d`: add, change or delete a surrounding pair.
+iota.state.keymap("operator-pending")["s"] = {
+  desc = "Surround: add after y, change after c, delete after d",
+  run = function(ctx)
+    local pending = iota.op.pending(ctx)
+    iota.op.cancel(ctx)
+    if pending.name == "yank" then
+      ctx.count = pending.count
+      iota.op.enter(ctx, "surround-add")
+    elseif pending.name == "delete" then
+      iota.surround.read(ctx, function(c, pair)
+        if iota.surround.delete(c, pair) then
+          iota.vim.repeatable(c, function(c2) iota.surround.delete(c2, pair) end)
+        end
+      end)
+    elseif pending.name == "change" then
+      iota.surround.read(ctx, function(c, from)
+        iota.surround.read(c, function(c2, to)
+          local resolved = iota.surround.change(c2, from, to)
+          if resolved then
+            iota.vim.repeatable(c2, function(c3) iota.surround.change(c3, from, resolved) end)
+          end
+        end)
+      end)
+    end
+  end,
+}
+#+end_src
+
+What the recipe shows: ~iota.state.keymap~ binding into a package's
+state; ~iota.op.pending~ and ~iota.op.cancel~ around a key that means
+three things; ~iota.op.enter~ handing a new operator to vim's motion
+keys; and ~iota.vim.repeatable(ctx, replay)~, the vim package's seam
+for =.=: the replay runs against the cursors of the moment, so =.=
+after =ysiw"= surrounds the word under the caret now, and the tag
+prompt is not asked twice because the replay is given the resolved
+pair.
+
+** Under emacs
+Three keys under a =C-c s= prefix, each naming a command, so the pair
+is read at the prompt, minibuffer-style, by the command's own
+parameters. Add acts on the active region, else the word at point.
+
+#+name: recipe-emacs
+#+begin_src lua
+require("surround")
+
+local keymap = iota.state.keymap("insert")
+keymap["C-c"] = keymap["C-c"] or {}
+keymap["C-c"]["s"] = {
+  ["a"] = { run = "surround-add", desc = "Surround the region or word with a pair" },
+  ["c"] = { run = "surround-change", desc = "Change the enclosing pair" },
+  ["d"] = { run = "surround-delete", desc = "Delete the enclosing pair" },
+}
+#+end_src
+
+** Under the default package
+The same three commands under =M-s=. The default package is modeless,
+so its one state is =insert= too, and a shift-selection is the region
+add surrounds.
+
+#+name: recipe-cua
+#+begin_src lua
+require("surround")
+
+iota.state.keymap("insert")["M-s"] = {
+  ["a"] = { run = "surround-add", desc = "Surround the selection or word with a pair" },
+  ["c"] = { run = "surround-change", desc = "Change the enclosing pair" },
+  ["d"] = { run = "surround-delete", desc = "Delete the enclosing pair" },
+}
+#+end_src
+
+Each recipe is a test: the test suite loads the block above from this
+page under its package and drives the keys, so the code you paste is
+code that ran.

@@ -1,0 +1,35 @@
+#+TITLE: The iota manual
+#+SUBTITLE: For iota 1.0.0
+
+The user-facing documentation for iota: what to read to install it,
+configure it, learn its keys, and extend it. Everything else in the
+repository (=ARCHITECTURE.org=, =DESIGN.org=, the =docs/= design notes)
+is written for people working on the editor itself.
+
+* Which page do I want?
+- [[file:getting_started.org][Getting started]] — install, first launch, the
+  default keys, choosing a keybinding package, asking the editor for
+  help, where it keeps its state.
+- [[file:configuration.org][Configuration]] — =init.lua=, every setting
+  (a generated table), keybindings, hooks (a generated table), language
+  servers, workspaces and sessions, the environment variables and
+  command-line flags.
+- [[file:keys_default.org][Keys: the default package]] — every binding of
+  the modeless default package, state by state, plus the keys the
+  bundled modes add. Generated.
+- [[file:keys_vim.org][Keys: the vim package]] — every binding of the vim
+  package, state by state, and what differs from vim. Generated.
+- [[file:keys_emacs.org][Keys: the emacs package]] — every binding of the
+  emacs package and what differs from emacs. Generated.
+- [[file:extending.org][Extending iota]] — commands, keybindings, modes,
+  hooks, states, operators and text objects, written around the
+  surround extension as the worked example; its binding recipes are
+  run by the test suite.
+- [[file:lua_api.org][The Lua API reference]] — every public function
+  and method, module by module, with its stability; a test holds it to
+  the runtime.
+
+The tables marked /generated/ are produced from the editor's own
+registries by the test suite, so they cannot drift from the code: the
+same data drives =help=, =describe-key= and which-key inside the
+editor.
