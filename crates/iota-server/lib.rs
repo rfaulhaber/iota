@@ -2492,12 +2492,12 @@ fn handle_notification(
         }
         // P4-17: re-point focus to this connection's own view (the one its
         // `Hello` opened) and drop every other wire id: the mirror's, and those
-        // of a split around it. The message's `view`
-        // field is advisory (like AttachView's, F-3) — detach always means "back
-        // to own view" until view enumeration exists, so it is ignored. No reply:
-        // the after-input render on this path re-syncs the own view — a full
-        // snapshot if the buffer changed underneath, else (like any no-op input)
-        // a cursor-only delta that also re-announces the own view as focused.
+        // of a split around it. The message's `view` field is advisory (like
+        // AttachView's, F-3) — detach always means "back to own view" until view
+        // enumeration exists, so it is ignored. No reply: the after-input render
+        // on this path re-syncs the own view — a full snapshot if the buffer
+        // changed underneath, else (like any no-op input) a cursor-only delta
+        // that also re-announces the own view as focused.
         ClientNotification::DetachView { .. } => {
             if let Some(own) = conn.own_view
                 && let Some(&own_core) = conn.views.get(&own)

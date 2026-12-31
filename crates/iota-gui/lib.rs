@@ -449,11 +449,12 @@ fn lay_out(
 /// A window as it was before a message, to tell what the message did to it.
 struct WindowBefore {
     top_line: u64,
-    version: u64,
-    placement: u64,
     /// The view's window height, the larger one's when two show it: how far an
     /// animation reaches.
     rows: u64,
+    /// Whether the message brings an edit that moves the window along with its
+    /// text.
+    carried: bool,
 }
 
 /// The windows of `wins` ahead of `message`, by view. The lines a snapshot drops
@@ -467,37 +468,46 @@ fn windows_before(
 ) -> HashMap<ViewId, WindowBefore> {
     let mut before: HashMap<ViewId, WindowBefore> = HashMap::new();
     for win in wins {
-        if let Some(view) = client.view(win.view) {
+        if client.view(win.view).is_some() {
             let rows = (win.text_h / line_h) as u64;
             let entry = before.entry(win.view).or_insert(WindowBefore {
                 top_line: win.top_line,
-                version: view.version,
-                placement: view.place.placement,
                 rows: 0,
+                carried: false,
             });
             entry.rows = entry.rows.max(rows);
         }
     }
     if let FromServer::Notification(ServerNotification::ViewSnapshot(snapshot)) = message
         && let Some(view) = client.view(snapshot.view)
-        && let Some(window) = before.get(&snapshot.view)
-        && window.version == snapshot.version
+        && let Some(window) = before.get_mut(&snapshot.view)
     {
+        window.carried =
+            snapshot.version != view.version && snapshot.place.placement == view.place.placement;
+        let carried = if window.carried {
+            lines_between(view.place.top_line, snapshot.place.top_line)
+        } else {
+            0
+        };
         anims
             .entry(snapshot.view)
             .or_insert_with(ScrollAnim::new)
-            .keep(view, snapshot, window.rows);
+            .keep(view, snapshot, carried, window.rows);
     }
     before
+}
+
+/// How far down line `to` is from line `from`.
+fn lines_between(from: u64, to: u64) -> i64 {
+    (i128::from(to) - i128::from(from)).clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
 }
 
 /// Set every window that was scrolled since `before` sliding.
 ///
 /// An edit that did not make the server move the window moved the text along
-/// with it: the first line has another number and is the same line. A slide on
-/// its way ends there, because the lines sliding out are of the old text and
-/// their rows would be blank. A turn of the wheel answered by the same render
-/// cannot be told from the edit, and is not animated either.
+/// with it: the first line has another number and is the same line, so a slide
+/// on its way goes on as it was. A turn of the wheel answered by the same
+/// render cannot be told from the edit, and is not animated either.
 fn slide_windows(
     client: &Client,
     anims: &mut HashMap<ViewId, ScrollAnim>,
@@ -505,21 +515,15 @@ fn slide_windows(
     line_h: f32,
 ) {
     for (view_id, window) in before {
-        let Some(view) = client.view(*view_id) else {
-            continue;
-        };
         let anim = anims.entry(*view_id).or_insert_with(ScrollAnim::new);
-        let edited = view.version != window.version;
-        if edited && view.place.placement == window.placement {
-            anim.cut();
-            continue;
+        let top_line = client.top_line(*view_id);
+        if window.carried {
+            anim.limit(top_line as f32 * line_h);
+        } else {
+            let delta = lines_between(window.top_line, top_line);
+            anim.scrolled(delta, line_h, window.rows);
         }
-        let delta = (i128::from(client.top_line(*view_id)) - i128::from(window.top_line))
-            .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
-        anim.scrolled(delta, line_h, window.rows);
-        // Kept lines may be numbered otherwise by now, and at rest none are
-        // needed.
-        if edited || !anim.active() {
+        if !anim.active() {
             anim.forget();
         }
     }
@@ -2447,6 +2451,9 @@ mod tests {
         client: Client,
         _server: ServerTransport,
         anims: HashMap<ViewId, ScrollAnim>,
+        /// How many lines the server sends: fewer than the window has room for
+        /// at the end of the text.
+        lines: u64,
     }
 
     impl Slide {
@@ -2457,6 +2464,7 @@ mod tests {
                 client,
                 _server: server,
                 anims: HashMap::new(),
+                lines: 12,
             };
             slide.show(5, 40);
             slide.anims.clear();
@@ -2492,7 +2500,7 @@ mod tests {
                 view: gallery::VIEW,
                 version,
                 place,
-                lines: (top..top + 12).map(line).collect(),
+                lines: (top..top + self.lines).map(line).collect(),
                 cursors: Vec::new(),
             };
             let message = FromServer::Notification(ServerNotification::ViewSnapshot(snapshot));
@@ -2637,49 +2645,97 @@ mod tests {
         assert_eq!(slide.at_rest(), 48);
     }
 
-    /// The lines still sliding out are gone with the text they were in.
+    /// The rows on screen when an edit arrives stay where they are, whether it
+    /// was above them, below or in sight, and the slide runs out from there.
     #[test]
-    fn an_edit_ends_a_slide() {
-        for top in [46, 49] {
-            let mut slide = Slide::new();
-            slide.show(5, 46);
-            slide.tick(20);
-            slide.show(6, top);
-            assert_eq!(slide.at_rest(), top);
+    fn a_slide_runs_on_through_an_edit() {
+        for top in [46, 34] {
+            for moved in [0_i64, 2, -2] {
+                let mut slide = Slide::new();
+                slide.show(5, top);
+                slide.tick(16);
+                let (shown, before) = (slide.painted(), slide.rows());
+                let edited = top.saturating_add_signed(moved);
+                slide.show(6, edited);
+                assert_eq!(slide.painted().count(), shown.count());
+                for (was, is) in before.iter().zip(slide.rows()) {
+                    let line = was.0.saturating_add_signed(moved);
+                    assert_eq!((line, was.1), is, "to {top}, by {moved}");
+                }
+                slide.tick(16);
+                slide.show(7, edited);
+                slide.painted();
+                slide.tick(5_000);
+                assert_eq!(slide.at_rest(), edited);
+            }
         }
+    }
+
+    /// There is no row above the first line for a slide to show.
+    #[test]
+    fn a_slide_ends_where_the_text_above_was_deleted() {
+        let mut slide = Slide::new();
+        slide.show(5, 46);
+        slide.show(6, 2);
+        assert_eq!(slide.painted(), 0..=11);
+        slide.show(7, 0);
+        assert_eq!(slide.at_rest(), 0);
     }
 
     /// A window that has to show the caret slides after it, whether the caret
     /// moved over the text or a new line pushed it out of the window.
     #[test]
-    fn a_window_that_follows_its_own_edit_slides() {
-        let mut slide = Slide::new();
-        slide.follow(6, 41);
-        let rows = slide.rows();
-        assert_eq!(rows[0], (41, 20.0));
-        slide.tick(20);
-        slide.follow(7, 42);
-        assert!(slide.anims[&gallery::VIEW].offset() > 20.0);
-        slide.tick(5_000);
-        assert_eq!(slide.at_rest(), 42);
+    fn a_window_that_follows_its_own_edits_slides() {
+        for pause in [5, 33, 80] {
+            let mut slide = Slide::new();
+            for enter in 1..=10 {
+                let was = slide.rows()[0];
+                slide.follow(5 + enter, 40 + enter);
+                let is = slide.rows()[0];
+                assert!(
+                    was.0 == is.0 && (was.1 - is.1).abs() < 0.01,
+                    "{was:?}, {is:?}"
+                );
+                assert!(slide.anims[&gallery::VIEW].offset() >= M.line_h);
+                slide.painted();
+                slide.tick(pause);
+                slide.painted();
+            }
+            slide.tick(5_000);
+            assert_eq!(slide.at_rest(), 50);
+        }
     }
 
-    /// An edit may number the lines otherwise, and a window at rest or one that
-    /// jumped shows none.
+    /// What the server sent is the text; a kept line is the one it had before.
     #[test]
-    fn kept_lines_go_with_their_text_and_their_animation() {
-        let lacks = |slide: &Slide| (34..46).all(|line| slide.lines().spans(line).is_none());
+    fn a_line_the_view_holds_wins_over_a_kept_one() {
         let mut slide = Slide::new();
         slide.show(5, 46);
-        assert!(!lacks(&slide));
-        slide.follow(6, 47);
-        assert!(slide.anims[&gallery::VIEW].active());
-        assert!(lacks(&slide), "an edit");
+        slide.follow(6, 43);
+        let text = |line| slide.lines().spans(line).unwrap()[0].text.clone();
+        assert_eq!(text(43), "line 43 of 6");
+        assert_eq!(text(42), "line 42 of 5");
+    }
 
+    /// Lines deleted from the end of the text are gone from the window, which a
+    /// kept one would not show.
+    #[test]
+    fn a_window_past_the_end_shows_no_kept_line() {
         let mut slide = Slide::new();
         slide.show(5, 46);
+        slide.lines = 6;
+        slide.show(6, 46);
+        assert_eq!(slide.rows().last().unwrap().0, 51);
+        assert!(slide.lines().spans(52).is_none());
+    }
+
+    #[test]
+    fn kept_lines_go_with_their_animation() {
+        let mut slide = Slide::new();
+        slide.show(5, 46);
+        assert!(slide.lines().spans(40).is_some());
         slide.tick(5_000);
-        assert!(lacks(&slide), "settled");
+        assert!((34..46).all(|line| slide.lines().spans(line).is_none()));
 
         slide.show(5, 100);
         assert!((40..100).all(|line| slide.lines().spans(line).is_none()));

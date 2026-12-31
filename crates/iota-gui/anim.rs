@@ -3,8 +3,7 @@
 //! injected clocks — no `Instant::now()` here — so the §6 headless tests can
 //! feed viewport states and ticks and assert offsets, clamp, and settle.
 
-use std::collections::{BTreeMap, HashSet};
-use std::ops::RangeInclusive;
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use iota_client::ViewState;
@@ -47,17 +46,29 @@ impl ScrollAnim {
 
     /// Take over the lines of `view` that `snapshot`, about to be applied to
     /// it, leaves out and an animation can still show in a window of `rows`:
-    /// the offset is at most one window either way.
-    pub fn keep(&mut self, view: &ViewState, snapshot: &ViewSnapshot, rows: u64) {
+    /// the offset is at most one window either way. `carried` is by how many
+    /// lines an edit moved the window along with its text, and so the kept ones.
+    ///
+    /// An edit leaves kept lines as they were: they are on their way out, and
+    /// old text is less of a disturbance than a blank row or a jump. Within the
+    /// window it is the snapshot that says which lines there are.
+    pub fn keep(&mut self, view: &ViewState, snapshot: &ViewSnapshot, carried: i64, rows: u64) {
         let top = snapshot.place.top_line;
-        let last = top.saturating_add(rows.saturating_mul(2));
-        let near: RangeInclusive<u64> = top.saturating_sub(rows)..=last;
-        self.kept.retain(|line, _| near.contains(line));
-        let sent: HashSet<u64> = snapshot.lines.iter().map(|update| update.line).collect();
-        for (&line, spans) in view.lines.range(near) {
-            if !sent.contains(&line) {
+        let bottom = top.saturating_add(rows);
+        let near = top.saturating_sub(rows)..=bottom.saturating_add(rows);
+        let slides_out = |line: u64| near.contains(&line) && !(top..bottom).contains(&line);
+        let renumbered = |line: u64| {
+            line.checked_add_signed(carried)
+                .filter(|&to| slides_out(to))
+        };
+        self.kept = std::mem::take(&mut self.kept)
+            .into_iter()
+            .filter_map(|(line, kept)| Some((renumbered(line)?, kept)))
+            .collect();
+        for (&line, spans) in &view.lines {
+            if let Some(to) = renumbered(line) {
                 let hints = view.line_hints.get(&line).cloned().unwrap_or_default();
-                self.kept.insert(line, (spans.clone(), hints));
+                self.kept.insert(to, (spans.clone(), hints));
             }
         }
     }
@@ -85,10 +96,10 @@ impl ScrollAnim {
         self.offset_px = (self.offset_px + delta as f32 * line_h).clamp(-max, max);
     }
 
-    /// Put the window to rest where it is now.
-    pub fn cut(&mut self) {
-        self.offset_px = 0.0;
-        self.forget();
+    /// Slide over no more than the `above` px of text there are before the
+    /// window's first line.
+    pub fn limit(&mut self, above: f32) {
+        self.offset_px = self.offset_px.min(above);
     }
 
     /// Advance by `dt` (caller clamps to [`MAX_FRAME_DT`]) and report whether
@@ -101,7 +112,8 @@ impl ScrollAnim {
         }
         self.offset_px *= (-dt.as_secs_f32() / TAU.as_secs_f32()).exp();
         if self.offset_px.abs() < SETTLE_PX {
-            self.cut();
+            self.offset_px = 0.0;
+            self.forget();
         }
         self.offset_px != 0.0
     }
