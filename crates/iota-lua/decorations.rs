@@ -25,7 +25,7 @@ use iota_core::editor::Editor;
 use iota_core::line_anchor::LineAnchorId;
 use iota_core::mark::{Bias, MarkId};
 use mlua::{ErrorContext, Lua, Table};
-use slotmap::SecondaryMap;
+use slotmap::SparseSecondaryMap;
 
 use crate::error::LuaResultExt;
 use crate::highlight::{self, LineSpan, Paint};
@@ -65,11 +65,20 @@ struct Namespace {
     /// order.
     ranges: Vec<StyledRange>,
     /// One anchor per item. An item whose line is gone is not found any more,
-    /// and a later one takes its slot.
-    lines: SecondaryMap<LineAnchorId, LineItem>,
+    /// and a later one takes its slot. Sparse, because the ids are the
+    /// buffer's: a namespace of one item must not cost what the others hold.
+    lines: SparseSecondaryMap<LineAnchorId, LineItem>,
     next_seq: u64,
     /// How many ranges were left when all of them were last pruned.
     pruned: usize,
+}
+
+/// Items the buffer holds, yet to be put in their namespace.
+struct Held {
+    ranges: Vec<StyledRange>,
+    lines: Vec<(LineAnchorId, LineItem)>,
+    /// How many were given, those that paint nothing included.
+    given: u64,
 }
 
 #[derive(Default)]
@@ -111,11 +120,13 @@ impl StyledRange {
     }
 }
 
-impl Namespace {
-    fn len(&self) -> usize {
-        self.ranges.len() + self.lines.len()
+impl Held {
+    fn is_empty(&self) -> bool {
+        self.ranges.is_empty() && self.lines.is_empty()
     }
+}
 
+impl Namespace {
     fn free(&self, buffer: &mut Buffer) {
         self.ranges.iter().for_each(|range| range.free(buffer));
         buffer.remove_line_anchors(self.lines.keys());
@@ -123,15 +134,16 @@ impl Namespace {
 
     /// Take in `new`, whose items count as later than the ones here. Ranges
     /// that start past those cost only themselves; others cost a sort.
-    fn append(&mut self, buffer: &Buffer, mut new: Namespace) {
-        for (id, mut item) in new.lines.drain() {
+    fn append(&mut self, buffer: &Buffer, mut new: Held) {
+        self.lines.reserve(new.lines.len());
+        for (id, mut item) in new.lines {
             item.seq += self.next_seq;
             self.lines.insert(id, item);
         }
         for range in &mut new.ranges {
             range.seq += self.next_seq;
         }
-        self.next_seq += new.next_seq;
+        self.next_seq += new.given;
 
         let from = self.ranges.len();
         let sorted = match (self.ranges.last(), new.ranges.first()) {
@@ -164,26 +176,35 @@ impl Namespace {
         }
     }
 
-    /// Free the dead among the ranges that start at `from..=to`.
-    fn prune(&mut self, buffer: &mut Buffer, from: usize, to: usize) {
-        let first = self
-            .ranges
-            .partition_point(|range| at(buffer, range.start) < from);
-        let mut dead = false;
-        for range in &self.ranges[first..] {
-            if at(buffer, range.start) > to {
-                break;
-            }
-            if range.is_dead(buffer) {
-                range.free(buffer);
-                dead = true;
+    /// Free the dead among the ranges that start in one of `spans`, each
+    /// `(from, to)` with both included, ascending.
+    fn prune(&mut self, buffer: &mut Buffer, spans: &[(usize, usize)]) {
+        // Found before any is freed: the search needs the marks of all.
+        let mut dead = Vec::new();
+        let mut index = 0;
+        for &(from, to) in spans {
+            index = index.max(
+                self.ranges
+                    .partition_point(|range| at(buffer, range.start) < from),
+            );
+            while let Some(range) = self.ranges.get(index)
+                && at(buffer, range.start) <= to
+            {
+                if range.is_dead(buffer) {
+                    dead.push(index);
+                }
+                index += 1;
             }
         }
-        if dead {
-            self.ranges
-                .retain(|range| buffer.mark_offset(range.end).is_some());
-            self.index_ends(buffer, first);
+        let Some(&first) = dead.first() else {
+            return;
+        };
+        for index in dead {
+            self.ranges[index].free(buffer);
         }
+        self.ranges
+            .retain(|range| buffer.mark_offset(range.end).is_some());
+        self.index_ends(buffer, first);
     }
 
     /// Whether so many ranges came since the last full pruning that another
@@ -285,8 +306,8 @@ fn parse(lua: &Lua, items: &Table) -> mlua::Result<NewItems> {
 
 /// Hold `items` in the buffer. An item that names no place in the text raises and
 /// leaves nothing behind.
-fn hold(buffer: &mut Buffer, items: NewItems) -> mlua::Result<Namespace> {
-    let next_seq = items.len() as u64;
+fn hold(buffer: &mut Buffer, items: NewItems) -> mlua::Result<Held> {
+    let given = items.len() as u64;
     let NewItems { mut ranges, lines } = items;
     let paints = |range: &NewRange| range.style.is_some() && range.from < range.to;
     for range in ranges.iter().filter(|range| !paints(range)) {
@@ -340,11 +361,10 @@ fn hold(buffer: &mut Buffer, items: NewItems) -> mlua::Result<Namespace> {
     let numbers: Vec<usize> = lines.iter().map(|&(line, _)| line).collect();
     let anchors = buffer.create_line_anchors(&numbers).to_lua()?;
     let items = lines.into_iter().map(|(_, item)| item);
-    Ok(Namespace {
+    Ok(Held {
         ranges,
         lines: anchors.into_iter().zip(items).collect(),
-        next_seq,
-        pruned: 0,
+        given,
     })
 }
 
@@ -402,11 +422,11 @@ fn install(
         if let Some(old) = &old {
             old.free(buffer);
         }
-        if new.len() > 0 {
+        if !new.is_empty() {
             let namespace = record.namespaces.entry(name).or_default();
             namespace.append(buffer, new);
             if namespace.is_overgrown() {
-                namespace.prune(buffer, 0, usize::MAX);
+                namespace.prune(buffer, &[(0, usize::MAX)]);
                 namespace.pruned = namespace.ranges.len();
             }
         } else if old.is_none() {
@@ -438,20 +458,32 @@ pub fn prune(lua: &Lua, id: BufferId, damage: &Damage) {
     let Some(buffer) = editor.buffer_mut(id) else {
         return;
     };
-    let tail = damage.from.unwrap_or(usize::MAX);
-    let single = damage.lines.iter().take_while(|&&line| line < tail);
-    let spans: Vec<(usize, usize)> = single
+    // Each stretch of damaged lines, up to where the line after it starts. One
+    // line sooner, where the end of a CRLF that lost its text is.
+    let tail = damage.from.map(|from| (from, usize::MAX));
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for (line, next) in damage
+        .lines
+        .iter()
+        .take_while(|&&line| damage.from.is_none_or(|from| line < from))
         .map(|&line| (line, line + 1))
-        .chain(damage.from.map(|line| (line, usize::MAX)))
+        .chain(tail)
+    {
+        let line = line.saturating_sub(1);
+        match runs.last_mut() {
+            Some((_, end)) if line <= *end => *end = next,
+            _ => runs.push((line, next)),
+        }
+    }
+    let spans: Vec<(usize, usize)> = runs
+        .into_iter()
         .filter_map(|(line, next)| {
             let end = buffer.line_to_byte(next).unwrap_or(usize::MAX);
             Some((buffer.line_to_byte(line).ok()?, end))
         })
         .collect();
     for namespace in record.namespaces.values_mut() {
-        for &(from, to) in &spans {
-            namespace.prune(buffer, from, to);
-        }
+        namespace.prune(buffer, &spans);
     }
 }
 
@@ -741,6 +773,58 @@ mod tests {
         runtime.exec("buf:insert(3, ' two ')").unwrap();
         assert!(styled(&runtime, id, &[0]).is_empty());
         assert_eq!(held(&runtime, id), baseline + 2);
+        rendered(&runtime, id);
+        assert_eq!(held(&runtime, id), baseline);
+    }
+
+    #[tokio::test]
+    async fn one_edit_on_many_lines_frees_the_dead_ranges_of_all() {
+        // The word is on three lines in a row and on two further down.
+        let text = "old b\nold b\nold b\na b\na b\na b\nold b\na b\na b\nold b\n";
+        let (runtime, id) = setup(text);
+        runtime
+            .exec(
+                r#"local items = {}
+                   for line = 0, 9 do
+                     local at = buf:line_to_byte(line)
+                     local word = #buf:line(line) - 3
+                     items[#items + 1] = { from = at, to = at + word, group = "1" }
+                     items[#items + 1] = { from = at + word + 1, to = at + word + 2, group = "2" }
+                   end
+                   buf:set_decorations("n", items)"#,
+            )
+            .unwrap();
+        rendered(&runtime, id);
+        let before = held(&runtime, id);
+        runtime
+            .exec("buf:replace_all({ pattern = 'old' }, 'new')")
+            .unwrap();
+        rendered(&runtime, id);
+        assert_eq!(held(&runtime, id), before - 5 * 2);
+        let (one, two) = (style(&runtime, "1"), style(&runtime, "2"));
+        assert_eq!(
+            styled(&runtime, id, &[2, 3, 9]),
+            [
+                (2, "b".into(), two),
+                (3, "a".into(), one),
+                (3, "b".into(), two),
+                (9, "b".into(), two),
+            ]
+        );
+    }
+
+    /// The deletion leaves a CRLF, so the marks are on the line before the
+    /// one that was damaged.
+    #[tokio::test]
+    async fn a_range_that_dies_at_the_end_of_a_crlf_is_freed() {
+        let (runtime, id) = setup("\rX\nY\n");
+        let baseline = held(&runtime, id);
+        runtime
+            .exec("buf:set_decorations('n', { { from = 1, to = 2, group = '1' } })")
+            .unwrap();
+        rendered(&runtime, id);
+        runtime.exec("buf:delete(1, 4)").unwrap();
+        assert_eq!(with_buffer(&runtime, id, Buffer::text), "\r\n");
         rendered(&runtime, id);
         assert_eq!(held(&runtime, id), baseline);
     }
@@ -1237,7 +1321,9 @@ mod tests {
 
         fn delete(&mut self, at: usize, len: usize) {
             self.cells.drain(at..at + len);
-            if at == self.cells.len() {
+            // An empty last line stays when the lines above it go. It is
+            // joined onto text like any other, and an empty buffer holds none.
+            if at == self.cells.len() && (at == 0 || !self.starts_line(at)) {
                 self.end.clear();
             }
             // What is left of the last line joins the text before the cut.

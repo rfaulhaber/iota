@@ -770,6 +770,7 @@ mod tests {
 
     use iota_core::buffer::BufferId;
     use iota_core::edit::EditOp;
+    use iota_core::search::SearchSpec;
     use iota_core::view::Overlay;
 
     /// A view on `buffer` with a "search" overlay of `spans`, stamped with
@@ -1234,8 +1235,9 @@ mod tests {
 
     /// What decorations cost: 10 000 lines with a fill and three ranges each
     /// set in one call, ten decorated lines appended, one window rendered,
-    /// and one key typed at the top, which moves every mark. The numbers are
-    /// in docs/display.org §6. Run:
+    /// one key typed at the top, which moves every mark, and a decorated word
+    /// replaced on every line, which kills a range on each. The numbers are in
+    /// docs/display.org §6. Run:
     /// `cargo test -p iota-server --release measure_decorations -- --ignored --nocapture`
     #[tokio::test]
     #[ignore]
@@ -1271,10 +1273,12 @@ mod tests {
                          end
                          return out
                        end
-                       ALL, MORE = items(0, {}), items({}, {})"#,
+                       ALL, MORE = items(0, {}), items({}, {})
+                       ONE = {{ line = {}, fill = "diff.added" }}"#,
                     line.len(),
                     LINES - 1,
                     LINES,
+                    LINES + 9,
                     LINES + 9,
                 ))
                 .unwrap();
@@ -1324,12 +1328,38 @@ mod tests {
             let start = std::time::Instant::now();
             runtime.exec("buf:add_decorations('n', MORE)").unwrap();
             note("add_decorations, 10 lines", start.elapsed());
+            let start = std::time::Instant::now();
+            runtime
+                .exec("buf:add_decorations('other', { ONE })")
+                .unwrap();
+            note("add_decorations, one fill", start.elapsed());
+            runtime.exec("buf:clear_decorations('other')").unwrap();
             draw(Some(state));
 
             let start = std::time::Instant::now();
             runtime.exec("buf:clear_decorations('n')").unwrap();
             note("clear_decorations", start.elapsed());
             assert_eq!(held(lua), before);
+
+            runtime.exec("buf:set_decorations('n', ALL)").unwrap();
+            let state = draw(None);
+            {
+                let mut editor = lua.app_data_mut::<Editor>().unwrap();
+                let (_, buffer) = editor.view_and_buffer_mut(view).unwrap();
+                let word = SearchSpec {
+                    pattern: "let".to_owned(),
+                    ..SearchSpec::default()
+                };
+                let replaced = buffer.replace_all(&word, "var", Some(0..end)).unwrap();
+                assert_eq!(replaced, LINES);
+            }
+            let start = std::time::Instant::now();
+            draw(Some(state));
+            note(
+                "render after a replaced word on every line",
+                start.elapsed(),
+            );
+            assert_eq!(held(lua).0 - before.0, 4 * LINES);
         }
         for (what, mut all) in costs {
             all.sort();

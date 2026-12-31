@@ -8,8 +8,9 @@
 //! the first part. It dies with its line: when the line is deleted together
 //! with its newline, and when it is joined onto the text before it.
 //!
-//! A last line without a newline is held by its text. An empty last line is
-//! held by the newline before it, until something is typed there.
+//! A last line without a newline is held by its text. An empty last line has
+//! nothing that could be deleted: its anchor dies when the line is joined onto
+//! text, and when nothing is left in the buffer.
 //!
 //! Each [`Buffer`](crate::buffer::Buffer) owns one `LineAnchors` and steps it
 //! on its single mutation path.
@@ -136,17 +137,11 @@ impl LineAnchors {
         }
 
         // Every line that starts in the deleted text also ends in it, except
-        // the one the deletion stops in.
-        let line = store.byte_to_line(end);
-        let last = store.line_to_byte(line);
-        let holds_from = if last == store.len_bytes() {
-            line.checked_sub(1).map_or(0, |before| {
-                store.line_to_byte(before) + store.line_content_len_bytes(before)
-            })
-        } else {
-            last
-        };
-        let survivors = if end == store.len_bytes() && pos <= holds_from {
+        // the one the deletion stops in. That one ends in it as well if it is
+        // the last and its text is all deleted. An empty last line had none.
+        let last = store.line_to_byte(store.byte_to_line(end));
+        let ends = last < end && end == store.len_bytes();
+        let survivors = if ends {
             after
         } else {
             self.first(|offset| offset < last).max(first)
@@ -164,9 +159,14 @@ impl LineAnchors {
     }
 
     /// Drop the anchors whose line the deletion at `pos` joined onto the text
-    /// before it. `store` no longer holds the deleted text.
+    /// before it, and those left in an empty buffer. `store` no longer holds
+    /// the deleted text.
     pub fn after_delete(&mut self, store: &dyn TextStore, pos: usize) {
-        if self.is_empty() || store.line_to_byte(store.byte_to_line(pos)) == pos {
+        if self.is_empty() {
+            return;
+        }
+        let starts_line = store.line_to_byte(store.byte_to_line(pos)) == pos;
+        if starts_line && store.len_bytes() > 0 {
             return;
         }
         let first = self.first(|offset| offset < pos);
@@ -266,7 +266,7 @@ mod tests {
 
     #[test]
     fn a_deletion_drops_the_lines_it_takes_whole_or_joins() {
-        let cases: [Case<(usize, usize)>; 17] = [
+        let cases: [Case<(usize, usize)>; 19] = [
             // A line with its newline, two, and the text before the newline.
             ("a\nb\nc\n", (2, 4), &[Some(0), None, Some(1), Some(2)]),
             ("a\nb\nc\n", (0, 4), &[None, None, Some(0), Some(1)]),
@@ -282,10 +282,12 @@ mod tests {
             // The last line's text, and part of it.
             ("a\nbc", (2, 4), &[Some(0), None]),
             ("a\nbc", (2, 3), &[Some(0), Some(1)]),
-            // The newline that holds an empty last line, also when it goes
-            // with its line and leaves another empty last line.
+            // An empty last line is joined onto text like any other, and
+            // stays when the lines above it go, but not in an empty buffer.
             ("a\n", (1, 2), &[Some(0), None]),
-            ("a\nb\n", (2, 4), &[Some(0), None, None]),
+            ("a\n\n", (1, 3), &[Some(0), None, None]),
+            ("a\nb\n", (2, 4), &[Some(0), None, Some(1)]),
+            ("a\n", (0, 2), &[None, None]),
             ("a\nb\n", (2, 3), &[Some(0), Some(1), Some(2)]),
             // Half of a CRLF ends the line as well as all of it.
             ("a\r\nb", (2, 3), &[Some(0), Some(1)]),
