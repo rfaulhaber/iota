@@ -114,6 +114,9 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     // the `iota` global (and `iota.message` for error isolation, from
     // ui::install). Load it before BASE, whose `edit` command fires `buffer-open`.
     load_runtime_file(lua, "core/hook.lua", CORE_HOOK)?;
+    // `iota.display.__touch` (docs/display.org DV-18), which the mode and
+    // settings modules below call on every change.
+    crate::display::install(lua)?;
     // The mode framework subscribes to `buffer-open` and fires `mode-enter`/
     // `mode-exit`, so it needs the hook bus loaded above; its bundled language
     // modes (BASE_MODES) load after BASE.
@@ -121,6 +124,8 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     // The settings hierarchy: resolution reads active modes (CORE_MODE), and
     // CORE_SYNTAX below defines the `indent_width` setting through it.
     load_runtime_file(lua, "core/settings.lua", CORE_SETTINGS)?;
+    // The two settings a window's hints come from, over the registry above.
+    load_runtime_file(lua, "core/display.lua", CORE_DISPLAY)?;
     // The input-history rings (docs/search.org §10): a dependency-free
     // primitive the command line and the search state both consume, so it
     // loads before either.
@@ -1511,6 +1516,7 @@ const CORE_SERIALIZE: &str = include_str!("../../runtime/core/serialize.lua");
 const CORE_HOOK: &str = include_str!("../../runtime/core/hook.lua");
 const CORE_MODE: &str = include_str!("../../runtime/core/mode.lua");
 const CORE_SETTINGS: &str = include_str!("../../runtime/core/settings.lua");
+const CORE_DISPLAY: &str = include_str!("../../runtime/core/display.lua");
 const CORE_COMMANDLINE: &str = include_str!("../../runtime/core/commandline.lua");
 const CORE_OPERATOR: &str = include_str!("../../runtime/core/operator.lua");
 const CORE_CURSORS: &str = include_str!("../../runtime/core/cursors.lua");

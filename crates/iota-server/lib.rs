@@ -2535,17 +2535,17 @@ fn render_view(
 
     // G5-3: a view's buffer identity rides ahead of its render message. An
     // absent map entry (never rendered for this connection) and a present one
-    // whose cached path differs both count as "changed" — a fresh `Hello`,
+    // that says something else both count as "changed" — a fresh `Hello`,
     // reattach, or a mid-session `:e` all clear or mutate the entry, so this
     // one comparison covers every case named in the design without the emit
     // needing to be duplicated at each render call site.
-    if previous.map(|last| last.path) != Some(state.path.clone()) {
+    if !previous.is_some_and(|last| last.has_same_info(&state)) {
         transport.send(FromServer::Notification(ServerNotification::ViewInfo(
             ViewInfo {
                 view: wire_view,
                 path: state.path.clone(),
-                name: None,
-                hints: Vec::new(),
+                name: state.name.clone(),
+                hints: render::view_hints(state.hints),
             },
         )))?;
     }
@@ -2608,10 +2608,10 @@ fn render_connection(
 /// when the window: mirrors the acting view (F-3, a shared caret/scroll moved
 /// with no version bump); was never rendered or its buffer advanced (P4-10, the
 /// acting delta drained the damage so this re-syncs with a snapshot); was
-/// restyled without an edit; owes its client the acknowledgment of a scroll
-/// report; or its rect changed (a split/resize restamped this
-/// view's height, G3-3). The snapshot-vs-delta decision itself stays inside
-/// `render`.
+/// restyled without an edit; is called or laid out differently (DV-21); owes
+/// its client the acknowledgment of a scroll report; or its rect changed (a
+/// split/resize restamped this view's height, G3-3). The snapshot-vs-delta
+/// decision itself stays inside `render`.
 fn needs_resync(
     conn: &Connection,
     runtime: &LuaRuntime,
@@ -2639,6 +2639,9 @@ fn needs_resync(
     if last.map(|state| state.decoration_epoch) != Some(view_decoration_epoch(runtime, core)) {
         return true;
     }
+    if last.is_some_and(|state| view_info_changed(runtime, core, state)) {
+        return true;
+    }
     if last.map_or(0, |state| state.report) != conn.reports.get(&wire).copied().unwrap_or(0) {
         return true;
     }
@@ -2656,6 +2659,23 @@ fn view_syntax_epoch(runtime: &LuaRuntime, core: CoreViewId) -> u64 {
 /// The [`decorations::epoch`](iota_lua::decorations::epoch) of `core`'s buffer.
 fn view_decoration_epoch(runtime: &LuaRuntime, core: CoreViewId) -> u64 {
     view_buffer(runtime, core).map_or(0, |id| iota_lua::decorations::epoch(runtime.lua(), id))
+}
+
+/// Whether `core`'s buffer has another path, name or view hints than `last`
+/// was drawn with (docs/display.org DV-21). None of them is an edit.
+fn view_info_changed(runtime: &LuaRuntime, core: CoreViewId, last: &render::RenderState) -> bool {
+    let Some(id) = view_buffer(runtime, core) else {
+        return false;
+    };
+    if last.hints != iota_lua::display::hints(runtime.lua(), id) {
+        return true;
+    }
+    let editor = runtime.lua().app_data_ref::<Editor>();
+    let Some(buffer) = editor.as_ref().and_then(|editor| editor.buffer(id)) else {
+        return false;
+    };
+    last.name.as_deref() != buffer.display_name()
+        || last.path.as_deref() != buffer.file_path().map(|path| path.as_str())
 }
 
 fn view_buffer(runtime: &LuaRuntime, core: CoreViewId) -> Option<BufferId> {
@@ -2815,7 +2835,7 @@ mod tests {
     }
 
     use super::*;
-    use iota_protocol::{LineHint, LineUpdate, Place, Style, in_process};
+    use iota_protocol::{LineHint, LineUpdate, Place, Style, ViewHint, in_process};
 
     /// Drive the server with a Hello request and assert it opens a view and
     /// returns a snapshot of the (empty) scratch buffer.
@@ -8261,6 +8281,66 @@ mod tests {
         for window in [Onlooker::SecondWindow, Onlooker::OtherClient] {
             let sent = sent_about(window, DECORATE, r#"buf:clear_decorations("other")"#);
             assert_eq!(sent, [], "{window:?}");
+        }
+    }
+
+    /// The path, the name and the hints last sent for a window.
+    fn last_info(sent: &[ServerNotification]) -> Option<(Option<&str>, Option<&str>, &[ViewHint])> {
+        sent.iter().rev().find_map(|message| match message {
+            ServerNotification::ViewInfo(info) => {
+                Some((info.path.as_deref(), info.name.as_deref(), &info.hints[..]))
+            }
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn a_name_or_a_setting_sends_view_info() {
+        let cases = [
+            (r#"buf:set_name("notes")"#, (None, Some("notes"), &[][..])),
+            (
+                r#"buf:set_file_path("/tmp/notes.txt")"#,
+                (Some("/tmp/notes.txt"), None, &[][..]),
+            ),
+            (
+                r#"iota.settings.set("display.line_numbers", false, { buffer = buf })"#,
+                (None, None, &[ViewHint::NoLineNumbers][..]),
+            ),
+        ];
+        for (act, expected) in cases {
+            for window in EVERY_WINDOW {
+                let sent = sent_about(window, "", act);
+                assert_eq!(last_info(&sent), Some(expected), "{window:?}: {act}");
+                let resumed = format!("iota.async.sleep(1) {act}");
+                let sent = sent_about(window, "", &resumed);
+                assert_eq!(last_info(&sent), Some(expected), "{window:?}: {resumed}");
+            }
+        }
+    }
+
+    #[test]
+    fn taking_a_name_or_a_setting_back_sends_view_info() {
+        let given = r#"buf:set_name("notes")
+            iota.settings.set("display.line_numbers", false, { buffer = buf })"#;
+        let taken = r#"buf:set_name(nil)
+            iota.settings.set("display.line_numbers", nil, { buffer = buf })"#;
+        for window in EVERY_WINDOW {
+            let sent = sent_about(window, given, taken);
+            assert_eq!(last_info(&sent), Some((None, None, &[][..])), "{window:?}");
+        }
+    }
+
+    #[test]
+    fn setting_the_same_value_sends_other_windows_nothing() {
+        let same = r#"buf:set_name("notes")
+            buf:set_file_path("/tmp/notes.txt")
+            iota.settings.set("display.line_numbers", false, { buffer = buf })"#;
+        for window in [Onlooker::SecondWindow, Onlooker::OtherClient] {
+            assert_eq!(sent_about(window, same, same), [], "{window:?}");
+        }
+        for window in [Onlooker::ActingWindow, Onlooker::Mirror] {
+            let sent = sent_about(window, same, same);
+            assert_eq!(last_info(&sent), None, "{window:?}: {sent:?}");
         }
     }
 

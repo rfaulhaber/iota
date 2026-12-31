@@ -101,7 +101,7 @@ local function ensure_mode(view, buffer)
     end
   end
   table.insert(active, position, "completion")
-  iota.mode.__active[bufid] = active
+  iota.mode.__set_active(bufid, active)
   iota.mode.enter(view, buffer, "completion")
 end
 

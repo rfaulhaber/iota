@@ -167,6 +167,9 @@ buffer resources: free one when done.
 - ~Buffer:file_path()~ :: The path the buffer reads and writes, or nil
   for a scratch buffer.
 - ~Buffer:set_file_path(path)~ :: Set the path (nil to detach it).
+- ~Buffer:name()~ :: The name given to the buffer, or nil. =iota.buffer.name= is what to call any buffer.
+- ~Buffer:set_name(name)~ :: Name a buffer whose content is not simply a file, like a program's output. Windows show the name in place of the path; what is read and written stays the path's. A name may hold any text and need not be unique. nil or an empty name takes it away.
+- ~Buffer:set_cell_grid(on)~ :: Whether the buffer's text is laid out in cells, like a terminal's screen, so that each character has to be drawn exactly at the column the ones before it add up to.
 - ~Buffer:is_modified()~ :: Whether the text differs from what was last
   loaded or saved.
 - ~Buffer:is_lossy_load()~ :: Whether the file held bytes that were
@@ -353,8 +356,7 @@ commands do it.
   ~nil, message~ otherwise.
 - ~iota.buffer.list()~ :: Every open buffer in editor order as
   ~{ index, buffer, name, modified }~ rows.
-- ~iota.buffer.name(buf)~ :: The display name: the path, or
-  =[No Name]=.
+- ~iota.buffer.name(buf)~ :: What to call the buffer: the name given with ~Buffer:set_name~, else the path, else =[No Name]=. To read or write its file use ~Buffer:file_path~.
 - ~iota.buffer.alternate_of(ctx)~ :: The buffer the focused window
   showed before its current one, if still open.
 - ~iota.buffer.is_open(buf)~ :: Whether ~buf~ is still an open buffer.

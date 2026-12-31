@@ -112,7 +112,7 @@ local function begin_session(ctx, opts)
   -- shadow the jump. Rest the results window in `normal` when the paradigm
   -- has one (the search state's leave() rule).
   if iota.state.__defs.normal then view:set_state("normal") end
-  iota.mode.__active[buf:id()] = { "search-results" }
+  iota.mode.__set_active(buf:id(), { "search-results" })
   iota.mode.enter(view, buf, "search-results")
   local session = {
     client = ctx.client,

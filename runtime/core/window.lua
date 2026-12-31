@@ -721,9 +721,10 @@ function iota.buffer.is_transient(buf)
   return false
 end
 
--- A buffer's display name: its path, or `[No Name]`.
+-- What to call a buffer when talking about it: the name it was given, its
+-- path, or `[No Name]`. Not a path to open: that is `buf:file_path()`.
 function iota.buffer.name(buf)
-  return buf:file_path() or "[No Name]"
+  return buf:name() or buf:file_path() or "[No Name]"
 end
 
 local function resolve(path)
@@ -1096,7 +1097,9 @@ end, {
 iota.command.define("list-buffers", function(ctx)
   local lines = {}
   for _, e in ipairs(iota.buffer.list()) do
-    lines[#lines + 1] = string.format("%3d %s %s", e.index, e.modified and "+" or " ", e.name)
+    -- A given name may hold a newline, and `<cr>` reads the index off its row.
+    local name = e.name:gsub("%c", " ")
+    lines[#lines + 1] = string.format("%3d %s %s", e.index, e.modified and "+" or " ", name)
   end
   iota.project.results_fill(ctx, lines, { on_select = function(sctx, s, line)
     local index = tonumber(line:match("^%s*(%d+)"))

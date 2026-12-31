@@ -18,11 +18,13 @@ use iota_core::editor::Editor;
 use iota_core::view::{View, ViewId as CoreViewId};
 use iota_lua::decorations::{self, LineMark};
 use iota_lua::diagnostics;
+use iota_lua::display::{self, Hints};
 use iota_lua::highlight::{self, LineSpan, StyleDef, UnderlineKind as EngineUnderline};
 use iota_lua::panel;
 use iota_protocol::{
     CursorMarker, LineHint, LineUpdate, Panel, PanelAnchor, PanelRow, Place, Rgb, Style, StyleId,
-    StyleTableUpdate, StyledSpan, UnderlineKind, ViewDelta, ViewId as WireViewId, ViewSnapshot,
+    StyleTableUpdate, StyledSpan, UnderlineKind, ViewDelta, ViewHint, ViewId as WireViewId,
+    ViewSnapshot,
 };
 use mlua::Lua;
 
@@ -46,6 +48,11 @@ pub(crate) struct RenderState {
     /// message. A fresh (absent) map entry counts as "never sent," so the
     /// first render for any (connection, view) always emits one.
     pub(crate) path: Option<String>,
+    /// The name the buffer was given, diffed and sent as the path is
+    /// (docs/display.org DV-10, DV-21).
+    pub(crate) name: Option<String>,
+    /// What the buffer's settings said about drawing it, likewise.
+    pub(crate) hints: Hints,
     /// The view's overlay epoch as of this render (docs/search.org §5).
     /// Overlay changes bump no buffer version, so this is what tells a
     /// connection its painted lines are behind — including view-sharing
@@ -85,6 +92,11 @@ pub(crate) struct RenderState {
 }
 
 impl RenderState {
+    /// Whether a `ViewInfo` says the same of both.
+    pub(crate) fn has_same_info(&self, other: &Self) -> bool {
+        self.path == other.path && self.name == other.name && self.hints == other.hints
+    }
+
     /// Whether the primary caret was inside the viewport.
     fn shows_caret(&self) -> bool {
         self.caret
@@ -118,6 +130,7 @@ pub(crate) fn render(
         caret,
         carried,
         path,
+        name,
         mut damage,
         overlay_epoch,
         selection_sig,
@@ -128,7 +141,7 @@ pub(crate) fn render(
         // G1-2/G1-5: the view carries its own height (last focuser/resizer
         // wins), read here in place of the per-connection height.
         let height = view.viewport_height() as u64;
-        let (top_line, version, caret, carried, path, selection_sig) = {
+        let (top_line, version, caret, carried, path, name, selection_sig) = {
             let buffer = editor.buffer(buffer_id)?;
             (
                 buffer.byte_to_line(view.scroll_top(buffer)).unwrap_or(0) as u64,
@@ -136,6 +149,7 @@ pub(crate) fn render(
                 primary_caret(view, buffer),
                 view.caret_was_carried(buffer),
                 buffer.file_path().map(|p| p.to_string()),
+                buffer.display_name().map(str::to_owned),
                 selection_signature(view, buffer),
             )
         };
@@ -156,6 +170,7 @@ pub(crate) fn render(
             caret,
             carried,
             path,
+            name,
             damage,
             overlay_epoch,
             selection_sig,
@@ -212,6 +227,8 @@ pub(crate) fn render(
         version,
         caret,
         path,
+        name,
+        hints: display::hints(lua, buffer_id),
         overlay_epoch,
         diag_epoch,
         syntax_epoch,
@@ -302,6 +319,16 @@ pub(crate) fn render(
         cursors: cursor_markers(view, buffer),
     };
     Some((Render::Delta(delta), state))
+}
+
+/// The wire's form of what a buffer's settings say about drawing it. Line
+/// numbers are the wire's default, so it is their absence that is named.
+pub(crate) fn view_hints(hints: Hints) -> Vec<ViewHint> {
+    if hints.line_numbers {
+        Vec::new()
+    } else {
+        vec![ViewHint::NoLineNumbers]
+    }
 }
 
 /// Build `core_view`'s wire panel from the engine's winning producer

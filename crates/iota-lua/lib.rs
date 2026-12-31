@@ -10,6 +10,7 @@ pub mod completion;
 mod crash_recovery;
 pub mod decorations;
 pub mod diagnostics;
+pub mod display;
 pub mod error;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic)]

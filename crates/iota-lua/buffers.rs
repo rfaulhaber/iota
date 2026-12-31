@@ -389,6 +389,70 @@ async fn list_buffers_rows_and_enter_switches() {
     assert_eq!(view_text(&rt, shown), "!alpha");
 }
 
+/// A name given with `buffer:set_name` comes before the path, which comes
+/// before the stand-in. The path stays what the buffer reads and writes.
+#[tokio::test]
+async fn a_buffers_name_is_the_given_one_then_its_path() {
+    let (rt, _d, _r, _v) = setup();
+    let names = rt
+        .eval::<Vec<String>>(
+            r#"local buf = iota.buffers()[1]
+               local names = { iota.buffer.name(buf) }
+               assert(buf:name() == nil)
+               buf:set_file_path("/tmp/a.txt")
+               names[2] = iota.buffer.name(buf)
+               assert(buf:name() == nil)
+               buf:set_name("notes")
+               names[3] = iota.buffer.name(buf)
+               assert(buf:name() == "notes" and buf:file_path() == "/tmp/a.txt")
+               buf:set_name("")
+               names[4] = iota.buffer.name(buf)
+               buf:set_name("notes")
+               buf:set_name(nil)
+               names[5] = iota.buffer.name(buf)
+               return names"#,
+        )
+        .unwrap();
+    assert_eq!(
+        names,
+        [
+            "[No Name]",
+            "/tmp/a.txt",
+            "notes",
+            "/tmp/a.txt",
+            "/tmp/a.txt"
+        ]
+    );
+}
+
+/// `buffer` finds a buffer by its given name.
+#[tokio::test]
+async fn a_named_buffer_is_found_by_its_name() {
+    let (rt, mut d, mut r, v) = setup();
+    rt.exec(
+        r#"NAMED = iota.create_buffer("named")
+           NAMED:set_name("git: iota")"#,
+    )
+    .unwrap();
+    cmd(&mut r, &rt, &mut d, v, "buffer", &["git: iota"]);
+    let (shown, _) = focused(&rt);
+    assert_eq!(view_text(&rt, shown), "named");
+}
+
+/// A name may hold a newline, and `list-buffers` still gives each buffer one
+/// row: `<cr>` reads the index off the row it is on.
+#[tokio::test]
+async fn list_buffers_keeps_a_name_on_its_row() {
+    let (rt, mut d, mut r, v) = setup();
+    set_state(&rt, v, "normal");
+    rt.exec(r#"iota.buffers()[1]:set_name("one\n  7 two")"#)
+        .unwrap();
+    cmd(&mut r, &rt, &mut d, v, "list-buffers", &[]);
+    let (results, _) = focused(&rt);
+    let text = view_text(&rt, results);
+    assert_eq!(text.lines().next(), Some("  1   one   7 two"), "{text}");
+}
+
 /// The command line's `buffer` source completes buffer names after `b `.
 #[tokio::test]
 async fn buffer_completion_source_lists_names_after_a_buffer_command() {

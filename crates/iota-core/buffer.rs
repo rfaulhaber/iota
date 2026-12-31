@@ -87,6 +87,10 @@ pub struct Buffer {
     /// [`take_syntax_edits`](Buffer::take_syntax_edits).
     syntax_edits: SyntaxLog,
     file_path: Option<Utf8PathBuf>,
+    /// What to call the buffer when its path does not say it. Never empty.
+    display_name: Option<String>,
+    /// Whether its text is laid out in cells, like a terminal's screen.
+    cell_grid: bool,
     modified: bool,
     /// The encoding the buffer saves in, and whether its text was loaded from
     /// a file holding invalid byte sequences for it. Save is refused while it
@@ -113,6 +117,8 @@ impl Default for Buffer {
             damage: Damage::default(),
             syntax_edits: SyntaxLog::default(),
             file_path: None,
+            display_name: None,
+            cell_grid: false,
             modified: false,
             provenance: Provenance {
                 encoding: Encoding::default(),
@@ -137,6 +143,8 @@ impl From<&str> for Buffer {
             damage: Damage::default(),
             syntax_edits: SyntaxLog::default(),
             file_path: None,
+            display_name: None,
+            cell_grid: false,
             modified: false,
             provenance: Provenance {
                 encoding: Encoding::default(),
@@ -1076,6 +1084,29 @@ impl Buffer {
         self.file_path = path;
     }
 
+    /// The name given to the buffer, for one whose content is not simply a
+    /// file (docs/display.org DV-19). It is only ever shown: it may hold any
+    /// text, and two buffers may share one.
+    pub fn display_name(&self) -> Option<&str> {
+        self.display_name.as_deref()
+    }
+
+    /// Name the buffer. An empty name is none.
+    pub fn set_display_name(&mut self, name: Option<String>) {
+        self.display_name = name.filter(|name| !name.is_empty());
+    }
+
+    /// Whether every character is to be drawn at the cell the widths before
+    /// it add up to (docs/display.org DV-9), as whatever filled the buffer
+    /// laid it out.
+    pub fn cell_grid(&self) -> bool {
+        self.cell_grid
+    }
+
+    pub fn set_cell_grid(&mut self, on: bool) {
+        self.cell_grid = on;
+    }
+
     pub fn is_modified(&self) -> bool {
         self.modified
     }
@@ -1174,6 +1205,8 @@ impl Buffer {
             damage: Damage::default(),
             syntax_edits: SyntaxLog::default(),
             file_path,
+            display_name: None,
+            cell_grid: false,
             modified: false,
             provenance: Provenance {
                 encoding,
@@ -1977,6 +2010,25 @@ mod tests {
     fn some_identity() -> FileIdentity {
         let dir = tempfile::tempdir().unwrap();
         FileIdentity::from_metadata(&fs_err::metadata(dir.path()).unwrap())
+    }
+
+    #[test]
+    fn a_display_name_is_kept_apart_from_the_path() {
+        let mut buf = Buffer::new();
+        assert_eq!(buf.display_name(), None);
+        buf.set_display_name(Some("git: iota".to_owned()));
+        assert_eq!(buf.display_name(), Some("git: iota"));
+        assert_eq!(buf.file_path(), None);
+        buf.set_display_name(None);
+        assert_eq!(buf.display_name(), None);
+    }
+
+    #[test]
+    fn an_empty_display_name_is_none() {
+        let mut buf = Buffer::new();
+        buf.set_display_name(Some("notes".to_owned()));
+        buf.set_display_name(Some(String::new()));
+        assert_eq!(buf.display_name(), None);
     }
 
     #[test]

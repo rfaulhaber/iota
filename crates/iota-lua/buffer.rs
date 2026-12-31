@@ -503,6 +503,26 @@ impl UserData for BufferHandle {
             })
         });
 
+        // The name given to the buffer, or nil (docs/display.org DV-19).
+        // `iota.buffer.name` falls back to the path.
+        methods.add_method("name", |lua, this, ()| {
+            this.with_buffer(lua, |buf| Ok(buf.display_name().map(str::to_owned)))
+        });
+
+        methods.add_method("set_name", |lua, this, name: Option<String>| {
+            this.with_buffer_mut(lua, |buf| {
+                buf.set_display_name(name);
+                Ok(())
+            })
+        });
+
+        methods.add_method("set_cell_grid", |lua, this, on: bool| {
+            this.with_buffer_mut(lua, |buf| {
+                buf.set_cell_grid(on);
+                Ok(())
+            })
+        });
+
         methods.add_method("is_modified", |lua, this, ()| {
             this.with_buffer(lua, |buf| Ok(buf.is_modified()))
         });
@@ -640,6 +660,7 @@ impl UserData for BufferHandle {
             crate::lsp::buffer_closed(lua, this.id);
             crate::syntax_jobs::forget(lua, this.id);
             crate::decorations::remove(lua, this.id);
+            crate::display::forget(lua, this.id);
             let mut editor = lua
                 .app_data_mut::<Editor>()
                 .ok_or_else(|| mlua::Error::external("editor not initialized"))?;
