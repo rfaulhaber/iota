@@ -1814,7 +1814,10 @@ mod tests {
         ServerNotification::ViewSnapshot(ViewSnapshot {
             view,
             version: 1,
-            place: Place::default(),
+            place: Place {
+                lines: texts.len() as u64,
+                ..Place::default()
+            },
             lines: texts
                 .iter()
                 .enumerate()

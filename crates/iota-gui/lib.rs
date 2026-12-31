@@ -2938,7 +2938,7 @@ mod tests {
             };
             serials.push((serial, first_line, line_count));
         }
-        assert_eq!(serials[0], (1, 2, 12));
+        assert_eq!(serials[0], (1, 2, 10));
         assert_eq!((serials[1].0, serials[1].1), (2, 4));
 
         let mut answer = gallery::numbered_messages()
@@ -3049,7 +3049,7 @@ mod tests {
         /// is there: a scroll, or the text moved.
         fn show(&mut self, version: u64, top: u64) {
             let mut place = self.place();
-            place.top_line = top;
+            (place.top_line, place.lines) = (top, 100);
             self.render(version, place);
         }
 
@@ -3266,7 +3266,7 @@ mod tests {
         assert_eq!(view.line_text(40), "");
         assert!(view.lines.keys().copied().eq(46..58));
         assert_eq!(view.line_hints.len(), 12);
-        let count = iota_client::layout::unwrapped_rows(view, 12);
+        let count = iota_client::layout::unwrapped_rows(view);
         assert!((30..70).all(|line| count(line) == Some(1)));
         let win = gallery_win(&slide.client);
         let rows = rows_at_rest(&slide.client, &win, view, M, &one_row);

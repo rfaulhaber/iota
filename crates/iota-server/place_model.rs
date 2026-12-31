@@ -214,7 +214,7 @@ impl Client {
     /// Lay the window out, and let `change` at its position.
     fn lay_out<R>(&self, change: impl FnOnce(WindowLayout, &Geometry) -> R) -> R {
         let wrapped = |line| self.line(line).map(|text| height(text.len(), self.cols));
-        let unwrapped = unwrapped_rows(&self.view, self.rows);
+        let unwrapped = unwrapped_rows(&self.view);
         let g = Geometry {
             rows: self.rows,
             row_count: if self.wraps { &wrapped } else { &unwrapped },

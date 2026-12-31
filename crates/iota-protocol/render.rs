@@ -139,6 +139,10 @@ pub struct Place {
     /// The highest `ViewportMoved` serial handled for this view; `0` before
     /// the first.
     pub report: u64,
+    /// How many logical lines the whole buffer has at this render's version.
+    /// A client holds only those near the window, so nothing else tells it where
+    /// the text ends.
+    pub lines: u64,
 }
 
 /// Incremental update to a view's rendered content (DESIGN §6.3).

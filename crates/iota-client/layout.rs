@@ -50,17 +50,12 @@ pub fn is_cell_grid(view: &ViewState) -> bool {
     view.hints.contains(&ViewHint::CellGrid)
 }
 
-/// The [`Geometry::row_count`] of an unwrapped `view` in a window of `rows`
-/// rows. Every line takes one, held or not: a scroll is answered with the lines
-/// of its new place. Only when the lines sent for the last place leave room in
-/// the window is there no line after them, so that several turns of the wheel
-/// before an answer do not run past the end. A window whose last row is the last
-/// line looks like any other, so a turn from there can, until the answer.
-pub fn unwrapped_rows(view: &ViewState, rows: u32) -> impl Fn(u64) -> Option<u32> + use<> {
-    let bottom = view.place.top_line.saturating_add(u64::from(rows));
-    let last_held = view.lines.last_key_value().map(|(&line, _)| line);
-    let last_line = last_held.filter(|&line| line + 1 < bottom);
-    move |line| last_line.is_none_or(|last| line <= last).then_some(1)
+/// The [`Geometry::row_count`] of an unwrapped `view`: one for every line of the
+/// buffer, held or not, because a scroll is answered with the lines of its new
+/// place.
+pub fn unwrapped_rows(view: &ViewState) -> impl Fn(u64) -> Option<u32> + use<> {
+    let lines = view.place.lines;
+    move |line| (line < lines).then_some(1)
 }
 
 /// Call `f` with the [`Geometry`] of an unwrapped `view` in a window of `rows`
@@ -68,7 +63,7 @@ pub fn unwrapped_rows(view: &ViewState, rows: u32) -> impl Fn(u64) -> Option<u32
 pub fn unwrapped<R>(view: &ViewState, rows: u32, f: impl FnOnce(&Geometry) -> R) -> R {
     f(&Geometry {
         rows,
-        row_count: &unwrapped_rows(view, rows),
+        row_count: &unwrapped_rows(view),
         caret: view.primary_cursor().map(|caret| (caret.line, 0)),
         reports: false,
     })
@@ -352,6 +347,7 @@ mod tests {
             placement,
             following: false,
             report,
+            lines: 1_000,
         }
     }
 
@@ -746,40 +742,30 @@ mod tests {
     }
 
     #[test]
-    fn an_unwrapped_view_knows_every_line_but_those_past_the_end() {
-        let view = |top_line, lines: std::ops::Range<u64>| ViewState {
-            place: place(top_line, 0, 0),
-            lines: lines.map(|line| (line, vec![])).collect(),
+    fn an_unwrapped_view_knows_every_line_of_the_buffer() {
+        let view = |lines, held: std::ops::Range<u64>| ViewState {
+            place: Place {
+                lines,
+                ..place(5, 0, 0)
+            },
+            lines: held.map(|line| (line, vec![])).collect(),
             ..ViewState::default()
         };
-        // A full window says nothing of what is below it.
-        let row_count = unwrapped_rows(&view(5, 5..9), 4);
-        assert!([0, 4, 8, 9, 500].map(row_count).iter().all(Option::is_some));
-        // One with room to spare ends where the text does.
-        let row_count = unwrapped_rows(&view(5, 5..8), 4);
-        assert_eq!(
-            [0, 7, 8, 500].map(row_count),
-            [Some(1), Some(1), None, None]
-        );
+        // The lines held say nothing, few or many, up to the last one or not.
+        for held in [0..0, 5..8, 5..9, 1..10] {
+            let row_count = unwrapped_rows(&view(10, held));
+            assert_eq!(
+                [0, 5, 9, 10, 500].map(row_count),
+                [Some(1), Some(1), Some(1), None, None]
+            );
+        }
 
-        // A view whose lines wrap comes with more around the window, which a
-        // client that does not wrap them leaves aside.
-        let row_count = unwrapped_rows(&view(5, 1..13), 4);
-        assert!(
-            [0, 1, 8, 13, 500]
-                .map(row_count)
-                .iter()
-                .all(Option::is_some)
-        );
-        let row_count = unwrapped_rows(&view(5, 1..8), 4);
-        assert_eq!([0, 7, 8].map(row_count), [Some(1), Some(1), None]);
-
-        let row_count = unwrapped_rows(&view(5, 0..0), 4);
+        let row_count = unwrapped_rows(&view(8, 0..0));
         let mut layout = resting(at(5, 0), false);
         layout.wheel(3, &window(4, &row_count, None));
-        assert_eq!(layout.first(), at(8, 0));
+        assert_eq!(layout.first(), at(7, 0));
         layout.wheel(-6, &window(4, &row_count, None));
-        assert_eq!(layout.first(), at(2, 0));
+        assert_eq!(layout.first(), at(1, 0));
     }
 
     #[test]

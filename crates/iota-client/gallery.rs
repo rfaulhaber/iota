@@ -193,6 +193,15 @@ fn line_hints(line: u64) -> Vec<LineHint> {
         .collect()
 }
 
+/// Where the gallery's window is before the client has said anything.
+pub const PLACE: Place = Place {
+    top_line: 0,
+    placement: 0,
+    following: false,
+    report: 0,
+    lines: LINES.len() as u64,
+};
+
 /// The palette, and a layout of one window.
 fn opening() -> Vec<ServerNotification> {
     vec![
@@ -225,7 +234,7 @@ pub fn messages() -> Vec<ServerNotification> {
         ServerNotification::ViewSnapshot(ViewSnapshot {
             view: VIEW,
             version: 1,
-            place: Place::default(),
+            place: PLACE,
             lines: (0..)
                 .zip(LINES)
                 .map(|(line, text)| LineUpdate {
@@ -277,7 +286,10 @@ pub fn grid_messages() -> Vec<ServerNotification> {
         ServerNotification::ViewSnapshot(ViewSnapshot {
             view: VIEW,
             version: 1,
-            place: Place::default(),
+            place: Place {
+                lines: GRID.len() as u64,
+                ..PLACE
+            },
             lines: (0..)
                 .zip(GRID)
                 .map(|(line, text)| LineUpdate {

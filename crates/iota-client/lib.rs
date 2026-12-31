@@ -1011,6 +1011,7 @@ mod tests {
             placement: 3,
             following: true,
             report: 0,
+            lines: 3,
         };
         let mut state = ViewState::default();
         state.apply_snapshot(ViewSnapshot {
@@ -1058,7 +1059,10 @@ mod tests {
         ServerNotification::ViewSnapshot(ViewSnapshot {
             view,
             version: 1,
-            place: Place::default(),
+            place: Place {
+                lines: 100,
+                ..Place::default()
+            },
             lines: vec![],
             cursors: vec![],
         })
@@ -1188,6 +1192,7 @@ mod tests {
                             placement: 4,
                             following: false,
                             report: 1,
+                            lines: 100,
                         },
                         truncate: None,
                         lines: vec![],
@@ -1251,6 +1256,7 @@ mod tests {
                 })),
             })
             .unwrap();
+        let count = lines.len() as u64;
         let lines = (0..).zip(lines).map(|(line, text)| LineUpdate {
             line,
             spans: vec![StyledSpan {
@@ -1269,6 +1275,7 @@ mod tests {
                         placement: 1,
                         following: true,
                         report: 0,
+                        lines: count,
                     },
                     lines: lines.collect(),
                     cursors: vec![CursorMarker {
@@ -1297,6 +1304,7 @@ mod tests {
                 placement: 1,
                 following: false,
                 report,
+                lines: 4,
             },
             truncate: None,
             lines: vec![],
@@ -1407,6 +1415,7 @@ mod tests {
                     placement: 1,
                     following: false,
                     report,
+                    lines: Self::LINES,
                 },
                 lines: lines.collect(),
                 cursors: vec![],
@@ -1494,7 +1503,7 @@ mod tests {
         let painted = |file: &UnwrappedFile| file.client.top_line(ViewId(1));
         file.wheel(30);
         file.wheel(30);
-        assert_eq!((painted(&file), file.first()), (50, 110));
+        assert_eq!((painted(&file), file.first()), (50, 99));
         file.answer();
         assert_eq!(painted(&file), 80);
         file.answer();
@@ -1506,7 +1515,6 @@ mod tests {
         let mut file = UnwrappedFile::open(24, 76);
         assert_eq!(file.wheel(3), 79);
         file.answer();
-        // The window has room below the last line, so the end is known.
         for expected in [87, 95, 99, 99] {
             assert_eq!(file.wheel(8), expected);
         }
@@ -1516,6 +1524,24 @@ mod tests {
         }
         assert_eq!(file.wheel(8), 99);
         assert_eq!(file.wheel(-3), 96);
+    }
+
+    /// A window that is full has nothing to show where the text ends, even when
+    /// its last row is the last line.
+    #[test]
+    fn turns_past_the_end_do_not_use_up_a_turn_back() {
+        for top_line in [50, 76] {
+            let mut file = UnwrappedFile::open(24, top_line);
+            for _ in 0..9 {
+                file.wheel(8);
+            }
+            assert_eq!(file.first(), 99, "from {top_line}");
+            assert_eq!(file.wheel(-3), 96, "from {top_line}");
+            for _ in 0..10 {
+                file.answer();
+                assert_eq!(file.first(), 96, "from {top_line}");
+            }
+        }
     }
 
     #[test]

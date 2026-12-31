@@ -578,7 +578,10 @@ mod tests {
         ServerNotification::ViewSnapshot(ViewSnapshot {
             view,
             version: 1,
-            place: Place::default(),
+            place: Place {
+                lines: texts.len() as u64,
+                ..Place::default()
+            },
             lines: (0..)
                 .zip(texts)
                 .map(|(line, text)| LineUpdate {
@@ -1142,7 +1145,7 @@ mod tests {
         ServerNotification::ViewDelta(ViewDelta {
             view: gallery::VIEW,
             version: 1,
-            place: Place::default(),
+            place: gallery::PLACE,
             truncate: None,
             lines,
             cursors: caret.map(cursor).into_iter().collect(),
@@ -1362,6 +1365,7 @@ mod tests {
                 placement: 1,
                 following: false,
                 report: 1,
+                ..gallery::PLACE
             },
             ..delta_of(gallery_delta(vec![], caret))
         })]);
@@ -1538,6 +1542,7 @@ mod tests {
                         placement: serial,
                         following: true,
                         report: serial,
+                        lines: lines.len() as u64,
                     };
                     moved.cursors = delta_of(caret_at((20 + serial % 9, 3))).cursors;
                     let moved = ServerNotification::ViewSnapshot(moved);

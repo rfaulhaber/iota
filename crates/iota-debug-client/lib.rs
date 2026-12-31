@@ -1099,7 +1099,10 @@ mod tests {
             ServerNotification::ViewSnapshot(ViewSnapshot {
                 view: ViewId(1),
                 version: 1,
-                place: Place::default(),
+                place: Place {
+                    lines: 2,
+                    ..Place::default()
+                },
                 lines: vec![
                     LineUpdate {
                         line: 0,
@@ -1197,6 +1200,7 @@ mod tests {
                     version: 1,
                     place: Place {
                         top_line: 6,
+                        lines: 12,
                         ..Place::default()
                     },
                     lines: (3..12).map(line).collect(),
@@ -1263,7 +1267,10 @@ mod tests {
             ServerNotification::ViewSnapshot(ViewSnapshot {
                 view: ViewId(1),
                 version: 1,
-                place: Place::default(),
+                place: Place {
+                    lines: 1,
+                    ..Place::default()
+                },
                 lines: vec![LineUpdate {
                     line: 0,
                     spans: spans("text"),

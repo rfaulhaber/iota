@@ -87,6 +87,7 @@ mod tests {
                     placement: 1,
                     following: true,
                     report: 2,
+                    lines: 9,
                 },
                 truncate: Some(3),
                 lines: vec![LineUpdate {

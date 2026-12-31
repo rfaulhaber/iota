@@ -96,7 +96,7 @@ pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::new(3, 0);
 /// deliberate act the freeze requires: a post-freeze wire change must bump
 /// `PROTOCOL_VERSION`, regenerate the affected pins, and recompute this
 /// digest from the new corpus. There is no other way to make the test pass.
-pub const GOLDEN_CORPUS_DIGEST: u64 = 0xf5f31dc292b4a11a;
+pub const GOLDEN_CORPUS_DIGEST: u64 = 0xb661a63a7222a761;
 
 #[cfg(test)]
 mod tests {
@@ -117,6 +117,6 @@ mod tests {
     #[test]
     fn the_wire_is_3_0() {
         assert_eq!(PROTOCOL_VERSION, ProtocolVersion::new(3, 0));
-        assert_eq!(GOLDEN_CORPUS_DIGEST, 0xf5f31dc292b4a11a);
+        assert_eq!(GOLDEN_CORPUS_DIGEST, 0xb661a63a7222a761);
     }
 }

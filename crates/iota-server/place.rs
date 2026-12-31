@@ -211,6 +211,7 @@ impl WindowPlace {
             placement: self.placement,
             following: self.following,
             report: self.report,
+            lines: buffer.len_lines() as u64,
         }
     }
 
@@ -386,6 +387,7 @@ mod tests {
             placement: 0,
             following: true,
             report: 0,
+            lines: 41,
         };
         assert_eq!(place.wire(w.text()), opened);
         place.caret(w.text(), caret, 7);
@@ -505,6 +507,7 @@ mod tests {
             placement: 0,
             following: true,
             report: 1,
+            lines: 41,
         };
         assert_eq!(w.wire(0), expected);
         assert_eq!(w.places[0].line_count(), 4);
@@ -615,6 +618,7 @@ mod tests {
             placement: 1,
             following: false,
             report: 0,
+            lines: 41,
         };
         assert_eq!(w.wire(0), expected);
     }
@@ -773,7 +777,11 @@ mod tests {
             w.text().insert(end, &format!("output {line}\n")).unwrap();
             w.render();
         }
-        assert_eq!(w.wire(0), before);
+        let longer = Place {
+            lines: before.lines + 500,
+            ..before
+        };
+        assert_eq!(w.wire(0), longer);
         assert_eq!(w.top(0), (12, "line 12".into()));
         // A window at the end of the same output keeps up with it.
         w.move_caret(0);

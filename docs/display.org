@@ -112,6 +112,7 @@ Ryan decided the approach, that both clients are supported equally, the timing b
       pub placement: u64,                // counts the times the server moved this window
       pub following: bool,               // the window must show the caret
       pub report: u64,                   // highest ViewportMoved serial handled
+      pub lines: u64,                    // logical lines in the whole buffer at this version
   }
   // ViewSnapshot and ViewDelta gain `place: Place`. ViewDelta loses `scroll`, which the server never fills.
 
@@ -144,7 +145,7 @@ Ryan decided the approach, that both clients are supported equally, the timing b
   #+end_src
   A (2, x) client is refused at =Hello= with =IncompatibleVersion=, as any other major is. No migration ships, because no release has carried (2, x).
 
-  /Rationale:/ =MouseEvent= changes because a row identifies a line only while every line takes one row, which wrapping ends. =ViewportMoved= and =Place= are what DV-13 to DV-15 need to tell a scroll from an edit.
+  /Rationale:/ =MouseEvent= changes because a row identifies a line only while every line takes one row, which wrapping ends. =ViewportMoved= and =Place= are what DV-13 to DV-15 need to tell a scroll from an edit. =Place.lines= is there because a client cannot tell the end of the text from the end of what it was sent, and because structs are positional: a scroll bar will need it, and it could not be added to =Place= after the 1.0 tag without another major bump.
 
 - DV-3 :: *The existing panel gate goes.* =render_view= sends panels only when =conn.negotiated.at_least(2, 1)=, and =at_least= requires the same major. At (3, 0) that test is false and every panel would vanish. Panels are part of (3, 0), so the gate and =panels_are_suppressed_for_clients_that_negotiated_2_0= are removed. =at_least= stays for the next additive change, and hints of a later minor are filtered out per connection with it.
 
@@ -197,7 +198,7 @@ Ryan decided the approach, that both clients are supported equally, the timing b
   2. Otherwise take =top_line= as the first line. Scrolled-off rows are kept, unless the placement number changed and the line is a different one, which starts at its first row. If the version changed too, an equal line number does not make it the same line, except in the answer to a wheel turn, which the server carries out by number. A render that answers a layout report with another version or placement than the report had means that the server ignored it (DV-15). The client then first goes back to the position it had before that layout, so that rows scrolled off to show the caret are not carried over to a line nobody scrolled.
   3. If =following=, scroll the least distance that shows the caret's row.
 
-  The wheel scrolls by rows. In a wrapped view it stops at the edge of the lines held until more arrive. In an unwrapped view, where every line is one row, it goes on to lines the client has not been sent. A resize lays out again and applies step 3.
+  The wheel scrolls by rows. In a wrapped view it stops at the edge of the lines held until more arrive. There the edge is either the end of the text or lines that are on their way. In an unwrapped view, where every line is one row, it goes on to lines the client has not been sent, and =Place.lines= says which is the last. Turns made before the first is answered therefore stop where the server would stop them, and a turn back counts from there. A resize lays out again and applies step 3.
 
 - DV-15 :: *The client reports where it is, and the server knows when a report is out of date.* A wheel turn is always reported, with =by_user= set, even when the first line is the same, because it ends the following. In a wrapped view the client also reports after a layout, when no report is unanswered and the first line or the line count differs from the last one known to both sides.
 
