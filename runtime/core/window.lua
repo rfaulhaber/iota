@@ -967,7 +967,7 @@ function iota.buffer.resolve(what)
     if e then return e.buffer end
     return nil, "no buffer " .. tostring(what)
   end
-  local index = tonumber(what:match("^%d+$") or "")
+  local index = tonumber(what:match("^%s*(%d+)%s*$") or "")
   local hits = named(entries, what)
   local indexed = index and entries[index]
   if indexed and not (#hits == 1 and hits[1]:id() == indexed.buffer:id()) then
@@ -1108,8 +1108,14 @@ iota.command.define("kill-buffer", function(ctx, what, bang)
     buf = tree_for(ctx).focus.view:buffer()
   else
     buf, err = iota.buffer.resolve(what)
-    -- `git !` is also what a buffer of that name is called.
-    if buf and bang == "!" and #named(iota.buffer.list(), what .. " !") > 0 then
+    -- `git !` is also what a buffer of that name is called. If that is the
+    -- one found, all of the text is its name, and none of it asks to discard
+    -- changes.
+    local whole = buf and bang == "!" and type(what) == "string"
+      and named(iota.buffer.list(), what .. " !") or {}
+    if #whole == 1 and whole[1]:id() == buf:id() then
+      bang = nil
+    elseif #whole > 0 then
       buf, err = ambiguous(what)
     end
     if not buf then iota.message(err); return end

@@ -628,6 +628,64 @@ async fn a_kill_that_reads_two_ways_closes_nothing() {
     }
 }
 
+/// The bang of vim's `:bd!` is on the command, so none of it is in the name.
+#[tokio::test]
+async fn a_bang_on_the_command_leaves_nothing_to_guess() {
+    for command in ["bd!", "bdelete!"] {
+        let (rt, mut d, mut r, v) = setup();
+        open_named(&rt, &["git", "git !"]);
+        let (messages, _) = run_typed(&rt, &mut d, &mut r, v, &format!("{command} git"));
+        assert_eq!(messages, NOTHING_SAID, "{command}");
+        assert_eq!(open_texts(&rt), ["git !#1"], "{command}");
+        let (messages, _) = run_typed(&rt, &mut d, &mut r, v, &format!("{command} git !"));
+        assert_eq!(messages, NOTHING_SAID, "{command}");
+        assert_eq!(open_texts(&rt), [""; 0], "{command}");
+    }
+}
+
+/// When the only buffer a line can mean is called all of it, the bang is part
+/// of the name, and discarding its changes takes one more.
+#[tokio::test]
+async fn a_name_that_ends_in_the_bang_closes_its_only_buffer() {
+    let (rt, mut d, mut r, v) = setup();
+    open_named(&rt, &["git !", "notes"]);
+    let (messages, _) = run_typed(&rt, &mut d, &mut r, v, "kill-buffer git !");
+    assert_eq!(
+        messages,
+        ["E89: No write since last change for buffer git !"]
+    );
+    let (messages, _) = run_typed(&rt, &mut d, &mut r, v, "kill-buffer git ! !");
+    assert_eq!(messages, NOTHING_SAID);
+    assert_eq!(open_texts(&rt), ["notes#1"]);
+}
+
+#[tokio::test]
+async fn a_script_kills_the_buffer_it_holds() {
+    let (rt, mut d, mut r, v) = setup();
+    open_named(&rt, &["git", "git !"]);
+    rt.exec(
+        r#"local held
+           for _, buf in ipairs(iota.buffers()) do if buf:name() == "git" then held = buf end end
+           iota.command.define("kill-held", function(ctx)
+             iota.command.run(ctx, "kill-buffer", { held, "!" })
+           end)"#,
+    )
+    .unwrap();
+    cmd(&mut r, &rt, &mut d, v, "kill-held", &[]);
+    assert_eq!(open_texts(&rt), ["git !#1"]);
+}
+
+/// A prompt hands over what was typed, blanks and all.
+#[tokio::test]
+async fn blanks_around_an_index_do_not_matter() {
+    let (rt, _d, _r, _v) = setup();
+    open_named(&rt, &["first", "second"]);
+    let found: String = rt
+        .eval(r#"return iota.buffer.resolve(" 2 "):name()"#)
+        .unwrap();
+    assert_eq!(found, "first");
+}
+
 /// A file keeps being found by its path, whole or in part, once it has a name.
 #[tokio::test]
 async fn a_named_file_is_found_by_its_path_too() {

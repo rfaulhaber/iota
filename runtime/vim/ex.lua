@@ -386,10 +386,14 @@ iota.command.define("bp", function(ctx) iota.command.run(ctx, "buffer-prev", {})
 iota.command.define("bN", function(ctx) iota.command.run(ctx, "buffer-prev", {}) end, { desc = "Show the previous buffer" })
 iota.command.define("bd", function(ctx) iota.command.run(ctx, "kill-buffer", ctx.args) end,
   { desc = "Close a buffer by number or name", params = kill_params })
--- The bang follows the name it applies to; alone it means the focused buffer.
+-- The bang alone means the focused buffer. A name is looked up here, since
+-- after it `kill-buffer` could take the bang for the name's end.
 local function kill_discarding(ctx)
   local name = ctx.args and ctx.args[1]
-  iota.command.run(ctx, "kill-buffer", name and { name, "!" } or { "!" })
+  if not name then return iota.command.run(ctx, "kill-buffer", { "!" }) end
+  local buf, err = iota.buffer.resolve(name)
+  if not buf then iota.message(err); return end
+  iota.command.run(ctx, "kill-buffer", { buf, "!" })
 end
 iota.command.define("bd!", kill_discarding,
   { desc = "Close a buffer by number or name, discarding changes", params = { buffer_param } })
