@@ -144,13 +144,14 @@ function iota.completion.__meta_count()
 end
 
 -- Stamp each candidate with its source for the engine's rank chain:
--- the source's registration priority breaks score ties, and its name is kept
--- for messages.
+-- the source's registration priority breaks score ties. Its name says whose
+-- candidates a later batch of the source replaces, so it is never the
+-- candidate's to choose.
 local function stamped(spec, candidates)
   local out = {}
   for _, c in ipairs(candidates) do
     if type(c) == "string" then c = { label = c } end
-    c.source = c.source or spec.name
+    c.source = spec.name
     c.priority = c.priority or spec.priority
     out[#out + 1] = c
   end
@@ -778,6 +779,11 @@ iota.completion.register({
 -- `~/` expands. Dot-files are hidden unless `completion.path_hidden` is set
 -- or the basename being typed already starts with a dot.
 --
+-- In a buffer nothing marks where a path starts, so there are a few readings
+-- of the text before point, tried in turn until one names a directory that
+-- exists (`path_readings`). When none does the text was no path (`and/or`), and
+-- nothing is reported.
+--
 -- The separator class, the token/dirname patterns, and the trigger set are
 -- derived once at load from `package.config` (whose first character is the
 -- host's directory separator), because a Windows path token has backslash
@@ -786,27 +792,69 @@ iota.completion.register({
 -- not treat it as a separator.
 local path_is_windows = package.config:sub(1, 1) == "\\"
 local path_sep_class = path_is_windows and "[/\\]" or "/"
-local path_token_pattern = path_is_windows and "[%w%._%-~/\\:]+$" or "[%w%._%-~/]+$"
+local path_ascii_class = path_is_windows and "%w%._%-~/\\:" or "%w%._%-~/"
+local path_ascii_pattern = "[" .. path_ascii_class .. "]+$"
+local path_run_pattern = "[ \128-\255" .. path_ascii_class .. "]+$"
 local path_dirname_pattern = "^(.*" .. path_sep_class .. ")"
 local path_trigger_chars = path_is_windows and { "/", "\\" } or { "/" }
 
--- The listing itself, shared with the argument source below (a `path`
--- parameter completes through this same parking function).
-local function path_complete(ctx)
-    local token = (ctx.text or ""):match(path_token_pattern)
-    if token == nil then return nil end
-    if not (token:find(path_sep_class) or token:match("^~")) then return nil end
-    local dirname = token:match(path_dirname_pattern) or ""
-    if dirname == "" then return nil end
-    local basename = token:sub(#dirname + 1)
-    local dir = dirname
-    if dir:match("^~" .. path_sep_class) then
-      local home = os.getenv("HOME")
-      if home == nil and path_is_windows then home = os.getenv("USERPROFILE") end
-      if home then dir = home .. dir:sub(2) end
+local function path_shaped(word)
+  return word:find(path_sep_class) ~= nil or word:sub(1, 1) == "~"
+end
+
+-- How many words of the line `path_readings` starts a path at. Each costs a
+-- listing.
+local PATH_STARTS = 4
+
+-- What the path ending `text` may be, the longest first: from an earlier word
+-- that looks like the start of a path (`/home/me/My Docs/`), then the last word
+-- alone, then the ASCII end of that word, for a path straight after other
+-- text (`“/usr/`). A file name with a space in it is not looked for, since the
+-- words after any path in prose would count as one.
+local function path_readings(text)
+  local run = text:match(path_run_pattern)
+  if run == nil then return {} end
+  local starts = {}
+  for at, word in run:gmatch("()([^ ]+)") do
+    if path_shaped(word) then starts[#starts + 1] = at end
+  end
+  local last = run:match("[^ ]*$")
+  if not path_shaped(last) then return {} end
+  local readings = {}
+  for i = math.max(1, #starts - PATH_STARTS + 1), #starts do
+    readings[#readings + 1] = run:sub(starts[i])
+  end
+  local ascii = last:match(path_ascii_pattern)
+  if ascii and ascii ~= last and path_shaped(ascii) then readings[#readings + 1] = ascii end
+  return readings
+end
+
+-- `path` split after its last separator, and the directory to list for it.
+local function split_path(path)
+  local dirname = path:match(path_dirname_pattern)
+  if dirname == nil then return nil end
+  local dir = dirname
+  if dir:match("^~" .. path_sep_class) then
+    local home = os.getenv("HOME")
+    if home == nil and path_is_windows then home = os.getenv("USERPROFILE") end
+    if home then dir = home .. dir:sub(2) end
+  end
+  return dirname, path:sub(#dirname + 1), dir
+end
+
+-- The entries of the first of `readings` that names a directory, shared with
+-- the argument source below (a `path` parameter completes through this same
+-- parking function). nil, err is the error of the last one.
+local function path_complete(ctx, readings)
+    local dirname, basename, dir, entries, err
+    for _, reading in ipairs(readings) do
+      dirname, basename, dir = split_path(reading)
+      if dirname then
+        entries, err = iota.io.list_dir(dir)
+        if entries then break end
+      end
     end
-    local entries, err = iota.io.list_dir(dir)
-    if entries == nil then return nil, err end
+    if entries == nil then return nil, err, dir end
     local scope = ctx.buffer and { buffer = ctx.buffer } or nil
     local show_hidden = iota.settings.get("completion.path_hidden", scope)
       or basename:sub(1, 1) == "."
@@ -840,7 +888,9 @@ iota.completion.register({
     -- Inside a parameter prompt the argument source supplies the candidates
     -- (docs/commands.org).
     if ctx.param then return nil end
-    return path_complete(ctx)
+    local out, err, dir = path_complete(ctx, ctx.path and { ctx.path } or path_readings(ctx.text or ""))
+    if err and iota.io.canonical(dir) == nil then return nil end
+    return out, err
   end,
 })
 
@@ -919,10 +969,11 @@ iota.completion.register({
       return param.choices
     elseif t == "path" then
       local text = ctx.text or ""
-      if not (text:find(path_sep_class) or text:match("^~")) then
+      if not path_shaped(text) then
         text = "." .. (path_is_windows and "\\" or "/") .. text
       end
-      return path_complete(setmetatable({ text = text }, { __index = ctx }))
+      local out, err = path_complete(ctx, { text })
+      return out, err
     end
     return nil
   end,

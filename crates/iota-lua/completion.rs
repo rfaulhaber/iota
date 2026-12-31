@@ -3431,6 +3431,188 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_requery_replaces_candidates_that_name_a_source() {
+        let mut e = Cua::new();
+        e.rt.exec(
+            r#"iota.completion.register{ name = "mine", complete = function()
+                 return { incomplete = true,
+                          { label = "hello_own", source = "elsewhere" },
+                          { label = "hello_plain" } }
+               end }"#,
+        )
+        .unwrap();
+        e.type_str("he");
+        e.press("C-n");
+        assert_eq!(e.rows(), ["hello_own", "hello_plain"], "control");
+        e.press("l");
+        e.press("l");
+        assert_eq!(
+            e.rows(),
+            ["hello_own", "hello_plain"],
+            "after two re-queries"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn path_source_reads_a_non_ascii_directory() {
+        let (_dir, root) = temp_root();
+        fs_err::create_dir(format!("{root}/plain")).unwrap();
+        fs_err::write(format!("{root}/plain/filling.txt"), "").unwrap();
+        fs_err::create_dir(format!("{root}/café")).unwrap();
+        fs_err::write(format!("{root}/café/filling.txt"), "").unwrap();
+
+        let mut ok = Cua::new();
+        ok.type_str(&format!("{root}/plain/fil"));
+        ok.press("C-n");
+        assert_eq!(ok.rows(), ["filling.txt file"], "control");
+
+        let mut bare = Cua::new();
+        bare.type_str(&format!("{root}/café/"));
+        bare.press("C-n");
+        let listed = bare.rows();
+
+        let mut e = Cua::new();
+        e.type_str(&format!("{root}/café/fil"));
+        e.press("C-n");
+        assert_eq!(
+            e.rows(),
+            ["filling.txt file"],
+            "messages {:?}; with nothing typed after the slash the menu listed {listed:?}",
+            e.messages()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn path_source_reads_a_directory_with_a_space() {
+        let (_dir, root) = temp_root();
+        fs_err::create_dir(format!("{root}/My Docs")).unwrap();
+        fs_err::write(format!("{root}/My Docs/filling.txt"), "").unwrap();
+        let mut e = Cua::new();
+        e.type_str(&format!("{root}/My Docs/fil"));
+        e.press("C-n");
+        let messages = e.messages();
+        assert_eq!(e.rows(), ["filling.txt file"], "messages {messages:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_slash_in_prose_is_no_path_error() {
+        let mut e = Cua::new();
+        e.type_str("this and/");
+        let before = e.messages();
+        e.press("C-n");
+        let after = e.messages();
+        assert!(
+            !after.iter().any(|m| m.contains("completion: path")),
+            "before the trigger {before:?}, after it {after:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_slash_in_prose_is_no_path_error_with_auto_on() {
+        let mut e = Cua::new();
+        e.rt.exec("iota.settings.set('completion.auto', true)")
+            .unwrap();
+        e.type_str("this and");
+        e.messages();
+        e.press("/");
+        let slash = e.messages();
+        e.type_str("or so");
+        let rest = e.messages();
+        assert!(
+            !slash
+                .iter()
+                .chain(&rest)
+                .any(|m| m.contains("completion: path")),
+            "on '/': {slash:?}; while typing on: {rest:?}"
+        );
+    }
+
+    /// Text right before a path is no part of it, unless the two together name
+    /// a directory.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn path_source_starts_after_text_that_is_no_path() {
+        let (_dir, root) = temp_root();
+        fs_err::write(format!("{root}/filling.txt"), "").unwrap();
+        for lead in ["“", "見て", "either/or ", "a/b c/d e/f g/h i/j ", "(", "see "] {
+            let mut e = Cua::new();
+            e.type_str(&format!("{lead}{root}/fil"));
+            e.press("C-n");
+            assert_eq!(e.rows(), ["filling.txt file"], "{lead:?}");
+        }
+    }
+
+    impl Cua {
+        /// Type at a prompt, whose command stays parked, and give the listing
+        /// time to land.
+        fn complete_at_prompt(&mut self, text: &str) {
+            let keys = text.chars().map(String::from).chain(["<tab>".to_owned()]);
+            for key in keys {
+                let text = (key != "<tab>").then_some(key.as_str());
+                self.r
+                    .feed_key(
+                        self.rt.lua(),
+                        &mut self.d,
+                        crate::test_support::TEST_CLIENT,
+                        self.v,
+                        &key,
+                        text,
+                    )
+                    .unwrap();
+            }
+            for _ in 0..200 {
+                self.d.drain_spawns(self.rt.lua());
+                self.d
+                    .pump_blocking(self.rt.lua(), Duration::from_millis(5))
+                    .unwrap();
+                if !self.rows().is_empty() {
+                    return;
+                }
+            }
+        }
+
+        fn line(&self) -> String {
+            self.rt
+                .lua()
+                .load("return iota.commandline.line(view)")
+                .eval()
+                .unwrap()
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_path_prompt_reads_the_whole_line_as_one_path() {
+        let (_dir, root) = temp_root();
+        for sub in ["café", "My Docs"] {
+            fs_err::create_dir(format!("{root}/{sub}")).unwrap();
+            fs_err::write(format!("{root}/{sub}/my filling.txt"), "").unwrap();
+            for typed in ["my fil", "fil"] {
+                let mut e = Cua::new();
+                e.press("C-o");
+                e.complete_at_prompt(&format!("{root}/{sub}/{typed}"));
+                assert_eq!(e.rows(), ["my filling.txt file"], "{sub} {typed}");
+                e.press("<tab>");
+                e.press("<cr>");
+                assert_eq!(e.line(), format!("{root}/{sub}/my filling.txt"));
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_command_that_takes_a_path_completes_it_with_its_spaces() {
+        let (_dir, root) = temp_root();
+        fs_err::create_dir(format!("{root}/My Docs")).unwrap();
+        fs_err::write(format!("{root}/My Docs/my filling.txt"), "").unwrap();
+        let mut e = Cua::new();
+        e.rt.exec("iota.commandline.enter({ view = view, client = 0 })")
+            .unwrap();
+        e.complete_at_prompt(&format!("edit {root}/My Docs/my fil"));
+        assert_eq!(e.rows(), ["my filling.txt file"]);
+        e.press("<tab>");
+        e.press("<cr>");
+        assert_eq!(e.line(), format!("edit {root}/My Docs/my filling.txt"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn deleting_past_the_prefix_start_closes_the_menu() {
         let mut e = Cua::new();
         e.type_str("hello help");
