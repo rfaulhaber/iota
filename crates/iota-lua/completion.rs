@@ -26,6 +26,7 @@ use iota_core::completion::{
 };
 use iota_core::editor::Editor;
 use iota_core::mark::{Bias, MarkId};
+use iota_core::unit::TextUnit;
 use iota_core::view::ViewId;
 use mlua::{Function, Lua, Table, UserDataRef};
 
@@ -66,6 +67,11 @@ enum SessionSite {
         /// Prefix start. Left gravity: text typed at an empty prefix
         /// lands after the mark, growing the prefix.
         anchor: MarkId,
+        /// The character before the prefix start, or `None` at the start of
+        /// the buffer. A deletion that reaches behind the prefix takes this
+        /// mark and the anchor to one offset. The anchor alone cannot tell it
+        /// from a deletion further up, since both move it back.
+        behind: Option<MarkId>,
     },
     CommandLine,
 }
@@ -302,7 +308,7 @@ pub fn panel(lua: &Lua, view: ViewId) -> Option<PanelData> {
         return None;
     }
     let anchor = match session.site {
-        SessionSite::Buffer { buffer, anchor } => {
+        SessionSite::Buffer { buffer, anchor, .. } => {
             let editor = lua.app_data_ref::<Editor>()?;
             let buffer = editor.buffer(buffer)?;
             let offset = buffer.mark_offset(anchor)?;
@@ -389,7 +395,11 @@ struct SessionProbe {
 /// sweep only checks that the view still exists in the state the session
 /// opened in — prefix movement is Lua-driven (`__update_query`).
 enum ProbeSite {
-    Buffer { buffer: BufferId, anchor: MarkId },
+    Buffer {
+        buffer: BufferId,
+        anchor: MarkId,
+        behind: Option<MarkId>,
+    },
     CommandLine,
 }
 
@@ -401,11 +411,10 @@ enum ProbeSite {
 ///
 /// A session dies when its view is gone or the view's editing state
 /// changed. A buffer session also dies when the view shows another buffer,
-/// its anchor mark vanished, the caret is before the anchor or on another
-/// line, or the anchor..head text holds a non-word character or is longer
-/// than `PREFIX_SCAN_MAX` bytes. Deleting back past the prefix start does
-/// not close it: the anchor moves back with the caret, which leaves an empty
-/// prefix. Otherwise a changed prefix re-filters and resets the selection.
+/// its anchor mark vanished, a deletion reached behind the prefix start, the
+/// caret is before the anchor or on another line, or the anchor..head text
+/// holds a non-word character or is longer than `PREFIX_SCAN_MAX` bytes.
+/// Otherwise a changed prefix re-filters and resets the selection.
 pub fn sweep(lua: &Lua, acting: Option<ViewId>) {
     let (probes, auto_enabled) = {
         let Some(state) = lua.app_data_ref::<CompletionState>() else {
@@ -420,7 +429,15 @@ pub fn sweep(lua: &Lua, acting: Option<ViewId>) {
             .map(|(&view, s)| SessionProbe {
                 view,
                 site: match s.site {
-                    SessionSite::Buffer { buffer, anchor } => ProbeSite::Buffer { buffer, anchor },
+                    SessionSite::Buffer {
+                        buffer,
+                        anchor,
+                        behind,
+                    } => ProbeSite::Buffer {
+                        buffer,
+                        anchor,
+                        behind,
+                    },
                     SessionSite::CommandLine => ProbeSite::CommandLine,
                 },
                 last_prefix: s.last_prefix.clone(),
@@ -439,10 +456,13 @@ pub fn sweep(lua: &Lua, acting: Option<ViewId>) {
             for probe in probes {
                 let verdict = session_verdict(&editor, &probe);
                 if matches!(verdict, Verdict::Close)
-                    && let ProbeSite::Buffer { buffer, anchor } = probe.site
-                    && let Some(buffer) = editor.buffer_mut(buffer)
+                    && let ProbeSite::Buffer {
+                        buffer,
+                        anchor,
+                        behind,
+                    } = probe.site
                 {
-                    buffer.remove_mark(anchor);
+                    free_marks(&mut editor, buffer, anchor, behind);
                 }
                 verdicts.push((probe.view, verdict));
             }
@@ -574,6 +594,7 @@ fn session_verdict(editor: &Editor, probe: &SessionProbe) -> Verdict {
     let ProbeSite::Buffer {
         buffer: buffer_id,
         anchor,
+        behind,
     } = probe.site
     else {
         return Verdict::Unchanged;
@@ -588,6 +609,9 @@ fn session_verdict(editor: &Editor, probe: &SessionProbe) -> Verdict {
     let Some(anchor_offset) = buffer.mark_offset(anchor) else {
         return Verdict::Close;
     };
+    if behind.is_some_and(|mark| buffer.mark_offset(mark) == Some(anchor_offset)) {
+        return Verdict::Close;
+    }
     let Some(head) = view.primary().head_offset(buffer) else {
         return Verdict::Close;
     };
@@ -633,24 +657,37 @@ fn refilter(session: &mut Session, prefix: &str) {
 
 // ── Session operations (the Lua-facing privates) ─────────────────────
 
-/// Free a replaced session's buffer-site anchor (a commandline session
-/// holds no mark).
-fn free_anchor(editor: &mut Editor, old: &Session) {
-    if let SessionSite::Buffer { buffer, anchor } = old.site
-        && let Some(buffer) = editor.buffer_mut(buffer)
-    {
+/// Free the marks of a buffer site.
+fn free_marks(editor: &mut Editor, buffer: BufferId, anchor: MarkId, behind: Option<MarkId>) {
+    if let Some(buffer) = editor.buffer_mut(buffer) {
         buffer.remove_mark(anchor);
+        if let Some(behind) = behind {
+            buffer.remove_mark(behind);
+        }
     }
 }
 
-/// Mint a buffer-site anchor, reading the prefix and the view's editing
+/// Free a replaced session's buffer-site marks (a commandline session
+/// holds none).
+fn free_anchor(editor: &mut Editor, old: &Session) {
+    if let SessionSite::Buffer {
+        buffer,
+        anchor,
+        behind,
+    } = old.site
+    {
+        free_marks(editor, buffer, anchor, behind);
+    }
+}
+
+/// Mint a buffer site, reading the prefix and the view's editing
 /// state under the same borrow. `None` on any failure (dead view, offset
 /// past the head, out-of-bounds anchor).
 fn mint(
     editor: &mut Editor,
     view_id: ViewId,
     anchor_offset: usize,
-) -> Option<(BufferId, MarkId, String, String)> {
+) -> Option<(SessionSite, String, String)> {
     let view = editor.view(view_id)?;
     let buffer_id = view.buffer_id();
     let state_name = view.state().to_owned();
@@ -663,8 +700,15 @@ fn mint(
     }
     let buffer = editor.buffer_mut(buffer_id)?;
     let prefix = buffer.slice(anchor_offset, head).ok()?;
+    let before = buffer.prev_boundary(anchor_offset, TextUnit::Char);
     let anchor = buffer.create_mark(anchor_offset, Bias::Before).ok()?;
-    Some((buffer_id, anchor, prefix, state_name))
+    let behind = before.and_then(|at| buffer.create_mark(at, Bias::Before).ok());
+    let site = SessionSite::Buffer {
+        buffer: buffer_id,
+        anchor,
+        behind,
+    };
+    Some((site, prefix, state_name))
 }
 
 /// Panel geometry as `__open` received it (from the `completion.max_*`
@@ -782,10 +826,7 @@ fn open(
                 free_anchor(&mut editor, old);
             }
             match target {
-                OpenTarget::Buffer { anchor_offset } => mint(&mut editor, view_id, anchor_offset)
-                    .map(|(buffer, anchor, prefix, state_name)| {
-                        (SessionSite::Buffer { buffer, anchor }, prefix, state_name)
-                    }),
+                OpenTarget::Buffer { anchor_offset } => mint(&mut editor, view_id, anchor_offset),
                 OpenTarget::CommandLine { prefix } => editor
                     .view(view_id)
                     .map(|view| (SessionSite::CommandLine, prefix, view.state().to_owned())),
@@ -1387,7 +1428,7 @@ pub fn register_bindings(lua: &Lua) -> mlua::Result<()> {
                     return Ok(mlua::Value::Nil);
                 };
                 let site = match session.site {
-                    SessionSite::Buffer { buffer, anchor } => Some((buffer, anchor)),
+                    SessionSite::Buffer { buffer, anchor, .. } => Some((buffer, anchor)),
                     SessionSite::CommandLine => None,
                 };
                 (candidate.clone(), site, session.last_prefix.clone())
@@ -2986,8 +3027,8 @@ mod tests {
         forget_view(runtime.lua(), view);
         assert_eq!(meta_count(&runtime), 0);
         assert!(!has_view_state(runtime.lua(), view));
-        // The view released its own cursors; the session anchor is the one
-        // mark `close_view` does not know about, so it is freed here.
+        // The view released its own cursors; the session's marks are the ones
+        // `close_view` does not know about, so they are freed here.
         assert_eq!(mark_count(&runtime, id), 0);
     }
 
@@ -3052,6 +3093,16 @@ mod tests {
         assert_eq!(meta_count(&runtime), 0);
     }
 
+    /// How many marks the session of `view` holds.
+    fn session_marks(runtime: &LuaRuntime, view: ViewId) -> usize {
+        with_state(runtime.lua(), |state| {
+            match state.sessions.get(&view).map(|s| &s.site) {
+                Some(SessionSite::Buffer { behind, .. }) => 1 + usize::from(behind.is_some()),
+                _ => 0,
+            }
+        })
+    }
+
     fn xorshift(state: &mut u64) -> u64 {
         *state ^= *state << 13;
         *state ^= *state >> 7;
@@ -3064,8 +3115,8 @@ mod tests {
     /// straggler's late batch (`__install` against a possibly-dead generation)
     /// never leave a live mark, a panel, or a session behind its own
     /// bookkeeping. The post-segment sweep runs after every op, as the server
-    /// would; the invariant is exactly one anchor mark per live buffer session
-    /// and none otherwise.
+    /// would; the invariant is exactly the marks of the live buffer session,
+    /// if there is one.
     #[tokio::test]
     async fn random_interleavings_leave_no_session_residue() {
         // The second seed text is deliberately multibyte: a random walk
@@ -3123,7 +3174,7 @@ mod tests {
                 let active = is_active(runtime.lua(), view);
                 assert_eq!(
                     mark_count(&runtime, id),
-                    baseline + usize::from(active),
+                    baseline + session_marks(&runtime, view),
                     "seed {seed:#x} step {step}: mark residue"
                 );
                 if !active {
@@ -3298,5 +3349,201 @@ mod tests {
                 p50(&mut unbounded_ns),
             );
         }
+    }
+
+    /// A cua runtime driven key by key, with the sweep and the wake cycle
+    /// run after each key as the server runs them after each input segment.
+    struct Cua {
+        rt: LuaRuntime,
+        d: Dispatcher,
+        r: crate::keymap::InputRouter,
+        v: ViewId,
+    }
+
+    impl Cua {
+        fn new() -> Self {
+            let (rt, d, r, v) = crate::test_support::setup_cua();
+            crate::io_effects::install(rt.lua()).unwrap();
+            rt.lua().globals().set("view", ViewHandle::new(v)).unwrap();
+            sweep(rt.lua(), Some(v));
+            Self { rt, d, r, v }
+        }
+
+        fn press(&mut self, token: &str) {
+            let text = (token.chars().count() == 1).then_some(token);
+            self.r
+                .feed_key(
+                    self.rt.lua(),
+                    &mut self.d,
+                    crate::test_support::TEST_CLIENT,
+                    self.v,
+                    token,
+                    text,
+                )
+                .unwrap();
+            sweep(self.rt.lua(), Some(self.v));
+            self.d.drain_spawns(self.rt.lua());
+            for _ in 0..400 {
+                if self.d.parked_count() == 0 {
+                    break;
+                }
+                let _ = self
+                    .d
+                    .pump_blocking(self.rt.lua(), Duration::from_millis(5))
+                    .unwrap();
+            }
+            sweep(self.rt.lua(), Some(self.v));
+        }
+
+        fn type_str(&mut self, s: &str) {
+            for c in s.chars() {
+                self.press(&c.to_string());
+            }
+        }
+
+        fn rows(&self) -> Vec<String> {
+            panel_labels(self.rt.lua(), self.v)
+        }
+
+        fn active(&self) -> bool {
+            is_active(self.rt.lua(), self.v)
+        }
+
+        fn text(&self) -> String {
+            crate::test_support::view_text(&self.rt, self.v)
+        }
+
+        fn messages(&self) -> Vec<String> {
+            crate::test_support::ui_effects(&self.rt)
+                .into_iter()
+                .filter_map(|e| match e {
+                    ui::UiEffect::Message(s) | ui::UiEffect::Status(s) => Some(s),
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    fn temp_root() -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap().to_owned();
+        (dir, root)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn deleting_past_the_prefix_start_closes_the_menu() {
+        let mut e = Cua::new();
+        e.type_str("hello help");
+        e.press("<cr>");
+        e.type_str("x he");
+        e.press("C-n");
+        assert!(e.active(), "control: the menu opened");
+        assert_eq!(e.rows(), ["hello", "help"], "control");
+        e.press("<bs>");
+        e.press("<bs>");
+        assert!(e.active(), "control: deleted to exactly the prefix start");
+        e.press("<bs>");
+        assert_eq!(e.text(), "hello help\nx");
+        let after_one = (e.active(), e.rows());
+        e.press("<bs>");
+        e.press("<bs>");
+        let after_line = (e.active(), e.rows(), e.text());
+        assert!(
+            !after_one.0,
+            "menu still open one char past the prefix: rows {:?}; after deleting the whole second line: {after_line:?}",
+            after_one.1
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn deleting_past_the_prefix_start_closes_an_automatic_menu() {
+        let mut e = Cua::new();
+        e.rt.exec("iota.settings.set('completion.auto', true)")
+            .unwrap();
+        e.type_str("hello help");
+        e.press("<cr>");
+        e.type_str("x he");
+        assert!(e.active(), "control: the menu opened by itself");
+        for _ in 0..3 {
+            e.press("<bs>");
+        }
+        assert_eq!(e.text(), "hello help\nx");
+        assert!(!e.active(), "auto menu still open: rows {:?}", e.rows());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn accepting_after_deleting_past_a_dot_keeps_the_directory() {
+        let (_dir, root) = temp_root();
+        fs_err::write(format!("{root}/.gitignore"), "").unwrap();
+        let mut e = Cua::new();
+        e.type_str(&format!("{root}/.gi"));
+        e.press("C-n");
+        assert_eq!(e.rows(), [".gitignore file"], "control: {:?}", e.messages());
+        for _ in 0..3 {
+            e.press("<bs>");
+        }
+        assert_eq!(e.text(), format!("{root}/"), "control");
+        e.press("C-n");
+        e.press("<cr>");
+        assert!(
+            e.text().starts_with(&format!("{root}/")),
+            "accept destroyed the path separator: {:?} (root {root:?})",
+            e.text()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn accepting_after_deleting_past_a_hyphen_keeps_the_directory() {
+        let (_dir, root) = temp_root();
+        fs_err::write(format!("{root}/multiple-cursor.org"), "").unwrap();
+        let mut e = Cua::new();
+        e.type_str(&format!("{root}/multiple-cur"));
+        e.press("C-n");
+        assert_eq!(
+            e.rows(),
+            ["multiple-cursor.org file"],
+            "control: {:?}",
+            e.messages()
+        );
+        // "cur" and the hyphen: one past the prefix start.
+        for _ in 0..4 {
+            e.press("<bs>");
+        }
+        assert_eq!(e.text(), format!("{root}/multiple"), "control");
+        e.press("C-n");
+        e.press("<cr>");
+        assert!(
+            e.text().starts_with(&format!("{root}/")),
+            "accept destroyed the path separator: {:?} (root {root:?})",
+            e.text()
+        );
+    }
+
+    /// Deletions that do not reach behind the prefix leave the menu open,
+    /// whether they are further up or the prefix begins the buffer.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_deletion_elsewhere_leaves_the_menu_open() {
+        let mut e = Cua::new();
+        e.type_str("hello help");
+        e.press("<cr>");
+        e.type_str("x he");
+        e.press("C-n");
+        assert!(e.active(), "control: the menu opened");
+        // Up to the space, which stays: it is the character before the prefix.
+        e.rt.exec("view:buffer():delete(6, 12)").unwrap();
+        sweep(e.rt.lua(), Some(e.v));
+        assert_eq!(e.text(), "hello  he");
+        assert!(e.active(), "a deletion before the prefix");
+
+        let mut e = Cua::new();
+        e.type_str(" hello");
+        e.press("C-<home>");
+        e.type_str("he");
+        e.press("C-n");
+        assert!(e.active(), "control: the menu opened");
+        e.press("<bs>");
+        e.press("<bs>");
+        assert_eq!(e.text(), " hello");
+        assert!(e.active(), "nothing lies behind the start of the buffer");
     }
 }
