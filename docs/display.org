@@ -3,7 +3,7 @@
 #+STARTUP: overview logdone
 
 #+begin_quote
-Drafted 2026-12-30 against =d7e206f= on =review-2026-12-30=, the branch that carries the pre-1.0 review fixes. This document assumes every fix in that review has landed. It owns what the server may ask a client to draw and what each client owes in return. It expands =DESIGN.org= §6.3 and supersedes the parts of =docs/documentation_and_polish.org= DP-16 and DP-17 that defer soft wrap. The Lua toolkit for building interactive screens is a separate design on top of this one.
+Drafted 2026-12-30 and rebased onto =765a3ab=, which carries every fix of the pre-1.0 review. It owns what the server may ask a client to draw and what each client owes in return. It expands =DESIGN.org= §6.3 and supersedes the parts of =docs/documentation_and_polish.org= DP-16 and DP-17 that defer soft wrap. The Lua toolkit for building interactive screens is a separate design on top of this one.
 #+end_quote
 
 * 1. Intent
@@ -41,7 +41,7 @@ What exists at the baseline:
 - A span's background stops where its text stops.
 - Neither client wraps. Both treat screen row =n= as line =top_line + n=, and a click is sent as a row, which the server adds to =top_line= (=runtime/core/window.lua=, =mouse_click=).
 - A buffer without a path is labeled =[scratch]= in a window's status row and =[No Name]= in Lua.
-- A view's scroll position is a byte offset, and its height is one number shared by every client that mirrors it. Review fix B7 makes the position a mark.
+- A view's scroll position is an anchor in the buffer (=crates/iota-core/anchor.rs=), so an edit elsewhere does not scroll it. The position and the view's height are shared by every client that mirrors the view.
 - View overlays are dropped when the buffer's text changes. Diagnostics are stored as marks and survive edits (=crates/iota-lua/diagnostics.rs=).
 - On the wire, structs encode by position and enums by name (=crates/iota-protocol/codec.rs=). Adding a struct field breaks older clients. Adding an enum arm does not, provided the server withholds it from clients that negotiated an earlier minor version.
 
@@ -175,9 +175,9 @@ Ryan decided the approach, that both clients are supported equally, the timing b
 - DV-12 :: *A left click on a panel row is reported and the panel's owner decides what it does.* =serial= is the view's merged panel epoch. The server ignores a click whose =serial= is not the current one, so a click never lands on a row that has since been replaced. Clicking a completion row accepts that candidate. Clicking a code action runs it. =iota.panel.show= gains =on_click(ctx, row, col)=; without it a click does nothing. =col= counts characters in the row's text, so a key hint laid out in columns can tell them apart; a click past the text gives the text's length. This version sends and acts on an unmodified left press only. The button and modifiers are on the wire so that others can follow. =row= is the 0-based index into the =rows= the producer passed, the same numbering as =selected=. The wire's =row= counts the rows on screen, and the engine adds the offset of the page it is showing (=page()= in =crates/iota-lua/panel.rs= discards that offset today, so it has to be kept). A click or wheel turn over a panel never reaches the text beneath.
 
 ** Wrapping and the viewport
-- DV-13 :: *Every window has its own place in the text, held by a mark.* A window here is one client's view of a buffer. The server keeps for each a mark at the start of the first visible line, a placement number, and whether the window is following the caret. The rules are the same with and without wrapping:
-  1. An edit moves the mark with its text and does not change the placement number. If the line is deleted, the mark falls to the line that takes its number, or to the last line left. Text inserted exactly at the place goes above the window when the user has scrolled away, so what they are reading stays put. It goes into the window when the window follows or sits at the top of the buffer, so text pasted into an empty buffer is seen.
-  2. When the caret moves, every window showing that view follows it. An edit made elsewhere that only shifts the caret's line number is not a caret move. A window's first render follows.
+- DV-13 :: *Every window has its own place in the text, held by a scroll anchor.* A window here is one client's view of a buffer. The server keeps for each an anchor at the start of the first visible line, a placement number, and whether the window is following the caret. The rules are the same with and without wrapping:
+  1. An edit moves the anchor with its text and does not change the placement number. If the line is deleted, the anchor falls to the line that takes its number, or to the last line left, and an undo brings it back. Text that another view or a program inserts exactly at the place goes above the window, so what the user is reading stays put. It goes into the window when the view showing it made the edit, and when the place is the very top or the very end of the buffer, so text pasted into an empty buffer is seen.
+  2. When the caret moves, every window showing that view follows it. An edit made elsewhere that only shifts the caret's line number is not a caret move, even if it pushes a caret that was in sight out of a window the user scrolled. A window's first render follows.
   3. While a window follows, each render checks that the caret's line is within the window's own height of its place. If it is not, the place moves the least distance that puts it there, and the placement number goes up.
   4. A user's scroll moves the window's place and stops the following. Every other window showing the view goes to the same line, stops following, and has its placement number raised.
 
@@ -288,7 +288,7 @@ DV-4 and DV-9. No feature uses them yet, so the display gallery is what exercise
 
   Clients in the test paint after every message in half the runs, and after a batch of them in the other half, because batching hides mirrors that push each other back and forth.
 
-  The rules above were tried this way in a throwaway model before they were written down: 8,000 random runs passed under each schedule. Each rule has to be shown to matter, so the test also runs with one removed at a time and must fail: the acknowledgment, the version test, the placement test, the mark, the margin, showing the caret, and the difference between a layout report and a scroll. All seven failed in the model.
+  The rules above were tried this way in a throwaway model before they were written down: 8,000 random runs passed under each schedule. Each rule has to be shown to matter, so the test also runs with one removed at a time and must fail: the acknowledgment, the version test, the placement test, the anchor, the margin, showing the caret, and the difference between a layout report and a scroll. All seven failed in the model.
 - *Decorations* get property tests beside the mark tests: after any edits, no range lies outside the buffer, none has grown past its original text, and no line item sits on a line other than its own. Named cases: delete a decorated line, delete the decorated last line, insert above, delete everything and insert, delete and undo.
 - *Settings:* one test per way the value can change in DV-18.
 - *Changes without an edit:* server tests that drive Lua and read the messages, for each value in DV-21, on the acting window, a second window, another client's window on the same buffer, a mirror, and from a background command that resumed.
