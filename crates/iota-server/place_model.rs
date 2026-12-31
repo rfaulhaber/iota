@@ -831,14 +831,16 @@ impl Model {
         let before = first_rows(self);
         let messages = self.messages;
         let resized = self.rng.below(2 * self.clients.len());
+        let mut events = 1;
         if resized < self.clients.len() {
             self.resize(resized);
+            events += 1;
         }
         self.apply(by, edit);
         for client in 0..self.clients.len() {
             self.render(client, false);
         }
-        self.settle(2, messages)?;
+        self.settle(events, messages)?;
         let after = first_rows(self);
         for (client, window) in self.windows.iter().enumerate() {
             if Some(window.view) != by && end < starts[client] {

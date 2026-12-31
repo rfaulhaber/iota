@@ -874,7 +874,7 @@ impl Buffer {
         let cursors = self.undo.current_cursors().cloned();
         self.undo.cross(&mut self.provenance);
         let edits = self.undo.undo()?;
-        self.commit_changes_to_store(&edits);
+        self.replay_changes(&edits);
         Some(UndoStep { edits, cursors })
     }
 
@@ -887,8 +887,16 @@ impl Buffer {
         let cursors = self.undo.redo_target_cursors().cloned();
         let edits = self.undo.redo()?;
         self.undo.cross(&mut self.provenance);
-        self.commit_changes_to_store(&edits);
+        self.replay_changes(&edits);
         Some(UndoStep { edits, cursors })
+    }
+
+    /// Apply changes the undo tree recorded, which the scroll anchors may have
+    /// a deletion to take back for.
+    fn replay_changes(&mut self, changes: &[Edit]) {
+        self.scroll_anchors.set_replaying(true);
+        self.commit_changes_to_store(changes);
+        self.scroll_anchors.set_replaying(false);
     }
 
     /// Whether an undo is possible (pending edits or a non-root position).

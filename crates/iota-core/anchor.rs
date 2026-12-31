@@ -31,8 +31,8 @@ struct Cut {
     /// Lines between the start of the deleted text and the anchor, or `None` if
     /// the text ended there and the anchor's own line is still in place.
     lines: Option<usize>,
-    /// Bytes and line breaks deleted. An insertion of as much at the same
-    /// place is the deletion undone.
+    /// Bytes and line breaks deleted. An undo or redo that inserts as much at
+    /// the same place is the deletion taken back.
     len: usize,
     breaks: usize,
 }
@@ -55,6 +55,9 @@ pub struct ScrollAnchors {
     /// The view making the current edit, if a view is. All its anchors count
     /// as acting: windows that mirror a view are typed in alike.
     acting: Option<ViewId>,
+    /// Whether the changes are an undo or a redo. Only then can an insertion be
+    /// a deletion taken back: what is typed later can have the size of one too.
+    replaying: bool,
 }
 
 impl ScrollAnchors {
@@ -83,6 +86,10 @@ impl ScrollAnchors {
 
     pub fn set_acting(&mut self, view: Option<ViewId>) {
         self.acting = view;
+    }
+
+    pub fn set_replaying(&mut self, replaying: bool) {
+        self.replaying = replaying;
     }
 
     pub fn len(&self) -> usize {
@@ -133,7 +140,7 @@ impl ScrollAnchors {
             // The insertion is exactly at the anchor.
             let (first, last) = (store.byte_to_line(pos), store.byte_to_line(end));
             if let Some(cut) = anchor.cut.take() {
-                let undone = cut.len == len && cut.breaks == last - first;
+                let undone = self.replaying && cut.len == len && cut.breaks == last - first;
                 let back = match cut.lines {
                     Some(lines) if replacing || undone => {
                         Some(store.line_to_byte((first + lines).min(last)))
@@ -301,6 +308,23 @@ mod tests {
         // Nor does what was deleted before it count any longer.
         ed.undo(typing).unwrap();
         assert_eq!(top(&ed, watching), ("line 5".into(), 0));
+    }
+
+    #[test]
+    fn a_line_typed_long_after_one_like_it_was_deleted_is_not_an_undo() {
+        let (mut ed, b, typing, watching) = two_windows(5);
+        let start = at_line(&ed, b, 5);
+        ed.edit(typing, &[insert(start, "\n")]).unwrap();
+        scroll_to(&mut ed, typing, 6);
+        scroll_to(&mut ed, watching, 6);
+        ed.edit(typing, &[delete(start, start + 1)]).unwrap();
+        for view in [typing, watching] {
+            assert_eq!(top(&ed, view), ("line 5".into(), 5));
+        }
+        // The same bytes at the same place: a new line, where it is typed.
+        ed.edit(typing, &[insert(start, "\n")]).unwrap();
+        assert_eq!(top(&ed, typing), (String::new(), 5));
+        assert_eq!(top(&ed, watching), ("line 5".into(), 6));
     }
 
     #[test]
