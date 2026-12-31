@@ -7782,6 +7782,11 @@ mod tests {
         match panels.as_slice() {
             [ServerNotification::PanelUpdate(panel)] => {
                 assert_eq!(panel.selected, Some(0));
+                // Filled in the style its text is painted in, so the row reads
+                // as one bar; the others keep the panel's own background.
+                let style = panel.rows[0].spans[0].style;
+                assert_eq!(panel.rows[0].hints, [LineHint::Fill(style)]);
+                assert_eq!(panel.rows[1].hints, []);
             }
             other => panic!("expected one PanelUpdate, got {other:?}"),
         }

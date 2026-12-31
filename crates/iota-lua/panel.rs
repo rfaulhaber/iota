@@ -33,6 +33,8 @@ pub struct PanelData {
     pub anchor: PanelDataAnchor,
     pub rows: Vec<Row>,
     pub selected: Option<u32>,
+    /// The style the selected row is filled with across the panel's width.
+    pub selected_style: u32,
     /// The producer's index of the first of `rows`, which are one page of
     /// what it passed.
     pub offset: usize,
@@ -198,6 +200,7 @@ struct Spec {
     anchor: SpecAnchor,
     rows: Vec<Row>,
     selected: Option<usize>,
+    selected_style: u32,
     max_height: usize,
     sticky: bool,
     version: Option<u64>,
@@ -304,6 +307,10 @@ fn parse_spec(lua: &Lua, spec: &Table) -> mlua::Result<Spec> {
         anchor,
         rows,
         selected,
+        selected_style: match selected {
+            Some(_) => style_of(lua, &mut cache, "panel.selected"),
+            None => 0,
+        },
         max_height,
         sticky: spec.get::<Option<bool>>("sticky")?.unwrap_or(false),
         version: spec.get::<Option<u64>>("version")?,
@@ -387,6 +394,7 @@ fn show(lua: &Lua, view_id: ViewId, raw: &Table) -> mlua::Result<bool> {
                     anchor,
                     rows,
                     selected,
+                    selected_style: spec.selected_style,
                     offset,
                 },
                 watch,
@@ -956,6 +964,8 @@ mod tests {
         assert_eq!(data.rows[0].len(), 2);
         assert_eq!(data.rows[0][1].0, "cd");
         assert_eq!(data.selected, Some(1));
+        let selected = crate::highlight::style_for_group(runtime.lua(), "panel.selected");
+        assert_eq!(Some(data.selected_style), selected.unwrap());
     }
 
     /// Click `row` of the panel that `serial` names, the way the server does:

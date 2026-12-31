@@ -6479,6 +6479,35 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn the_pick_paints_the_selected_action_apart() {
+        let (runtime, mut dispatcher, _dir, root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        let view = open_view(&runtime, id, "v1");
+        let uri = file_uri(&root.join("src").join("main.rs"));
+        code_action_to_pick(
+            &runtime,
+            &mut dispatcher,
+            &mut peer,
+            view,
+            two_actions(&uri),
+        )
+        .await;
+        let style = |group: &str| {
+            crate::highlight::style_for_group(runtime.lua(), group)
+                .unwrap()
+                .unwrap()
+        };
+        let (text, selected) = (style("panel.text"), style("panel.selected"));
+        let styles = || -> Vec<u32> {
+            let data = crate::panel::winner(runtime.lua(), view).unwrap();
+            data.rows.iter().map(|row| row[0].1).collect()
+        };
+        assert_eq!(styles(), [selected, text]);
+        pick_key(&runtime, &mut dispatcher, view, "C-n");
+        assert_eq!(styles(), [text, selected]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn clicking_a_code_action_runs_that_one() {
         let (runtime, mut dispatcher, _dir, root, id, mut peer) =
             ready_project(Duration::from_secs(60)).await;

@@ -7,8 +7,9 @@
 //! by side.
 
 use iota_protocol::{
-    CursorMarker, Layout, LineUpdate, Panel, PanelAnchor, PanelRow, Place, Rgb, ServerNotification,
-    Style, StyleId, StyleTableUpdate, StyledSpan, ViewId, ViewInfo, ViewSnapshot, Window, WindowId,
+    CursorMarker, Layout, LineHint, LineUpdate, Panel, PanelAnchor, PanelRow, Place, Rgb,
+    ServerNotification, Style, StyleId, StyleTableUpdate, StyledSpan, ViewId, ViewInfo,
+    ViewSnapshot, Window, WindowId,
 };
 
 /// The view that shows the gallery, in one window that fills the client.
@@ -35,6 +36,9 @@ const LINES: &[&str] = &[
 
 /// Where "word" starts on the third line.
 const PANEL_AT: (u64, u64) = (2, 25);
+
+/// The panel's selected row, which the server fills in its style.
+const SELECTED: usize = 1;
 
 /// Two columns, keys and what they do. The second row's key is two characters
 /// in four cells, and the row is selected; the third holds an escape sequence
@@ -128,12 +132,17 @@ pub fn messages() -> Vec<ServerNotification> {
             anchor: PanelAnchor::Text { line, col: column },
             rows: PANEL
                 .iter()
-                .map(|row| PanelRow {
+                .enumerate()
+                .map(|(i, row)| PanelRow {
                     spans: row.iter().map(|&(text, style)| span(text, style)).collect(),
-                    hints: vec![],
+                    hints: if i == SELECTED {
+                        vec![LineHint::Fill(PANEL_SELECTED)]
+                    } else {
+                        vec![]
+                    },
                 })
                 .collect(),
-            selected: Some(1),
+            selected: Some(SELECTED as u32),
         }),
     ]
 }

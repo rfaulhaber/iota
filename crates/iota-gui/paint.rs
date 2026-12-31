@@ -6,9 +6,11 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
+use iota_client::gutter::fill_of;
 use iota_client::panel::{PanelSpot, place_panel};
 use iota_protocol::{
-    CursorShape, Layout, Panel, PanelAnchor, Rgb, Style as ProtoStyle, StyleId, StyledSpan, ViewId,
+    CursorShape, Layout, Panel, PanelAnchor, PanelRow, Rgb, Style as ProtoStyle, StyleId,
+    StyledSpan, ViewId,
 };
 
 use crate::gfx::{DEFAULT_FG, Quad, base_attrs, lin};
@@ -625,10 +627,14 @@ pub(crate) struct PaintedPanel {
     pub serial: u64,
     /// x, y, width and height of the box in px, its border not included.
     pub rect: [f32; 4],
+    /// The box with its border, as far as the window shows it.
+    pub frame: [f32; 4],
+    /// The height of a row, which the scale may have changed since.
+    pub line_h: f32,
     /// Where the rows' text starts, right of the box's own left edge.
     pub text_x: f32,
     /// The rows that fit, and each one shaped.
-    pub rows: Vec<Vec<StyledSpan>>,
+    pub rows: Vec<PanelRow>,
     pub buffers: Vec<glyphon::Buffer>,
 }
 
@@ -646,9 +652,9 @@ impl PaintedPanel {
         shape: impl FnMut(&[StyledSpan]) -> glyphon::Buffer,
     ) -> Option<Self> {
         let spot = panel_spot(panel.anchor, win, top_line, m, anchor_x)?;
-        let mut rows: Vec<Vec<StyledSpan>> =
-            panel.rows.iter().map(|row| row.spans.clone()).collect();
-        let mut buffers: Vec<glyphon::Buffer> = rows.iter().map(Vec::as_slice).map(shape).collect();
+        let mut rows = panel.rows.clone();
+        let spans = rows.iter().map(|row| row.spans.as_slice());
+        let mut buffers: Vec<glyphon::Buffer> = spans.map(shape).collect();
         let width = buffers
             .iter()
             .map(|buffer| x_of_byte(buffer, usize::MAX))
@@ -663,10 +669,13 @@ impl PaintedPanel {
         let text_x = rect[0];
         rows.truncate(shown);
         buffers.truncate(shown);
+        let rect = pad(rect, win, m.cell_w);
         Some(PaintedPanel {
             view: panel.view,
             serial: panel.serial,
-            rect: pad(rect, win, m.cell_w),
+            rect,
+            frame: bordered(rect, win),
+            line_h: m.line_h,
             text_x,
             rows,
             buffers,
@@ -674,12 +683,17 @@ impl PaintedPanel {
     }
 
     /// The row under pixel `(px, py)`, which is inside the panel, and the char
-    /// column of its text there.
-    pub fn cell_at(&self, px: f32, py: f32, line_h: f32) -> Option<(usize, u64)> {
-        let row = ((py - self.rect[1]) / line_h) as usize;
+    /// column of its text there. `None` on the border above and below the rows.
+    pub fn cell_at(&self, px: f32, py: f32) -> Option<(usize, u64)> {
+        let down = py - self.rect[1];
+        if down < 0.0 {
+            return None;
+        }
+        let row = (down / self.line_h) as usize;
         let text: String = self
             .rows
             .get(row)?
+            .spans
             .iter()
             .map(|span| span.text.as_str())
             .collect();
@@ -696,7 +710,8 @@ impl PaintedPanel {
             .zip(&self.buffers)
             .map(|(row, buffer)| {
                 let mut byte = 0;
-                row.iter()
+                row.spans
+                    .iter()
                     .map(|span| {
                         let start = byte;
                         byte += span.text.len();
@@ -709,10 +724,10 @@ impl PaintedPanel {
     }
 }
 
-/// The panel whose rows cover pixel `(px, py)`.
+/// The panel whose box or border covers pixel `(px, py)`.
 pub(crate) fn panel_at(panels: &[PaintedPanel], px: f32, py: f32) -> Option<&PaintedPanel> {
     panels.iter().find(|panel| {
-        let [x, y, w, h] = panel.rect;
+        let [x, y, w, h] = panel.frame;
         px >= x && px < x + w && py >= y && py < y + h
     })
 }
@@ -784,29 +799,52 @@ fn pad([x, y, w, h]: [f32; 4], win: &WinRect, by: f32) -> [f32; 4] {
     [left, y, right - left, h]
 }
 
-/// Everything of a panel but its glyphs, back to front: a border around
-/// `rect`, the box, then each row's span backgrounds and decorations.
-/// `extents` are the spans' px extents from the box's left edge. The outer
-/// spans' backgrounds run on to the edges, so a row reads as one bar.
+/// How thick the border around a panel's box is, in px.
+const PANEL_BORDER: f32 = 1.0;
+
+/// `rect` with its border around it, cut off where `win`'s text area ends.
+fn bordered([x, y, w, h]: [f32; 4], win: &WinRect) -> [f32; 4] {
+    let left = (x - PANEL_BORDER).max(win.x);
+    let top = (y - PANEL_BORDER).max(win.y);
+    let right = (x + w + PANEL_BORDER).min(win.x + win.w);
+    let bottom = (y + h + PANEL_BORDER).min(win.y + win.text_h);
+    [left, top, right - left, bottom - top]
+}
+
+/// Everything of a panel but its glyphs, back to front: its `frame`, the box
+/// `rect` in it, then each row's fill, span backgrounds and decorations.
+/// `extents` are the spans' px extents from the box's left edge. In a row
+/// without a fill the outer spans' backgrounds run on to the edges, so that it
+/// reads as one bar too.
 pub(crate) fn panel_quads(
-    rect: [f32; 4],
-    rows: &[Vec<StyledSpan>],
+    panel: &PaintedPanel,
     extents: &[Vec<(f32, f32)>],
     style_of: impl Fn(StyleId) -> ProtoStyle,
-    line_h: f32,
 ) -> Vec<Quad> {
-    let [x, y, w, h] = rect;
+    let [x, y, w, h] = panel.rect;
+    let [frame_x, frame_y, frame_w, frame_h] = panel.frame;
+    let line_h = panel.line_h;
     let mut quads = vec![
-        solid(x - 1.0, y - 1.0, w + 2.0, h + 2.0, PROMPT_BORDER),
+        solid(frame_x, frame_y, frame_w, frame_h, PROMPT_BORDER),
         solid(x, y, w, h, PROMPT_BG),
     ];
-    for (r, (spans, extents)) in rows.iter().zip(extents).enumerate() {
+    for (r, (row, extents)) in panel.rows.iter().zip(extents).enumerate() {
         let row_y = y + r as f32 * line_h;
+        let spans = &row.spans;
+        let fill = fill_of(&row.hints).and_then(|style| style_of(style).bg);
+        if let Some(fill) = fill {
+            quads.push(solid(x, row_y, w, line_h, fill));
+        }
         for (i, (span, &(x0, x1))) in spans.iter().zip(extents).enumerate() {
             let style = style_of(span.style);
             if let Some(bg) = style.bg {
-                let start = if i == 0 { 0.0 } else { x0 };
-                let end = if i + 1 == spans.len() { w } else { x1.min(w) };
+                let runs_on = fill.is_none();
+                let start = if runs_on && i == 0 { 0.0 } else { x0 };
+                let end = if runs_on && i + 1 == spans.len() {
+                    w
+                } else {
+                    x1.min(w)
+                };
                 if end > start {
                     quads.push(solid(x + start, row_y, end - start, line_h, bg));
                 }
@@ -907,13 +945,17 @@ pub(crate) fn caret_quad(
 mod tests {
     use super::*;
     use iota_client::gallery;
-    use iota_protocol::ServerNotification;
+    use iota_protocol::{LineHint, ServerNotification};
 
     fn span(text: &str, style: u32) -> StyledSpan {
         StyledSpan {
             text: text.to_owned(),
             style: StyleId(style),
         }
+    }
+
+    fn row(spans: Vec<StyledSpan>, hints: Vec<LineHint>) -> PanelRow {
+        PanelRow { spans, hints }
     }
 
     // ── Separators inside a line ────────────────────────────────────────────
@@ -1230,6 +1272,27 @@ mod tests {
 
     // ── Panels (docs/display.org DV-11) ─────────────────────────────────
 
+    /// A panel painted at `rect` in rows `line_h` high, away from its window's
+    /// edges and with no glyphs.
+    fn painted(
+        view: ViewId,
+        rect @ [x, y, w, h]: [f32; 4],
+        line_h: f32,
+        rows: Vec<PanelRow>,
+    ) -> PaintedPanel {
+        let blank = glyphon::Buffer::new_empty(glyphon::Metrics::new(16.0, line_h));
+        PaintedPanel {
+            view,
+            serial: 1,
+            rect,
+            frame: [x - 1.0, y - 1.0, w + 2.0, h + 2.0],
+            line_h,
+            text_x: x,
+            buffers: vec![blank; rows.len()],
+            rows,
+        }
+    }
+
     /// The gallery fixture's panel, and its window in cells of 10 by 20 px.
     fn gallery_panel() -> (Panel, WinRect) {
         let mut layout = None;
@@ -1278,6 +1341,21 @@ mod tests {
         let painted = PaintedPanel::lay_out(&panel, &win, 0, M, |_, _| 0.0, unshaped).unwrap();
         assert_eq!(painted.text_x, 5.0);
         assert_eq!(painted.rect, [0.0, 140.0, 25.0, 80.0]);
+    }
+
+    #[test]
+    fn a_panels_border_ends_where_its_window_does() {
+        let (panel, win) = gallery_panel();
+        let unshaped =
+            |_: &[StyledSpan]| glyphon::Buffer::new_empty(glyphon::Metrics::new(16.0, M.line_h));
+        let at = |x| move |_, _| x;
+        let inside = PaintedPanel::lay_out(&panel, &win, 0, M, at(250.0), unshaped).unwrap();
+        let [x, y, w, h] = inside.rect;
+        assert_eq!(inside.frame, [x - 1.0, y - 1.0, w + 2.0, h + 2.0]);
+        let edge = PaintedPanel::lay_out(&panel, &win, 0, M, at(0.0), unshaped).unwrap();
+        let [x, y, w, h] = edge.rect;
+        assert_eq!(x, win.x);
+        assert_eq!(edge.frame, [x, y - 1.0, w + 1.0, h + 2.0]);
     }
 
     #[test]
@@ -1332,22 +1410,22 @@ mod tests {
     }
 
     #[test]
-    fn a_selected_row_fills_the_panel_width() {
+    fn a_row_without_a_fill_runs_its_outer_spans_to_the_edges() {
         let bg = |r| Rgb { r, g: 0, b: 0 };
         let style_of = |id: StyleId| ProtoStyle {
             bg: (id.0 != 0).then_some(bg(id.0 as u8)),
             ..ProtoStyle::default()
         };
         let rows = [
-            vec![span("plain", 0), span("tail", 1)],
-            vec![span("key", 1), span("selected", 2)],
+            row(vec![span("plain", 0), span("tail", 1)], vec![]),
+            row(vec![span("key", 1), span("selected", 2)], vec![]),
         ];
         let extents = [
             vec![(0.0, 50.0), (50.0, 90.0)],
             vec![(10.0, 30.0), (30.0, 110.0)],
         ];
-        let rect = [100.0, 40.0, 200.0, 40.0];
-        let quads = panel_quads(rect, &rows, &extents, style_of, 20.0);
+        let panel = painted(V1, [100.0, 40.0, 200.0, 40.0], 20.0, rows.to_vec());
+        let quads = panel_quads(&panel, &extents, style_of);
         let of = |color: Rgb| -> Vec<([f32; 2], [f32; 2])> {
             let color = solid(0.0, 0.0, 0.0, 0.0, color).color;
             quads
@@ -1376,28 +1454,56 @@ mod tests {
     }
 
     #[test]
-    fn a_painted_panel_answers_for_the_rows_it_shows() {
-        let panel = |view, rect| PaintedPanel {
-            view,
-            serial: 1,
-            rect,
-            text_x: rect[0],
-            rows: vec![vec![span("abc", 0)]; 2],
-            buffers: vec![glyphon::Buffer::new_empty(glyphon::Metrics::new(16.0, 20.0)); 2],
+    fn a_filled_panel_row_is_covered_to_its_edges_beneath_its_spans() {
+        let bg = |r| Rgb { r, g: 0, b: 0 };
+        let style_of = |id: StyleId| ProtoStyle {
+            bg: (id.0 != 0).then_some(bg(id.0 as u8)),
+            ..ProtoStyle::default()
         };
+        let fill = |style| vec![LineHint::Fill(StyleId(style))];
+        let rows = [
+            row(vec![span("ab", 1)], fill(2)),
+            // A style with no background fills nothing.
+            row(vec![span("ab", 1)], fill(0)),
+            row(vec![], fill(2)),
+        ];
+        let extents = [vec![(10.0, 30.0)], vec![(10.0, 30.0)], vec![]];
+        let panel = painted(V1, [100.0, 40.0, 200.0, 60.0], 20.0, rows.to_vec());
+        let quads = panel_quads(&panel, &extents, style_of);
+        let expected = [
+            solid(100.0, 40.0, 200.0, 20.0, bg(2)),
+            solid(110.0, 40.0, 20.0, 20.0, bg(1)),
+            solid(100.0, 60.0, 200.0, 20.0, bg(1)),
+            solid(100.0, 80.0, 200.0, 20.0, bg(2)),
+        ];
+        let parts = |quads: &[Quad]| -> Vec<([f32; 2], [f32; 2], [f32; 4])> {
+            quads.iter().map(|q| (q.pos, q.size, q.color)).collect()
+        };
+        assert_eq!(parts(&quads[2..]), parts(&expected));
+    }
+
+    #[test]
+    fn a_painted_panel_answers_for_the_rows_it_shows() {
+        let rows = || vec![row(vec![span("abc", 0)], vec![]); 2];
+        // The second was painted at another scale than the first.
         let panels = [
-            panel(V1, [0.0, 0.0, 50.0, 40.0]),
-            panel(V2, [100.0, 40.0, 50.0, 40.0]),
+            painted(V1, [0.0, 0.0, 50.0, 40.0], 20.0, rows()),
+            painted(V2, [100.0, 40.0, 50.0, 60.0], 30.0, rows()),
         ];
         let at = |px, py| panel_at(&panels, px, py).map(|panel| panel.view);
         assert_eq!(at(100.0, 40.0), Some(V2));
-        assert_eq!(at(149.9, 79.9), Some(V2));
+        assert_eq!(at(150.9, 100.9), Some(V2));
+        assert_eq!(at(120.0, 39.0), Some(V2));
         assert_eq!(at(49.0, 39.0), Some(V1));
-        for (px, py) in [(99.0, 50.0), (150.0, 50.0), (120.0, 39.0), (120.0, 80.0)] {
+        assert_eq!(at(99.0, 50.0), Some(V2));
+        for (px, py) in [(98.9, 50.0), (151.0, 50.0), (120.0, 38.9), (120.0, 101.0)] {
             assert_eq!(at(px, py), None, "pixel {px},{py}");
         }
-        assert_eq!(panels[1].cell_at(120.0, 59.0, 20.0), Some((0, 3)));
-        assert_eq!(panels[1].cell_at(120.0, 60.0, 20.0), Some((1, 3)));
+        assert_eq!(panels[1].cell_at(120.0, 69.0), Some((0, 3)));
+        assert_eq!(panels[1].cell_at(120.0, 70.0), Some((1, 3)));
+        // The border above and below is the panel's and no row's.
+        assert_eq!(panels[1].cell_at(120.0, 39.5), None);
+        assert_eq!(panels[1].cell_at(120.0, 100.0), None);
     }
 
     // ── byte/char column conversion (pure halves of the glyph walk) ─────

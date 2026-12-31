@@ -801,8 +801,10 @@ go through it; completion has its own.
   ~view~, replacing its previous one. ~spec.anchor~ is
   ~{ line, col }~, ~{ offset }~ or "echo"; ~spec.rows~ a list of
   strings or of ~{ text, group }~ span lists; ~selected~ the 0-based
-  row to mark; ~max_height~, ~max_width~; ~sticky = true~ to keep the
-  panel when the caret leaves the anchor line or the text changes
+  row to mark, which is filled across the panel's width in the group
+  "panel.selected" beneath the backgrounds its spans have;
+  ~max_height~, ~max_width~; ~sticky = true~ to keep the panel
+  when the caret leaves the anchor line or the text changes
   (otherwise it closes by itself); ~priority~ (default 50) decides
   which producer's panel shows when several are live;
   ~on_click(ctx, row, col)~ runs as a command when a row is clicked with

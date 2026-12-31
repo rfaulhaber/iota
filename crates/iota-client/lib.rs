@@ -10,6 +10,7 @@
 
 #[cfg(feature = "test-support")]
 pub mod gallery;
+pub mod gutter;
 pub mod panel;
 
 use std::borrow::Cow;

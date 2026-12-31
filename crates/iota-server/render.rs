@@ -311,6 +311,13 @@ pub(crate) fn render(
 /// view shows no panel.
 pub(crate) fn panel(lua: &Lua, core_view: CoreViewId, wire_view: WireViewId) -> Option<Panel> {
     let data = panel::winner(lua, core_view)?;
+    let selected = data.selected.map(|row| row as usize);
+    // DV-5: the selected row reads as one bar whatever its text is. A theme
+    // without the style leaves it to the row's own spans.
+    let hints = |row| match data.selected_style {
+        style if style > 0 && selected == Some(row) => vec![LineHint::Fill(StyleId(style))],
+        _ => Vec::new(),
+    };
     Some(Panel {
         view: wire_view,
         serial: panel::epoch(lua, core_view),
@@ -321,7 +328,8 @@ pub(crate) fn panel(lua: &Lua, core_view: CoreViewId, wire_view: WireViewId) -> 
         rows: data
             .rows
             .into_iter()
-            .map(|spans| PanelRow {
+            .enumerate()
+            .map(|(row, spans)| PanelRow {
                 spans: spans
                     .into_iter()
                     .map(|(text, style)| StyledSpan {
@@ -329,7 +337,7 @@ pub(crate) fn panel(lua: &Lua, core_view: CoreViewId, wire_view: WireViewId) -> 
                         style: StyleId(style),
                     })
                     .collect(),
-                hints: Vec::new(),
+                hints: hints(row),
             })
             .collect(),
         selected: data.selected,

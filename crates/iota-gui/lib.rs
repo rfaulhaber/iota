@@ -421,11 +421,10 @@ fn press_panel(
     panels: &[paint::PaintedPanel],
     modifiers: Modifiers,
     (px, py): (f32, f32),
-    line_h: f32,
 ) -> Option<Result<(), ClientError>> {
     let panel = paint::panel_at(panels, px, py)?;
     let cell = panel
-        .cell_at(px, py, line_h)
+        .cell_at(px, py)
         .filter(|_| modifiers == Modifiers::NONE);
     Some(cell.map_or(Ok(()), |(row, col)| {
         client.panel_click(
@@ -528,11 +527,8 @@ impl App<'_> {
         let Some((px, py)) = self.cursor_px else {
             return;
         };
-        let Some(line_h) = self.gfx.as_ref().map(|gfx| gfx.metrics.line_h) else {
-            return;
-        };
         let at = (px as f32, py as f32);
-        if let Some(result) = press_panel(self.client, &self.panels, self.modifiers, at, line_h) {
+        if let Some(result) = press_panel(self.client, &self.panels, self.modifiers, at) {
             self.check_send(event_loop, result);
             return;
         }
@@ -1215,16 +1211,8 @@ impl App<'_> {
             else {
                 continue;
             };
-            let quads = paint::panel_quads(
-                panel.rect,
-                &panel.rows,
-                &panel.extents(),
-                |id| client.style(id),
-                m.line_h,
-            );
-            // The border stops at the window's edge.
-            panel_quads.extend(quads.into_iter().filter_map(|quad| {
-                paint::clip_quad_rect(quad, win.x, win.y, win.x + win.w, win.y + win.text_h)
+            panel_quads.extend(paint::panel_quads(&panel, &panel.extents(), |id| {
+                client.style(id)
             }));
             panels.push(panel);
         }
@@ -2162,7 +2150,7 @@ mod tests {
 
         let [x, y, ..] = panels[0].rect;
         let at = (x + 1.0, y + 2.5 * M.line_h);
-        press_panel(&client, &panels, Modifiers::NONE, at, M.line_h)
+        press_panel(&client, &panels, Modifiers::NONE, at)
             .unwrap()
             .unwrap();
         let (_, serial, row, _) = sent(&server).unwrap();
@@ -2178,11 +2166,14 @@ mod tests {
             ctrl: true,
             ..Modifiers::NONE
         };
-        let press = |modifiers, at| press_panel(&client, &panels, modifiers, at, M.line_h);
+        let press = |modifiers, at| press_panel(&client, &panels, modifiers, at);
         assert!(press(ctrl, (x, y)).is_some());
         assert_eq!(sent(&server), None);
-        assert!(press(Modifiers::NONE, (x + w, y)).is_none());
-        assert!(press(Modifiers::NONE, (x, y - 1.0)).is_none());
+        // The border around the box takes the press and is no row.
+        assert!(press(Modifiers::NONE, (x, y - 1.0)).is_some());
+        assert_eq!(sent(&server), None);
+        assert!(press(Modifiers::NONE, (x + w + 1.0, y)).is_none());
+        assert!(press(Modifiers::NONE, (x, y - 1.5)).is_none());
         assert_eq!(sent(&server), None);
     }
 
@@ -2206,7 +2197,7 @@ mod tests {
         // The padding at either end, and the first letter after the gap.
         for (x, col) in [(left, 0), (text + wide + 1.0, 4), (left + w - 1.0, 18)] {
             let at = (x, y + 1.5 * M.line_h);
-            press_panel(&client, &panels, Modifiers::NONE, at, M.line_h)
+            press_panel(&client, &panels, Modifiers::NONE, at)
                 .unwrap()
                 .unwrap();
             assert_eq!(sent(&server), Some((gallery::VIEW, 1, 1, col)), "pixel {x}");

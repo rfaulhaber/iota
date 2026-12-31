@@ -74,7 +74,9 @@ end
 -- sticky?, version?, priority?, on_click? }`. `anchor` is `{ line, col }`
 -- (0-based, scalar column), `{ offset }` (a byte offset the engine converts)
 -- or `"echo"`. A row is a string (one `panel.text` span) or a list of
--- `{ text, group }` spans. `selected` is the 0-based row to mark. A
+-- `{ text, group }` spans. `selected` is the 0-based row to mark: the panel
+-- fills it across its width in `panel.selected`, beneath the backgrounds its
+-- spans have, so a producer paints that row's spans in the group too. A
 -- text-anchored panel closes by itself when the caret leaves the anchor
 -- line or the buffer's version moves past `version` (default: the version
 -- at show time) — DP-13; `sticky = true` opts a producer out, so it closes

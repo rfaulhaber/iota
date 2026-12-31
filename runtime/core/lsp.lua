@@ -737,10 +737,14 @@ iota.hook.add("view-closed", function(ev)
 end, { id = "lsp.view-closed" })
 
 local function show_pick(view, pick)
+  local rows = {}
+  for i, title in ipairs(pick.titles) do
+    rows[i] = { { title, i == pick.selected + 1 and "panel.selected" or "panel.text" } }
+  end
   -- Sticky: the pick closes on accept or cancel, never by the DP-13 sweep.
   iota.panel.show(view, {
     producer = "pick", sticky = true, anchor = { offset = pick.head },
-    rows = pick.titles, selected = pick.selected,
+    rows = rows, selected = pick.selected,
     on_click = function(ctx, row)
       pick.selected = row
       iota.command.run(ctx, "lsp-code-action-apply")

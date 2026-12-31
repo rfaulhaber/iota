@@ -360,6 +360,7 @@ pub fn panel(lua: &Lua, view: ViewId) -> Option<PanelData> {
         selected: session
             .selected
             .map(|selected| (selected - page_start) as u32),
+        selected_style: session.styles.selected,
         offset: page_start,
     })
 }

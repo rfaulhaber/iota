@@ -6,10 +6,12 @@
 
 use std::collections::HashMap;
 
+use iota_client::gutter::fill_of;
 use iota_client::panel::{PanelSpot, place_panel};
 use iota_client::{Client, ViewState};
 use iota_protocol::{
-    Layout, Panel, PanelAnchor, Rgb, Style as ProtoStyle, StyleId, StyledSpan, ViewId, Window,
+    Layout, LineHint, Panel, PanelAnchor, Rgb, Style as ProtoStyle, StyleId, StyledSpan, ViewId,
+    Window,
 };
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
@@ -545,8 +547,9 @@ fn gutter_span(index: u64, present: bool, width: u16) -> Span<'static> {
 /// Paint `panel` over `text_area` (CP-1) and return the screen cells it
 /// covers. The client's half is placement only — map the logical anchor to a
 /// cell the way `cursor_position` does and let `place_panel` say where the rows
-/// go. Rows arrive pre-paged and pre-styled; trailing pad inherits each row's
-/// last span style so the panel reads as a solid block. A text anchor shifts by
+/// go. Rows arrive pre-paged and pre-styled; a filled row takes its fill to the
+/// panel's edge, and trailing pad inherits any other row's last span style, so
+/// the panel reads as a solid block. A text anchor shifts by
 /// the window's horizontal scroll like the caret does; rows paint the way text
 /// does, so their widths are measured on what is painted.
 fn draw_panel(
@@ -602,10 +605,16 @@ fn draw_panel(
         (text_area.width, text_area.height),
     )?;
 
+    let fills: Vec<Option<Color>> = panel
+        .rows
+        .iter()
+        .map(|row| fill_color(&row.hints, style_of))
+        .collect();
     let lines: Vec<Line> = rows
         .into_iter()
+        .zip(&fills)
         .take(usize::from(placed.height))
-        .map(|row| {
+        .map(|(row, fill)| {
             let mut spans: Vec<Span> = Vec::with_capacity(row.len() + 1);
             let mut used = 0u16;
             let mut last_style = Style::default();
@@ -614,7 +623,7 @@ fn draw_panel(
                 last_style = to_ratatui(style_of(style));
                 spans.push(Span::styled(text, last_style));
             }
-            if used < placed.width {
+            if used < placed.width && fill.is_none() {
                 spans.push(Span::styled(
                     " ".repeat(usize::from(placed.width - used)),
                     last_style,
@@ -633,8 +642,28 @@ fn draw_panel(
     )
     .intersection(frame.area());
     frame.render_widget(Clear, rect);
+    paint_fills(frame, rect, &fills);
     frame.render_widget(Paragraph::new(lines), rect);
     Some(rect)
+}
+
+/// The background `hints` fill a row with, if any.
+fn fill_color(hints: &[LineHint], style_of: impl Fn(StyleId) -> ProtoStyle) -> Option<Color> {
+    let Rgb { r, g, b } = style_of(fill_of(hints)?).bg?;
+    Some(Color::Rgb(r, g, b))
+}
+
+/// Fill the rows of `area`, top to bottom, with `fills`. The text is painted
+/// after: a span without a background leaves the cell's as it is, so it stands
+/// on the fill, and cells no text reaches keep it too.
+fn paint_fills(frame: &mut Frame, area: Rect, fills: &[Option<Color>]) {
+    for (row, fill) in area.rows().zip(fills) {
+        if let Some(color) = fill {
+            frame
+                .buffer_mut()
+                .set_style(row, Style::default().bg(*color));
+        }
+    }
 }
 
 /// The primary caret as (display column, text row), or `None` when its line
@@ -1819,6 +1848,59 @@ mod tests {
         // its widest row.
         assert_eq!(&row_text(terminal.backend(), 1, 30)[15..20], "hello");
         assert_eq!(&row_text(terminal.backend(), 2, 30)[15..20], "help ");
+    }
+
+    #[test]
+    fn a_filled_panel_row_is_covered_to_its_width_beneath_its_spans() {
+        let span = |text: &str, style| StyledSpan {
+            text: text.to_owned(),
+            style: StyleId(style),
+        };
+        let row = |spans, hints| PanelRow { spans, hints };
+        let fill = |style| vec![LineHint::Fill(StyleId(style))];
+        let panel = Panel {
+            view: ViewId(1),
+            serial: 0,
+            anchor: PanelAnchor::Text { line: 0, col: 0 },
+            rows: vec![
+                row(vec![span("ab", 0), span("cd", 1)], fill(2)),
+                // A style with no background fills nothing.
+                row(vec![span("abcd", 1)], fill(0)),
+                row(vec![], fill(2)),
+                row(vec![span("widest", 0)], vec![]),
+            ],
+            selected: None,
+        };
+        let bg = |r| Color::Rgb(r, 0, 0);
+        let mut terminal = Terminal::new(TestBackend::new(20, 6)).unwrap();
+        terminal
+            .draw(|frame| {
+                draw_view(
+                    frame,
+                    frame.area(),
+                    ViewId(1),
+                    &view("", 0, 0),
+                    |id| ProtoStyle {
+                        bg: (id.0 != 0).then_some(Rgb {
+                            r: id.0 as u8,
+                            g: 0,
+                            b: 0,
+                        }),
+                        ..ProtoStyle::default()
+                    },
+                    "",
+                    Some(&panel),
+                    &mut Display::new(8),
+                )
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let row = |y| -> Vec<Color> { (3..11).map(|x| buffer[(x, y)].bg).collect() };
+        let (none, one, two) = (Color::Reset, bg(1), bg(2));
+        assert_eq!(row(1), [none, two, two, one, one, two, two, none]);
+        assert_eq!(row(2), [none, one, one, one, one, one, one, none]);
+        assert_eq!(row(3), [none, two, two, two, two, two, two, none]);
+        assert_eq!(row(4), [none; 8]);
     }
 
     #[test]
