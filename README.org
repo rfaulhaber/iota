@@ -122,7 +122,6 @@ listed in the changelog's /Breaking/ subsection.
 | [[file:DESIGN.org][=DESIGN.org=]]                         | Authoritative technical design                                       |
 | [[file:docs/][=docs/=]]                                 | Subsystem deep-dives (keymaps, tree-sitter, search, LSP, completion, …) |
 | [[file:CONTRIBUTING.org][=CONTRIBUTING.org=]]             | Building, testing, and how changes land                              |
-| [[file:iota-project-plan.org][=iota-project-plan.org=]] | Phase history and honest status                                      |
 
 * License
 [[file:LICENSE][AGPL-3.0-or-later]], including the bundled Lua runtime —

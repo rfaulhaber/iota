@@ -402,8 +402,7 @@ CLOSED: [2026-06-30 Tue]
   feature; the active backend is =lua54=. Harmless, noted for clarity.
 
 * Phase 0 deliverables [5/5]
-All dispositioned by the alpha checkpoint review (AC-1 and AC-7,
-=iota-project-plan.org=).
+All dispositioned by the alpha checkpoint review (AC-1 and AC-7).
 
 ** DONE =docs/multiple-cursor-semantics.org=
 CLOSED: [2026-06-30 Tue]

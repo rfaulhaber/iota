@@ -3,9 +3,8 @@
 #+STARTUP: overview
 
 #+begin_quote
-Drafted 2026-09-28 against =753286c= for plan item 79's F7 now-slice
-(=iota-project-plan.org=): caret motion left and right, backspace and
-delete, and the boundary pair every Lua motion steps with counted one
+Drafted 2026-09-28 against =753286c= for plan item 79's F7 now-slice:
+caret motion left and right, backspace and delete, and the boundary pair every Lua motion steps with counted one
 Unicode scalar, so a combining sequence (=e= + U+0301) or an emoji ZWJ
 sequence was split by =<bs>=, =<del>=, =<left>= and =<right>=, and a
 vertical motion could land inside one. This document owns the /editing

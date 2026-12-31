@@ -1,9 +1,8 @@
 # CLAUDE.md — Iota Editor
 
 > **Document status: CANONICAL (2026-06).** This document, together with
-> `DESIGN.org` (detailed design) and `iota-project-plan.org` (implementation
-> path), supersedes all earlier project documents. In particular, `iota.txt`
-> and `iota-features.txt` are **obsolete** and must not be used as sources of
+> `DESIGN.org` (detailed design), supersedes all earlier project documents.
+> In particular, `iota.txt` and `iota-features.txt` are **obsolete** and must not be used as sources of
 > truth; if they are present in the repository or project folder, delete them.
 > Where this document and `DESIGN.org` disagree, `DESIGN.org` wins on technical
 > detail; this document wins on scope and policy.
@@ -14,7 +13,6 @@
 |-------------------------------------|-----------------------------------------------------------------------------------------------------------------|
 | `CLAUDE.md` (this file)             | Scope, goals, policies, decision log. **Agent-only orientation** (AC-4, 2026-07-29): humans get `ARCHITECTURE.org` + `CONTRIBUTING.org`; nothing public may point here. |
 | `DESIGN.org`                         | Detailed technical design: data model, execution pipeline, protocol, two-domain semantics, Lua API conventions. |
-| `iota-project-plan.org`             | Phased implementation path, milestones, risk checkpoints.                                                       |
 | `README.org`                         | Public front door: status, differentiators, install, quick start. Positioning policy applies.                  |
 | `ARCHITECTURE.org`                   | Public architecture overview — the human-facing distillation of this file's technical content.                 |
 | `CONTRIBUTING.org`                   | Public contributor guide: build, gauntlet, lint policy, boundary rules, how changes land.                      |
@@ -156,7 +154,6 @@ iota/
 ├── Cargo.toml                  # Workspace manifest
 ├── CLAUDE.md                   # This file
 ├── DESIGN.org                   # Detailed technical design
-├── iota-project-plan.org       # Implementation path
 ├── crates/
 │   ├── iota-core/              # Buffer, undo, region, cursor, view primitives
 │   ├── iota-lua/               # mlua integration, coroutine scheduler
@@ -417,7 +414,7 @@ resolved in the 2026-06 review. Full rationale in the decision log below and
 17. **Walking skeleton before depth.** *(Resolved 2026-06.)* Phase 1 ends
     with a vertical slice — type into a buffer, see it render through the
     protocol via the debug client, save the file — not only a headless test
-    suite. See the project plan.
+    suite.
 
 ## Reference Extension: Speculative Design Artifact
 

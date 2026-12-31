@@ -43,9 +43,8 @@ document closes the first and names the other two as non-goals:
   parameters; invoking one with arguments missing prompts for each,
   completing by type.
 - *B. Richer discovery* — descriptions and current bindings beside the
-  candidates, a fuzzy palette. Phase 12's generic panel (F5,
-  =iota-project-plan.org=); the parameter data this document adds is
-  what such a palette would render.
+  candidates, a fuzzy palette. Phase 12's generic panel (F5); the parameter
+  data this document adds is what such a palette would render.
 - *C. Arbitrary Lua* — an =M-:= style evaluate-an-expression line. Not
   requested; nothing here precludes it.
 

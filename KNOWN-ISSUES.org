@@ -1,6 +1,6 @@
 #+TITLE: Known Issues — 1.0
 
-Real gaps iota 1.0 ships with knowingly: each one is something a daily user can notice, none corrupts a file or overwrites one silently, and each entry names the design section that owns its fix. The list began as the alpha checkpoint's scope triage (=iota-project-plan.org=, AC-2, 2026-07-28), was re-read at the beta checkpoint (2026-09-28) and grew by the persistence limitations Phase 11 shipped with (2026-10-12). For 1.0 it was re-read against the code (=docs/documentation_and_polish.org= DP-18): the two entries that were cheap and user-visible were fixed instead — buffer-word completion now splits Unicode words, and tabs render at their stops — and the rest re-ship below. A closed entry stays, marked done, with how it was closed.
+Real gaps iota 1.0 ships with knowingly: each one is something a daily user can notice, none corrupts a file or overwrites one silently, and each entry names the design section that owns its fix. The list began as the alpha checkpoint's scope triage (AC-2, 2026-07-28), was re-read at the beta checkpoint (2026-09-28) and grew by the persistence limitations Phase 11 shipped with (2026-10-12). For 1.0 it was re-read against the code (=docs/documentation_and_polish.org= DP-18): the two entries that were cheap and user-visible were fixed instead — buffer-word completion now splits Unicode words, and tabs render at their stops — and the rest re-ship below. A closed entry stays, marked done, with how it was closed.
 
 * TODO The GUI draws no panel
 
