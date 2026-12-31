@@ -197,7 +197,7 @@ pub(crate) fn render(
         view.set_drawn_caret(buffer);
     }
 
-    decorations::settle(lua, buffer_id, &damage);
+    decorations::prune(lua, buffer_id, &damage);
 
     // Sync the syntax tree and fold in lines whose highlighting changed
     // without a text edit (attach repaint, cross-line reparse effects).
@@ -1280,9 +1280,10 @@ mod tests {
                 .unwrap();
             let draw = |last| render(lua, view, WireViewId(0), last, 0).unwrap().1;
             let state = draw(None);
-            let marks = |lua: &Lua| {
+            let held = |lua: &Lua| {
                 let editor = lua.app_data_ref::<Editor>().unwrap();
-                editor.buffer(id).unwrap().mark_count()
+                let buffer = editor.buffer(id).unwrap();
+                (buffer.mark_count(), buffer.line_anchor_count())
             };
 
             let start = std::time::Instant::now();
@@ -1292,11 +1293,12 @@ mod tests {
             edit_undo(&runtime, view);
             let state = draw(Some(state));
 
-            let before = marks(lua);
+            let before = held(lua);
             let start = std::time::Instant::now();
             runtime.exec("buf:set_decorations('n', ALL)").unwrap();
             note("set_decorations", start.elapsed());
-            let held = marks(lua) - before;
+            let (marks, anchors) = held(lua);
+            assert_eq!((marks - before.0, anchors), (6 * LINES, LINES));
 
             let start = std::time::Instant::now();
             let state = draw(Some(state));
@@ -1327,8 +1329,7 @@ mod tests {
             let start = std::time::Instant::now();
             runtime.exec("buf:clear_decorations('n')").unwrap();
             note("clear_decorations", start.elapsed());
-            assert_eq!(marks(lua), before);
-            assert!(held >= 8 * LINES, "{held}");
+            assert_eq!(held(lua), before);
         }
         for (what, mut all) in costs {
             all.sort();

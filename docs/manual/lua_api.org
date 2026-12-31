@@ -203,7 +203,7 @@ A decoration styles a piece of the buffer in every window that shows it, and mov
 { line = 3, fill = "diff.added" }            -- the background of a whole line
 { line = 3, sign = { "+", "diff.added" } }   -- one cell in the gutter
 #+end_src
-A group is a theme group name; an unknown one paints nothing. Text typed at either edge of a range is not part of it. A line item follows its line, and is dropped when the line is deleted together with its newline; a range is dropped once nothing of it is left. An undo does not bring a dropped item back. An empty buffer takes no line item.
+A group is a theme group name; an unknown one paints nothing. Text typed at either edge of a range is not part of it. A line item follows its line, and is dropped when the line is deleted together with its newline or joined onto the one before it; a range is dropped once nothing of it is left. An undo does not bring a dropped item back. An empty buffer takes no line item.
 
 Decorations paint over syntax and under diagnostics, overlays and selections. Where two meet, the later namespace in name order wins, and within a namespace the later item. A malformed item, a line that does not exist or an offset outside the text raises, and then no item of the call takes effect.
 - ~Buffer:set_decorations(namespace, items)~ :: Replace what ~namespace~ holds with ~items~.

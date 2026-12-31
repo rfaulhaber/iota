@@ -11,6 +11,7 @@ use crate::edit::{AppliedEdits, ByteRange, Edit, EditOp};
 use crate::encoding::Encoding;
 use crate::error::{Error, Result};
 use crate::io::FileIdentity;
+use crate::line_anchor::{LineAnchorId, LineAnchors};
 use crate::mark::{Bias, MarkId, MarkStore};
 use crate::search::{MATCH_CAP, Matches, SearchQuery, SearchSpec};
 use crate::syntax::{EditPoint, SyntaxDrain, SyntaxEdit, SyntaxLog};
@@ -67,6 +68,8 @@ pub struct Buffer {
     /// The top lines of the views on this buffer, stepped through every
     /// change beside the marks.
     scroll_anchors: ScrollAnchors,
+    /// Lines that something is attached to, stepped in the same way.
+    line_anchors: LineAnchors,
     /// Tree-structured edit history (§7). [`apply`](Buffer::apply) records into
     /// its pending group; callers form undo steps via
     /// [`commit_undo`](Buffer::commit_undo) (the [`Editor`](crate::editor::Editor)
@@ -104,6 +107,7 @@ impl Default for Buffer {
             version: 0,
             marks: MarkStore::new(),
             scroll_anchors: ScrollAnchors::default(),
+            line_anchors: LineAnchors::default(),
             undo: UndoTree::new(),
             undo_pending_at: None,
             damage: Damage::default(),
@@ -127,6 +131,7 @@ impl From<&str> for Buffer {
             version: 0,
             marks: MarkStore::new(),
             scroll_anchors: ScrollAnchors::default(),
+            line_anchors: LineAnchors::default(),
             undo: UndoTree::new(),
             undo_pending_at: None,
             damage: Damage::default(),
@@ -228,7 +233,7 @@ impl Buffer {
     }
 
     /// Mutate the store by `changes` (in the given order), remap marks and
-    /// scroll anchors, and bump the version once — without recording undo.
+    /// anchors, and bump the version once — without recording undo.
     ///
     /// Shared by [`apply`](Buffer::apply) (after normalization) and by
     /// [`undo`](Buffer::undo)/[`redo`](Buffer::redo), which replay recorded
@@ -256,11 +261,16 @@ impl Buffer {
                     });
                     self.scroll_anchors
                         .after_insert(&*self.store, *pos, text.len(), replacing);
+                    self.line_anchors
+                        .after_insert(&*self.store, *pos, text.len());
                 }
                 Edit::Delete { pos, text } => {
                     self.scroll_anchors
                         .before_delete(&*self.store, *pos, text.len());
+                    self.line_anchors
+                        .before_delete(&*self.store, *pos, text.len());
                     self.store.remove(*pos..*pos + text.len());
+                    self.line_anchors.after_delete(&*self.store, *pos);
                 }
             }
             if self.store.len_lines() == lines_before {
@@ -348,6 +358,13 @@ impl Buffer {
 
     /// Return the byte range `start..end` as a `String`.
     pub fn slice(&self, start: usize, end: usize) -> Result<String> {
+        self.check_range(start, end)?;
+        Ok(self.store.slice(start..end))
+    }
+
+    /// Whether `start..end` names text: the errors [`slice`](Buffer::slice)
+    /// gives, without building the text.
+    pub fn check_range(&self, start: usize, end: usize) -> Result<()> {
         if start > end {
             return Err(Error::InvalidRange { start, end });
         }
@@ -361,7 +378,7 @@ impl Buffer {
         if !self.store.is_char_boundary(end) {
             return Err(Error::NotCharBoundary { offset: end });
         }
-        Ok(self.store.slice(start..end))
+        Ok(())
     }
 
     // ── Search (docs/search.org §3–4) ─────────────────────────────────
@@ -993,6 +1010,44 @@ impl Buffer {
         self.scroll_anchors.set_acting(id);
     }
 
+    // ── Line anchors ─────────────────────────────────────────────────
+
+    /// Anchor each of `lines`, or none if one of them does not exist.
+    ///
+    /// An anchor dies with its line, at which point its id finds nothing.
+    /// Until then it is freed explicitly, like a mark.
+    pub fn create_line_anchors(&mut self, lines: &[usize]) -> Result<Vec<LineAnchorId>> {
+        let offsets = lines
+            .iter()
+            .map(|&line| self.line_to_byte(line))
+            .collect::<Result<Vec<usize>>>()?;
+        Ok(self.line_anchors.insert(&offsets))
+    }
+
+    /// The offset the anchored line starts at, or `None` once it is gone.
+    pub fn line_anchor(&self, id: LineAnchorId) -> Option<usize> {
+        self.line_anchors.offset(id)
+    }
+
+    /// The anchors whose lines start at `offsets`, in text order, each with
+    /// its own offset.
+    pub fn line_anchors_within(
+        &self,
+        offsets: RangeInclusive<usize>,
+    ) -> impl Iterator<Item = (usize, LineAnchorId)> {
+        self.line_anchors.within(offsets)
+    }
+
+    /// Free `ids`; those whose line is gone already are passed over.
+    pub fn remove_line_anchors(&mut self, ids: impl IntoIterator<Item = LineAnchorId>) {
+        self.line_anchors.remove(ids);
+    }
+
+    /// Number of live line anchors in this buffer.
+    pub fn line_anchor_count(&self) -> usize {
+        self.line_anchors.len()
+    }
+
     /// Validate that `offset` is a usable mark/position: in bounds and on a
     /// character boundary.
     fn validate_offset(&self, offset: usize) -> Result<()> {
@@ -1113,6 +1168,7 @@ impl Buffer {
             version: 0,
             marks: MarkStore::new(),
             scroll_anchors: ScrollAnchors::default(),
+            line_anchors: LineAnchors::default(),
             undo: UndoTree::new(),
             undo_pending_at: None,
             damage: Damage::default(),

@@ -401,8 +401,8 @@ impl UserData for BufferHandle {
         });
 
         // Styling that belongs to the buffer (docs/display.org DV-17), as
-        // opposed to a view's overlays: it is held by marks, so it moves with
-        // its text and every window on the buffer shows it.
+        // opposed to a view's overlays: it moves with its text, and every
+        // window on the buffer shows it.
         methods.add_method(
             "set_decorations",
             |lua, this, (namespace, items): (String, Table)| {

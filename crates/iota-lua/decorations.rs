@@ -2,25 +2,30 @@
 //! buffer (docs/display.org DV-17).
 //!
 //! One [`DecorationStore`] app-data map beside the diagnostic store: each
-//! buffer's items by namespace, every item held by marks in the buffer's own
-//! [`MarkStore`](iota_core::mark::MarkStore), so it moves with its text. An
-//! item starts at a mark that rides past text inserted there and ends at one
-//! that does not, so nothing typed at its edges joins it. Once the two meet
-//! the item is dead, and no edit can part them again: whatever is inserted
-//! between them moves the start past the end.
+//! buffer's items by namespace, all held by the buffer, so they move with its
+//! text.
+//!
+//! A styled range has two marks in the buffer's own
+//! [`MarkStore`](iota_core::mark::MarkStore): it starts at one that rides past
+//! text inserted there and ends at one that does not, so nothing typed at its
+//! edges joins it. Once the two meet the range is dead, and no edit can part
+//! them again: whatever is inserted between them moves the start past the end.
+//! A fill or a sign has a [line anchor](iota_core::line_anchor), which dies
+//! with its line.
 //!
 //! The render path reads back through [`merge_spans`] and [`line_marks`], and
 //! through [`epoch`], which tells a window that a buffer was decorated
-//! without an edit. [`settle`] frees what an edit killed.
+//! without an edit. [`prune`] frees the marks of dead ranges.
 
 use std::collections::{BTreeMap, HashMap};
 
 use iota_core::buffer::{Buffer, BufferId};
 use iota_core::damage::Damage;
 use iota_core::editor::Editor;
-use iota_core::error::Error;
+use iota_core::line_anchor::LineAnchorId;
 use iota_core::mark::{Bias, MarkId};
 use mlua::{ErrorContext, Lua, Table};
+use slotmap::SecondaryMap;
 
 use crate::error::LuaResultExt;
 use crate::highlight::{self, LineSpan, Paint};
@@ -49,40 +54,27 @@ struct StyledRange {
 
 /// A fill or a sign on one line.
 struct LineItem {
-    /// Where the line started. It stays behind when text is typed at the
-    /// line's start, so text of another line between it and `start` means
-    /// that the item's line was joined onto that one.
-    above: MarkId,
-    /// The first of the line's own text.
-    start: MarkId,
-    /// Just past the line's newline, or its text on a last line without one.
-    end: MarkId,
-    /// The line was the empty last one: `start` to `end` is the newline
-    /// before it, and the line is the one after `end`.
-    held_by_newline: bool,
-    /// The line was the last one and had no newline.
-    open: bool,
-    /// Bytes from `above` to `end` when they were last fitted to the line; 0
-    /// when an edit can call for fitting them again without changing that.
-    len: usize,
     mark: LineMark,
     seq: u64,
 }
 
-/// One namespace's items. Both lists are sorted by start, which no edit
-/// disturbs: marks of one bias keep their order.
+/// One namespace's items.
 #[derive(Default)]
 struct Namespace {
+    /// Sorted by start, which no edit disturbs: marks of one bias keep their
+    /// order.
     ranges: Vec<StyledRange>,
-    lines: Vec<LineItem>,
+    /// One anchor per item. An item whose line is gone is not found any more,
+    /// and a later one takes its slot.
+    lines: SecondaryMap<LineAnchorId, LineItem>,
     next_seq: u64,
-    /// How many items were left when all of them were last settled.
-    settled: usize,
+    /// How many ranges were left when all of them were last pruned.
+    pruned: usize,
 }
 
 #[derive(Default)]
 struct BufferDecorations {
-    /// Namespaces paint in name order. An empty one is not kept.
+    /// Namespaces paint in name order.
     namespaces: BTreeMap<String, Namespace>,
     epoch: u64,
 }
@@ -119,116 +111,6 @@ impl StyledRange {
     }
 }
 
-impl LineItem {
-    /// Where an item on `line` has its `start` and `end`, and the item, its
-    /// marks yet to be made. `None` in an empty buffer, where nothing could
-    /// hold it.
-    fn place(
-        buffer: &Buffer,
-        line: usize,
-        (start, end, terminated): (usize, usize, bool),
-        mark: LineMark,
-        seq: u64,
-    ) -> Option<(usize, usize, Self)> {
-        let held_by_newline = start == end;
-        let start = if held_by_newline {
-            let before = line.checked_sub(1)?;
-            let content = buffer.line_content_len_bytes(before).ok()?;
-            buffer.line_to_byte(before).ok()? + content
-        } else {
-            start
-        };
-        let item = Self {
-            above: MarkId::default(),
-            start: MarkId::default(),
-            end: MarkId::default(),
-            held_by_newline,
-            open: !terminated,
-            len: if terminated { end - start } else { 0 },
-            mark,
-            seq,
-        };
-        Some((start, end, item))
-    }
-
-    fn is_dead(&self, buffer: &Buffer) -> bool {
-        at(buffer, self.start) >= at(buffer, self.end)
-    }
-
-    fn free(&self, buffer: &mut Buffer) {
-        for mark in [self.above, self.start, self.end] {
-            buffer.remove_mark(mark);
-        }
-    }
-
-    /// The line the item is on; `None` once it is dead, and while its line
-    /// is joined onto the end of another.
-    fn line(&self, buffer: &Buffer) -> Option<usize> {
-        if self.is_dead(buffer) {
-            return None;
-        }
-        if self.held_by_newline {
-            return buffer.byte_to_line(at(buffer, self.end)).ok();
-        }
-        let line = buffer.byte_to_line(at(buffer, self.start)).ok()?;
-        (buffer.line_to_byte(line).ok()? >= at(buffer, self.above)).then_some(line)
-    }
-
-    /// Fit the marks to the line as it is after an edit. A newline typed in
-    /// the line ends it sooner than `end` says, and deleting what is left of
-    /// it must not leave the item on the text that followed. Returns whether
-    /// `start` moved.
-    fn fit(&mut self, buffer: &mut Buffer) -> bool {
-        if self.len != 0 && at(buffer, self.end) - at(buffer, self.above) == self.len {
-            return false;
-        }
-        let Some((start, end, terminated)) = self
-            .line(buffer)
-            .and_then(|line| line_bounds(buffer, line).ok())
-        else {
-            return false;
-        };
-        let was_held_by_newline = self.held_by_newline;
-        if was_held_by_newline {
-            if !terminated {
-                return false;
-            }
-            self.held_by_newline = false;
-            let _ = buffer.set_mark(self.start, start);
-        }
-        // What follows `end` on the line is another line's text, joined to
-        // this one, unless it is this line's newline or was typed at the end
-        // of the buffer.
-        let reach = at(buffer, self.end);
-        let own = was_held_by_newline
-            || self.open
-            || reach >= end
-            || matches!(buffer.char_at(reach), Ok('\n' | '\r'));
-        let reach = if own { end } else { reach };
-        let _ = buffer.set_mark(self.above, start);
-        let _ = buffer.set_mark(self.end, reach);
-        self.open = own && !terminated;
-        self.len = if own && terminated { end - start } else { 0 };
-        was_held_by_newline
-    }
-}
-
-/// Where `line` starts and ends, its newline included, and whether it has
-/// one.
-fn line_bounds(buffer: &Buffer, line: usize) -> Result<(usize, usize, bool), Error> {
-    let start = buffer.line_to_byte(line)?;
-    let (end, terminated) = line_end(buffer, line)?;
-    Ok((start, end, terminated))
-}
-
-fn line_end(buffer: &Buffer, line: usize) -> Result<(usize, bool), Error> {
-    if line + 1 < buffer.len_lines() {
-        Ok((buffer.line_to_byte(line + 1)?, true))
-    } else {
-        Ok((buffer.len_bytes(), false))
-    }
-}
-
 impl Namespace {
     fn len(&self) -> usize {
         self.ranges.len() + self.lines.len()
@@ -236,34 +118,26 @@ impl Namespace {
 
     fn free(&self, buffer: &mut Buffer) {
         self.ranges.iter().for_each(|range| range.free(buffer));
-        self.lines.iter().for_each(|item| item.free(buffer));
+        buffer.remove_line_anchors(self.lines.keys());
     }
 
-    /// Take in `new`, whose items count as later than the ones here. Items
+    /// Take in `new`, whose items count as later than the ones here. Ranges
     /// that start past those cost only themselves; others cost a sort.
     fn append(&mut self, buffer: &Buffer, mut new: Namespace) {
-        if self.len() == 0 {
-            *self = new;
-            self.index_ends(buffer, 0);
-            return;
+        for (id, mut item) in new.lines.drain() {
+            item.seq += self.next_seq;
+            self.lines.insert(id, item);
         }
         for range in &mut new.ranges {
             range.seq += self.next_seq;
         }
-        for item in &mut new.lines {
-            item.seq += self.next_seq;
-        }
         self.next_seq += new.next_seq;
 
-        let follow = |last: Option<MarkId>, first: Option<MarkId>| match (last, first) {
-            (Some(last), Some(first)) => at(buffer, last) <= at(buffer, first),
+        let from = self.ranges.len();
+        let sorted = match (self.ranges.last(), new.ranges.first()) {
+            (Some(last), Some(first)) => at(buffer, last.start) <= at(buffer, first.start),
             _ => true,
         };
-        let from = self.ranges.len();
-        let sorted = follow(
-            self.ranges.last().map(|range| range.start),
-            new.ranges.first().map(|range| range.start),
-        );
         self.ranges.append(&mut new.ranges);
         if sorted {
             self.index_ends(buffer, from);
@@ -271,15 +145,6 @@ impl Namespace {
             self.ranges
                 .sort_by_cached_key(|range| at(buffer, range.start));
             self.index_ends(buffer, 0);
-        }
-
-        let sorted = follow(
-            self.lines.last().map(|item| item.start),
-            new.lines.first().map(|item| item.start),
-        );
-        self.lines.append(&mut new.lines);
-        if !sorted {
-            self.lines.sort_by_cached_key(|item| at(buffer, item.start));
         }
     }
 
@@ -299,14 +164,16 @@ impl Namespace {
         }
     }
 
-    /// Free the dead items that start at or after `from`, and fit the line
-    /// items there to their lines.
-    fn settle(&mut self, buffer: &mut Buffer, from: usize) {
+    /// Free the dead among the ranges that start at `from..=to`.
+    fn prune(&mut self, buffer: &mut Buffer, from: usize, to: usize) {
         let first = self
             .ranges
             .partition_point(|range| at(buffer, range.start) < from);
         let mut dead = false;
         for range in &self.ranges[first..] {
+            if at(buffer, range.start) > to {
+                break;
+            }
             if range.is_dead(buffer) {
                 range.free(buffer);
                 dead = true;
@@ -317,34 +184,14 @@ impl Namespace {
                 .retain(|range| buffer.mark_offset(range.end).is_some());
             self.index_ends(buffer, first);
         }
-
-        let first = self
-            .lines
-            .partition_point(|item| at(buffer, item.start) < from);
-        let (mut dead, mut moved) = (false, false);
-        for item in &mut self.lines[first..] {
-            if item.is_dead(buffer) {
-                item.free(buffer);
-                dead = true;
-            } else {
-                moved |= item.fit(buffer);
-            }
-        }
-        if dead {
-            self.lines
-                .retain(|item| buffer.mark_offset(item.end).is_some());
-        }
-        if moved {
-            self.lines.sort_by_cached_key(|item| at(buffer, item.start));
-        }
     }
 
-    /// Whether so many items came since the last full settling that another
-    /// costs no more than they did. A buffer no window shows is settled by
+    /// Whether so many ranges came since the last full pruning that another
+    /// costs no more than they did. A buffer no window shows is pruned by
     /// nothing else.
     fn is_overgrown(&self) -> bool {
         const SMALL: usize = 1024;
-        self.len() > 2 * self.settled.max(SMALL)
+        self.ranges.len() > 2 * self.pruned.max(SMALL)
     }
 }
 
@@ -436,15 +283,15 @@ fn parse(lua: &Lua, items: &Table) -> mlua::Result<NewItems> {
     Ok(new)
 }
 
-/// Hold `items` by marks. An item that names no place in the text raises and
-/// leaves no mark behind.
+/// Hold `items` in the buffer. An item that names no place in the text raises and
+/// leaves nothing behind.
 fn hold(buffer: &mut Buffer, items: NewItems) -> mlua::Result<Namespace> {
     let next_seq = items.len() as u64;
     let NewItems { mut ranges, lines } = items;
     let paints = |range: &NewRange| range.style.is_some() && range.from < range.to;
     for range in ranges.iter().filter(|range| !paints(range)) {
         buffer
-            .slice(range.from, range.to)
+            .check_range(range.from, range.to)
             .to_lua()
             .with_context(|_| nth(range.seq))?;
     }
@@ -453,24 +300,11 @@ fn hold(buffer: &mut Buffer, items: NewItems) -> mlua::Result<Namespace> {
         ranges.sort_by_key(|range| range.from);
     }
 
-    // `(start, end, item)`, the item without its marks.
-    let mut placed = Vec::with_capacity(lines.len());
-    // Items mostly come line by line, and where one ends the next starts.
-    let mut next = (0, 0);
-    for NewLine { line, mark, seq } in lines {
-        let bounds = if line == next.0 && line < buffer.len_lines() {
-            line_end(buffer, line).map(|(end, terminated)| (next.1, end, terminated))
-        } else {
-            line_bounds(buffer, line)
-        };
-        let bounds = bounds.to_lua().with_context(|_| nth(seq))?;
-        next = (line + 1, bounds.1);
-        if let Some(mark) = mark {
-            placed.extend(LineItem::place(buffer, line, bounds, mark, seq));
-        }
-    }
-    if !placed.is_sorted_by_key(|&(start, ..)| start) {
-        placed.sort_by_key(|&(start, ..)| start);
+    for new in &lines {
+        buffer
+            .line_to_byte(new.line)
+            .to_lua()
+            .with_context(|_| nth(new.seq))?;
     }
 
     let wanted = ranges
@@ -497,32 +331,20 @@ fn hold(buffer: &mut Buffer, items: NewItems) -> mlua::Result<Namespace> {
         })
         .collect();
 
-    // Every offset here is one the buffer gave for a line, so creating these
-    // cannot fail.
-    let wanted = placed.iter().flat_map(|&(start, end, ref item)| {
-        let above = if item.held_by_newline { end } else { start };
-        [
-            (above, Bias::Before),
-            (start, Bias::After),
-            (end, Bias::Before),
-        ]
-    });
-    let marks = buffer.create_marks(wanted).to_lua()?;
-    let lines = placed
+    // An empty buffer has nothing to hold a line.
+    let lines: Vec<(usize, LineItem)> = lines
         .into_iter()
-        .zip(marks.as_chunks().0)
-        .map(|((_, _, item), &[above, start, end])| LineItem {
-            above,
-            start,
-            end,
-            ..item
-        })
+        .filter(|_| !buffer.is_empty())
+        .filter_map(|NewLine { line, mark, seq }| Some((line, LineItem { mark: mark?, seq })))
         .collect();
+    let numbers: Vec<usize> = lines.iter().map(|&(line, _)| line).collect();
+    let anchors = buffer.create_line_anchors(&numbers).to_lua()?;
+    let items = lines.into_iter().map(|(_, item)| item);
     Ok(Namespace {
         ranges,
-        lines,
+        lines: anchors.into_iter().zip(items).collect(),
         next_seq,
-        settled: 0,
+        pruned: 0,
     })
 }
 
@@ -584,8 +406,8 @@ fn install(
             let namespace = record.namespaces.entry(name).or_default();
             namespace.append(buffer, new);
             if namespace.is_overgrown() {
-                namespace.settle(buffer, 0);
-                namespace.settled = namespace.len();
+                namespace.prune(buffer, 0, usize::MAX);
+                namespace.pruned = namespace.ranges.len();
             }
         } else if old.is_none() {
             return;
@@ -595,26 +417,15 @@ fn install(
     Ok(())
 }
 
-/// Forget a closed buffer's decorations. Their marks went with it.
+/// Forget a closed buffer's decorations. What held them went with it.
 pub(crate) fn remove(lua: &Lua, id: BufferId) {
     with_store(lua, |store| store.map.remove(&id));
 }
 
-/// Bring `id`'s decorations up to date with the edits that caused `damage`:
-/// free the dead ones and fit line items to their lines. Items before the
-/// damaged text are not touched. The renderer calls this with each damage it
-/// drains, so an item is fitted between one key and the next.
-pub fn settle(lua: &Lua, id: BufferId, damage: &Damage) {
-    let Some(line) = damage
-        .lines
-        .first()
-        .copied()
-        .into_iter()
-        .chain(damage.from)
-        .min()
-    else {
-        return;
-    };
+/// Free the ranges that the edits behind `damage` killed. Nothing shows them
+/// already, but their marks cost every later edit. A dead range lies where the
+/// text it covered was, so only damaged lines are searched.
+pub fn prune(lua: &Lua, id: BufferId, damage: &Damage) {
     let Some(mut store) = lua.app_data_mut::<DecorationStore>() else {
         return;
     };
@@ -627,12 +438,21 @@ pub fn settle(lua: &Lua, id: BufferId, damage: &Damage) {
     let Some(buffer) = editor.buffer_mut(id) else {
         return;
     };
-    // One line sooner, where the newline that holds an empty last line is.
-    let from = buffer.line_to_byte(line.saturating_sub(1)).unwrap_or(0);
-    record.namespaces.retain(|_, namespace| {
-        namespace.settle(buffer, from);
-        namespace.len() > 0
-    });
+    let tail = damage.from.unwrap_or(usize::MAX);
+    let single = damage.lines.iter().take_while(|&&line| line < tail);
+    let spans: Vec<(usize, usize)> = single
+        .map(|&line| (line, line + 1))
+        .chain(damage.from.map(|line| (line, usize::MAX)))
+        .filter_map(|(line, next)| {
+            let end = buffer.line_to_byte(next).unwrap_or(usize::MAX);
+            Some((buffer.line_to_byte(line).ok()?, end))
+        })
+        .collect();
+    for namespace in record.namespaces.values_mut() {
+        for &(from, to) in &spans {
+            namespace.prune(buffer, from, to);
+        }
+    }
 }
 
 /// A counter that moves whenever `id`'s decorations change without an edit.
@@ -659,7 +479,7 @@ pub fn merge_spans(
     let Some(store) = lua.app_data_ref::<DecorationStore>() else {
         return spans;
     };
-    let Some(record) = store.map.get(&id).filter(|r| !r.namespaces.is_empty()) else {
+    let Some(record) = store.map.get(&id) else {
         return spans;
     };
     let lines = highlight::line_extents(buffer, indices);
@@ -726,20 +546,22 @@ pub fn line_marks(
     let (Some(&first), Some(&last)) = (indices.first(), indices.last()) else {
         return out;
     };
-    // One line sooner, where the newline that holds an empty last line is.
-    let lo = buffer.line_to_byte(first.saturating_sub(1)).unwrap_or(0);
-    let hi = line_bounds(buffer, last).map_or(buffer.len_bytes(), |(_, end, _)| end);
+    let (Ok(lo), Ok(hi)) = (buffer.line_to_byte(first), buffer.line_to_byte(last)) else {
+        return out;
+    };
+    let anchored: Vec<(usize, LineAnchorId)> = buffer
+        .line_anchors_within(lo..=hi)
+        .filter_map(|(offset, anchor)| Some((buffer.byte_to_line(offset).ok()?, anchor)))
+        .filter(|(line, _)| indices.binary_search(line).is_ok())
+        .collect();
     for Namespace { lines, .. } in record.namespaces.values() {
-        let from = lines.partition_point(|item| at(buffer, item.start) < lo);
-        let mut found: Vec<(u64, usize, &LineMark)> = lines[from..]
+        let mut found: Vec<(usize, &LineItem)> = anchored
             .iter()
-            .take_while(|item| at(buffer, item.start) < hi)
-            .filter_map(|item| Some((item.seq, item.line(buffer)?, &item.mark)))
-            .filter(|(_, line, _)| indices.binary_search(line).is_ok())
+            .filter_map(|&(line, anchor)| Some((line, lines.get(anchor)?)))
             .collect();
-        found.sort_unstable_by_key(|&(seq, ..)| seq);
-        for (_, line, mark) in found {
-            out.entry(line).or_default().push(mark.clone());
+        found.sort_unstable_by_key(|(_, item)| item.seq);
+        for (line, item) in found {
+            out.entry(line).or_default().push(item.mark.clone());
         }
     }
     out
@@ -804,11 +626,14 @@ mod tests {
     /// What a render does with the damage of the edits before it.
     fn rendered(runtime: &LuaRuntime, id: BufferId) {
         let damage = edit(runtime, id, Buffer::take_damage);
-        settle(runtime.lua(), id, &damage);
+        prune(runtime.lua(), id, &damage);
     }
 
-    fn mark_count(runtime: &LuaRuntime, id: BufferId) -> usize {
-        with_buffer(runtime, id, Buffer::mark_count)
+    /// Marks and line anchors in the buffer.
+    fn held(runtime: &LuaRuntime, id: BufferId) -> usize {
+        with_buffer(runtime, id, |buffer| {
+            buffer.mark_count() + buffer.line_anchor_count()
+        })
     }
 
     /// The styled text of `lines`, in order: `(line, text, style)`.
@@ -907,7 +732,7 @@ mod tests {
     #[tokio::test]
     async fn an_emptied_range_is_dropped_and_its_marks_are_freed() {
         let (runtime, id) = setup("one two three\n");
-        let baseline = mark_count(&runtime, id);
+        let baseline = held(&runtime, id);
         runtime
             .exec("buf:set_decorations('n', { { from = 4, to = 7, group = '1' } })")
             .unwrap();
@@ -915,9 +740,9 @@ mod tests {
         assert!(styled(&runtime, id, &[0]).is_empty());
         runtime.exec("buf:insert(3, ' two ')").unwrap();
         assert!(styled(&runtime, id, &[0]).is_empty());
-        assert_eq!(mark_count(&runtime, id), baseline + 2);
+        assert_eq!(held(&runtime, id), baseline + 2);
         rendered(&runtime, id);
-        assert_eq!(mark_count(&runtime, id), baseline);
+        assert_eq!(held(&runtime, id), baseline);
     }
 
     // ── Line items ───────────────────────────────────────────────────
@@ -976,13 +801,11 @@ mod tests {
         let (runtime, id) = setup("a\nb");
         put_signs(&runtime, &[(1, "b")]);
         runtime.exec("buf:insert(3, 'cd')").unwrap();
-        rendered(&runtime, id);
         runtime.exec("buf:delete(2, 3)").unwrap();
         assert_eq!(with_buffer(&runtime, id, Buffer::text), "a\ncd");
         assert_eq!(signs(&runtime, id), [sign(1, "b")]);
         // Once it has a newline, that is enough to hold them.
         runtime.exec("buf:insert(4, '\\n')").unwrap();
-        rendered(&runtime, id);
         runtime.exec("buf:delete(2, 4)").unwrap();
         assert_eq!(with_buffer(&runtime, id, Buffer::text), "a\n\n");
         assert_eq!(signs(&runtime, id), [sign(1, "b")]);
@@ -990,14 +813,14 @@ mod tests {
 
     #[tokio::test]
     async fn an_undo_does_not_bring_a_dropped_item_back() {
-        for settled in [false, true] {
+        for drawn in [false, true] {
             let (runtime, id) = setup("a\nb\nc\n");
             put_signs(&runtime, &[(1, "b")]);
             runtime
                 .exec("buf:add_decorations('n', { { from = 4, to = 5, group = '1' } })")
                 .unwrap();
             edit(&runtime, id, |buffer| buffer.delete(2, 6).unwrap());
-            if settled {
+            if drawn {
                 rendered(&runtime, id);
             }
             edit(&runtime, id, |buffer| buffer.undo().unwrap());
@@ -1010,7 +833,7 @@ mod tests {
     #[tokio::test]
     async fn replacing_the_whole_text_drops_every_item() {
         let (runtime, id) = setup("a\nb\n");
-        let baseline = mark_count(&runtime, id);
+        let baseline = held(&runtime, id);
         put_signs(&runtime, &[(0, "a"), (1, "b"), (2, "end")]);
         edit(&runtime, id, |buffer| {
             let len = buffer.len_bytes();
@@ -1026,38 +849,68 @@ mod tests {
         });
         assert_eq!(signs(&runtime, id), []);
         rendered(&runtime, id);
-        assert_eq!(mark_count(&runtime, id), baseline);
-    }
-
-    /// The line's own newline is on the line below by the time the line is
-    /// deleted.
-    #[tokio::test]
-    async fn a_line_opened_below_does_not_inherit_a_deleted_lines_items() {
-        let (runtime, id) = setup("a\nb\nc\n");
-        put_signs(&runtime, &[(1, "b")]);
-        runtime.exec("buf:insert(3, '\\nbelow')").unwrap();
-        rendered(&runtime, id);
-        assert_eq!(signs(&runtime, id), [sign(1, "b")]);
-        runtime.exec("buf:delete(2, 4)").unwrap();
-        assert_eq!(with_buffer(&runtime, id, Buffer::text), "a\nbelow\nc\n");
-        assert_eq!(signs(&runtime, id), []);
+        assert_eq!(held(&runtime, id), baseline);
     }
 
     #[tokio::test]
-    async fn a_line_joined_onto_another_does_not_mark_it() {
+    async fn a_line_joined_onto_another_loses_its_items() {
         let (runtime, id) = setup("a\nb\nc\n");
         put_signs(&runtime, &[(0, "a"), (1, "b")]);
         runtime.exec("buf:delete(1, 2)").unwrap();
         assert_eq!(with_buffer(&runtime, id, Buffer::text), "ab\nc\n");
         assert_eq!(signs(&runtime, id), [sign(0, "a")]);
-        rendered(&runtime, id);
-        // Neither line was deleted, so splitting the two again shows both.
+        // As for a deleted line, splitting the two again does not return it.
         edit(&runtime, id, |buffer| buffer.undo().unwrap());
-        assert_eq!(signs(&runtime, id), [sign(0, "a"), sign(1, "b")]);
-        // The first has its newline back, which holds it once it is emptied.
-        rendered(&runtime, id);
-        runtime.exec("buf:delete(0, 1)").unwrap();
-        assert_eq!(signs(&runtime, id), [sign(0, "a"), sign(1, "b")]);
+        assert_eq!(signs(&runtime, id), [sign(0, "a")]);
+        // At the start of a line the deleted text leaves nothing to join.
+        put_signs(&runtime, &[(1, "b")]);
+        runtime.exec("buf:delete(0, 2)").unwrap();
+        assert_eq!(with_buffer(&runtime, id, Buffer::text), "b\nc\n");
+        assert_eq!(signs(&runtime, id), [sign(0, "b")]);
+    }
+
+    #[tokio::test]
+    async fn deleting_the_first_half_of_a_split_line_drops_its_items() {
+        let (runtime, id) = setup("a\nfoo bar\nc\n");
+        put_signs(&runtime, &[(1, "foo")]);
+        runtime
+            .exec("buf:delete(5, 6) buf:insert(5, '\\n')")
+            .unwrap();
+        assert_eq!(signs(&runtime, id), [sign(1, "foo")]);
+        runtime.exec("buf:delete(2, 6)").unwrap();
+        assert_eq!(with_buffer(&runtime, id, Buffer::text), "a\nbar\nc\n");
+        assert_eq!(signs(&runtime, id), []);
+    }
+
+    #[tokio::test]
+    async fn a_line_opened_below_does_not_inherit_a_deleted_lines_items() {
+        let (runtime, id) = setup("a\nb\nc\n");
+        put_signs(&runtime, &[(1, "b")]);
+        runtime
+            .exec("buf:insert(3, '\\nbelow') buf:delete(2, 4)")
+            .unwrap();
+        assert_eq!(with_buffer(&runtime, id, Buffer::text), "a\nbelow\nc\n");
+        assert_eq!(signs(&runtime, id), []);
+    }
+
+    #[tokio::test]
+    async fn text_typed_on_an_empty_last_line_keeps_its_items() {
+        let (runtime, id) = setup("out\n");
+        put_signs(&runtime, &[(1, "end")]);
+        runtime.exec("buf:insert(4, 'typed')").unwrap();
+        runtime.exec("buf:delete(0, 4)").unwrap();
+        assert_eq!(with_buffer(&runtime, id, Buffer::text), "typed");
+        assert_eq!(signs(&runtime, id), [sign(0, "end")]);
+    }
+
+    #[tokio::test]
+    async fn text_typed_before_a_last_line_keeps_its_items() {
+        let (runtime, id) = setup("a\nb");
+        put_signs(&runtime, &[(1, "b")]);
+        runtime.exec("buf:insert(2, 'xyz')").unwrap();
+        runtime.exec("buf:delete(5, 6)").unwrap();
+        assert_eq!(with_buffer(&runtime, id, Buffer::text), "a\nxyz");
+        assert_eq!(signs(&runtime, id), [sign(1, "b")]);
     }
 
     #[tokio::test]
@@ -1069,20 +922,18 @@ mod tests {
         assert_eq!(signs(&runtime, id), [sign(2, "end")]);
         runtime.exec("buf:insert(4, 'text')").unwrap();
         assert_eq!(signs(&runtime, id), [sign(2, "end")]);
-        rendered(&runtime, id);
         // With a newline of its own it is a line like any other.
         runtime.exec("buf:insert(8, '\\nlast')").unwrap();
-        rendered(&runtime, id);
         assert_eq!(signs(&runtime, id), [sign(2, "end")]);
         runtime.exec("buf:delete(4, 9)").unwrap();
         assert_eq!(with_buffer(&runtime, id, Buffer::text), "a\nb\nlast");
         assert_eq!(signs(&runtime, id), []);
 
         let (runtime, id) = setup("");
-        let baseline = mark_count(&runtime, id);
+        let baseline = held(&runtime, id);
         put_signs(&runtime, &[(0, "x")]);
         assert_eq!(signs(&runtime, id), []);
-        assert_eq!(mark_count(&runtime, id), baseline);
+        assert_eq!(held(&runtime, id), baseline);
     }
 
     // ── Order, errors, bookkeeping ───────────────────────────────────
@@ -1125,8 +976,23 @@ mod tests {
         );
         // An added item is later than all there are.
         runtime
-            .exec("buf:add_decorations('a', { { from = 3, to = 5, group = '3' } })")
+            .exec(
+                r#"buf:add_decorations("a", {
+                     { from = 3, to = 5, group = "3" }, { line = 0, fill = "3" },
+                   })"#,
+            )
             .unwrap();
+        let added = vec![LineMark::Fill(three)];
+        assert_eq!(
+            marks(&runtime),
+            [
+                pair(one, "1").to_vec(),
+                pair(two, "2").to_vec(),
+                added,
+                pair(three, "3").to_vec()
+            ]
+            .concat()
+        );
         assert_eq!(
             styled(&runtime, id, &[0]),
             [
@@ -1141,7 +1007,7 @@ mod tests {
     async fn a_malformed_item_raises_and_changes_nothing() {
         let (runtime, id) = setup("one\ntw\u{f6}\n");
         put_signs(&runtime, &[(0, "kept")]);
-        let (marks, before) = (mark_count(&runtime, id), epoch(runtime.lua(), id));
+        let (marks, before) = (held(&runtime, id), epoch(runtime.lua(), id));
         for bad in [
             "{}",
             "'text'",
@@ -1172,7 +1038,7 @@ mod tests {
                     "{bad}: {err}"
                 );
                 assert_eq!(signs(&runtime, id), [sign(0, "kept")], "{bad}");
-                assert_eq!(mark_count(&runtime, id), marks, "{bad}");
+                assert_eq!(held(&runtime, id), marks, "{bad}");
             }
         }
         assert_eq!(epoch(runtime.lua(), id), before);
@@ -1181,7 +1047,7 @@ mod tests {
     #[tokio::test]
     async fn an_unknown_group_paints_nothing() {
         let (runtime, id) = setup("one\n");
-        let baseline = mark_count(&runtime, id);
+        let baseline = held(&runtime, id);
         runtime
             .exec(
                 r#"buf:set_decorations("n", {
@@ -1193,14 +1059,14 @@ mod tests {
             .unwrap();
         assert!(styled(&runtime, id, &[0]).is_empty());
         assert_eq!(signs(&runtime, id), []);
-        assert_eq!(mark_count(&runtime, id), baseline);
+        assert_eq!(held(&runtime, id), baseline);
     }
 
     #[tokio::test]
     async fn every_change_moves_the_epoch_and_clearing_nothing_does_not() {
         let (runtime, id) = setup("one\n");
         let lua = runtime.lua();
-        let baseline = mark_count(&runtime, id);
+        let baseline = held(&runtime, id);
         let mut last = epoch(lua, id);
         for (code, moves) in [
             ("buf:clear_decorations('n')", false),
@@ -1227,7 +1093,7 @@ mod tests {
             assert_eq!(after > last, moves, "{code}");
             last = after;
         }
-        assert_eq!(mark_count(&runtime, id), baseline);
+        assert_eq!(held(&runtime, id), baseline);
         put_signs(&runtime, &[(0, "x")]);
         runtime.exec("buf:close()").unwrap();
         assert_eq!(epoch(lua, id), 0, "a closed buffer is forgotten");
@@ -1248,7 +1114,7 @@ mod tests {
                    end"#,
             )
             .unwrap();
-        let marks = mark_count(&runtime, id);
+        let marks = held(&runtime, id);
         assert!(marks < 6000, "{marks} marks for one line");
     }
 
@@ -1262,19 +1128,23 @@ mod tests {
         *state
     }
 
-    /// A character of the model text: its index in the first text, if it was
-    /// there, and the first lines and the ranges it is part of, as text typed
-    /// inside one is.
+    /// A character of the model text, with what covers it: the line items of
+    /// its line and the ranges it is part of. A line's items are on each of
+    /// its characters, the newline included, so what is left of the line after
+    /// an edit says which line it is.
     #[derive(Clone)]
     struct Cell {
         ch: char,
-        id: Option<usize>,
         lines: Vec<usize>,
         ranges: Vec<usize>,
     }
 
     struct Model {
         cells: Vec<Cell>,
+        /// The items of an empty last line, which has no characters.
+        end: Vec<usize>,
+        /// How many line items there were.
+        items: usize,
         /// The namespace of each range, by its number, which is also the
         /// order they were given in.
         namespaces: Vec<usize>,
@@ -1298,34 +1168,83 @@ mod tests {
             self.cells[..index].iter().map(|c| c.ch.len_utf8()).sum()
         }
 
-        /// Text joins a range or a line only between two characters of it.
+        fn starts_line(&self, at: usize) -> bool {
+            at == 0 || self.cells[at - 1].ch == '\n'
+        }
+
+        /// The cells from `at` to the end of its line, newline included.
+        fn rest_of_line(&mut self, at: usize) -> &mut [Cell] {
+            let rest = &mut self.cells[at..];
+            let len = rest.iter().position(|cell| cell.ch == '\n');
+            let len = len.map_or(rest.len(), |newline| newline + 1);
+            &mut rest[..len]
+        }
+
         fn step(&mut self, change: &Edit) {
             let at = self.cell_at(change.pos());
             match change {
-                Edit::Insert { text, .. } => {
-                    let around = at
-                        .checked_sub(1)
-                        .and_then(|before| Some((&self.cells[before], self.cells.get(at)?)));
-                    let shared = |of: fn(&Cell) -> &Vec<usize>| -> Vec<usize> {
-                        let Some((before, after)) = around else {
-                            return Vec::new();
-                        };
-                        let both = of(before).iter().filter(|&id| of(after).contains(id));
-                        both.copied().collect()
-                    };
-                    let (lines, ranges) = (shared(|cell| &cell.lines), shared(|cell| &cell.ranges));
-                    self.cells.splice(
-                        at..at,
-                        text.chars().map(|ch| Cell {
-                            ch,
-                            id: None,
-                            lines: lines.clone(),
-                            ranges: ranges.clone(),
-                        }),
-                    );
+                Edit::Insert { text, .. } => self.insert(at, text),
+                Edit::Delete { text, .. } => self.delete(at, text.chars().count()),
+            }
+        }
+
+        fn insert(&mut self, at: usize, text: &str) {
+            // Text joins a range only between two characters of it.
+            let ranges: Vec<usize> = match (at.checked_sub(1), self.cells.get(at)) {
+                (Some(before), Some(after)) => {
+                    let before = self.cells[before].ranges.iter();
+                    let both = before.filter(|range| after.ranges.contains(range));
+                    both.copied().collect()
                 }
-                Edit::Delete { text, .. } => {
-                    self.cells.drain(at..at + text.chars().count());
+                _ => Vec::new(),
+            };
+            let starts_line = self.starts_line(at);
+            let owned = match self.cells.get(at) {
+                Some(cell) => cell.lines.clone(),
+                None if starts_line => std::mem::take(&mut self.end),
+                None => self.cells[at - 1].lines.clone(),
+            };
+            // An inserted newline ends the line: what follows it is another
+            // one. Only at the start of a line with text is it the text before
+            // the newline that is another line's.
+            let parts: Vec<&str> = text.split_inclusive('\n').collect();
+            let pushes_down = starts_line && at < self.cells.len();
+            let own = match pushes_down {
+                true if text.ends_with('\n') => None,
+                true => Some(parts.len() - 1),
+                false => Some(0),
+            };
+            if !pushes_down && text.contains('\n') {
+                for cell in self.rest_of_line(at) {
+                    cell.lines.clear();
+                }
+            }
+            let cells: Vec<Cell> = parts
+                .iter()
+                .enumerate()
+                .flat_map(|(part, text)| text.chars().map(move |ch| (part, ch)))
+                .map(|(part, ch)| Cell {
+                    ch,
+                    lines: match own == Some(part) {
+                        true => owned.clone(),
+                        false => Vec::new(),
+                    },
+                    ranges: ranges.clone(),
+                })
+                .collect();
+            self.cells.splice(at..at, cells);
+        }
+
+        fn delete(&mut self, at: usize, len: usize) {
+            self.cells.drain(at..at + len);
+            if at == self.cells.len() {
+                self.end.clear();
+            }
+            // What is left of the last line joins the text before the cut.
+            if !self.starts_line(at) {
+                let onto = self.cells[at - 1].lines.clone();
+                for cell in self.rest_of_line(at) {
+                    cell.lines.clone_from(&onto);
                 }
             }
         }
@@ -1337,27 +1256,39 @@ mod tests {
         fn lines(&self) -> Vec<&[Cell]> {
             let mut lines: Vec<&[Cell]> =
                 self.cells.split_inclusive(|cell| cell.ch == '\n').collect();
-            if self.cells.last().is_none_or(|cell| cell.ch == '\n') {
+            if self.starts_line(self.cells.len()) {
                 lines.push(&[]);
             }
             lines
         }
+
+        /// What [`signs`] should say.
+        fn signs(&self) -> Vec<(usize, String)> {
+            let mut out: Vec<(usize, String)> = Vec::new();
+            for (line, cells) in self.lines().into_iter().enumerate() {
+                let items = cells.first().map_or(&self.end, |cell| &cell.lines);
+                out.extend(items.iter().map(|item| (line, item.to_string())));
+            }
+            out.sort();
+            out
+        }
     }
 
-    /// Both lists sorted, and every entry's `furthest` the one it claims.
+    fn dead_ranges(runtime: &LuaRuntime, id: BufferId) -> usize {
+        let store = runtime.lua().app_data_ref::<DecorationStore>().unwrap();
+        with_buffer(runtime, id, |buffer| {
+            let ranges = store.map[&id].namespaces.values().flat_map(|n| &n.ranges);
+            ranges.filter(|range| range.is_dead(buffer)).count()
+        })
+    }
+
+    /// The ranges sorted, and every entry's `furthest` the one it claims.
     fn assert_ordered(runtime: &LuaRuntime, id: BufferId, context: &str) {
         let store = runtime.lua().app_data_ref::<DecorationStore>().unwrap();
         with_buffer(runtime, id, |buffer| {
-            for namespace in store.map[&id].namespaces.values() {
-                let ranges = &namespace.ranges;
+            for Namespace { ranges, .. } in store.map[&id].namespaces.values() {
                 assert!(
                     ranges.is_sorted_by_key(|range| at(buffer, range.start)),
-                    "{context}"
-                );
-                assert!(
-                    namespace
-                        .lines
-                        .is_sorted_by_key(|item| at(buffer, item.start)),
                     "{context}"
                 );
                 let mut reach = 0;
@@ -1369,12 +1300,11 @@ mod tests {
         });
     }
 
-    /// Random edits, undos and additions against a model that knows where
-    /// every character came from. A range covers exactly what it covered at
-    /// first and what was typed inside it. A line item is on its own line or
-    /// on none, and on it for as long as the line starts with the character
-    /// it started with. Half the runs settle after each edit, as a window
-    /// does; the other half never do.
+    /// Random edits, undos and additions against a model that knows what every
+    /// character belongs to. A range covers exactly what it covered at first
+    /// and what was typed inside it. A line item is on the line that has
+    /// something of its own line left, and on no other. Half the runs prune
+    /// after each edit, as a window does; the other half never do.
     #[tokio::test]
     async fn random_edits_never_grow_or_move_an_item() {
         const TEXTS: [&str; 6] = ["x", "\n", "\u{e9}", "a\nb", "\n\n", "word"];
@@ -1391,43 +1321,27 @@ mod tests {
             }
             let id = edit_editor(&runtime, |editor| editor.create_buffer_from_text(&text));
             expose(&runtime, id);
-            let baseline = mark_count(&runtime, id);
-            let mut line = 0;
+            let baseline = held(&runtime, id);
             let mut model = Model {
                 cells: text
                     .chars()
-                    .enumerate()
-                    .map(|(id, ch)| {
-                        let cell = Cell {
-                            ch,
-                            id: Some(id),
-                            lines: vec![line],
-                            ranges: Vec::new(),
-                        };
-                        line += usize::from(ch == '\n');
-                        cell
+                    .map(|ch| Cell {
+                        ch,
+                        lines: Vec::new(),
+                        ranges: Vec::new(),
                     })
                     .collect(),
+                end: Vec::new(),
+                items: 0,
                 namespaces: Vec::new(),
             };
-            let first_lines = line + 1;
-            let first_of: Vec<Option<usize>> = (0..first_lines)
-                .map(|line| {
-                    let first = model.cells.iter().find(|cell| cell.lines == [line]);
-                    first.and_then(|cell| cell.id)
-                })
-                .collect();
-            let all: Vec<(usize, String)> = (0..first_lines)
-                .map(|line| (line, line.to_string()))
-                .collect();
-            let borrowed: Vec<(usize, &str)> = all.iter().map(|(n, s)| (*n, s.as_str())).collect();
-            put_signs(&runtime, &borrowed);
-            assert_eq!(signs(&runtime, id), all, "seed {seed}");
-
+            for line in 0..model.lines().len() {
+                add_sign(&runtime, &mut model, line);
+            }
             for _ in 0..8 {
                 add_range(&runtime, &mut model, &mut roll);
             }
-            let settles = seed % 2 == 0;
+            let draws = seed % 2 == 0;
 
             for step in 0..60 {
                 let context = format!("seed {seed}, step {step}");
@@ -1459,11 +1373,16 @@ mod tests {
                 });
                 changes.iter().for_each(|change| model.step(change));
                 assert_eq!(with_buffer(&runtime, id, Buffer::text), model.text());
-                if settles {
+                if draws {
                     rendered(&runtime, id);
+                    assert_eq!(dead_ranges(&runtime, id), 0, "{context}");
                 }
                 if roll(10) == 0 {
                     add_range(&runtime, &mut model, &mut roll);
+                }
+                if roll(10) == 0 {
+                    let line = roll(model.lines().len());
+                    add_sign(&runtime, &mut model, line);
                 }
                 assert_ordered(&runtime, id, &context);
 
@@ -1491,37 +1410,36 @@ mod tests {
                     .collect();
                 assert_eq!(painted, expected, "{context}");
 
-                let shown = signs(&runtime, id);
-                for (line, item) in &shown {
-                    let first = lines[*line].iter().find(|cell| !cell.lines.is_empty());
-                    let own: usize = item.parse().unwrap();
-                    assert!(
-                        first.is_none_or(|first| first.lines.contains(&own)),
-                        "{context}: {shown:?}"
-                    );
-                }
-                for (own, first) in first_of.iter().enumerate() {
-                    let count = shown.iter().filter(|(_, s)| *s == own.to_string()).count();
-                    assert!(count <= 1, "{context}: {shown:?}");
-                    let Some(first) = *first else { continue };
-                    let cells = &model.cells;
-                    let Some(at) = cells.iter().position(|cell| cell.id == Some(first)) else {
-                        continue;
-                    };
-                    let starts_a_line = at == 0 || cells[at - 1].ch == '\n';
-                    let line = cells[..at].iter().filter(|cell| cell.ch == '\n').count();
-                    assert!(
-                        !starts_a_line || shown.contains(&(line, own.to_string())),
-                        "{context}: {own} is missing from {shown:?}"
-                    );
-                }
+                assert_eq!(signs(&runtime, id), model.signs(), "{context}");
             }
 
             edit(&runtime, id, |buffer| {
                 buffer.delete(0, buffer.len_bytes()).unwrap();
             });
             rendered(&runtime, id);
-            assert_eq!(mark_count(&runtime, id), baseline, "seed {seed}");
+            assert_eq!(held(&runtime, id), baseline, "seed {seed}");
+        }
+    }
+
+    /// Put a sign on `line`, and on the model's.
+    fn add_sign(runtime: &LuaRuntime, model: &mut Model, line: usize) {
+        let item = model.items;
+        model.items += 1;
+        runtime
+            .exec(&format!(
+                "buf:add_decorations('signs', {{ {{ line = {line}, sign = {{ '{item}', '1' }} }} }})"
+            ))
+            .unwrap();
+        let before: usize = model.lines()[..line].iter().map(|cells| cells.len()).sum();
+        if before == model.cells.len() {
+            // An empty buffer takes no line item.
+            if before > 0 {
+                model.end.push(item);
+            }
+            return;
+        }
+        for cell in model.rest_of_line(before) {
+            cell.lines.push(item);
         }
     }
 
