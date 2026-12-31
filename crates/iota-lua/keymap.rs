@@ -144,9 +144,9 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     // layouts through `iota.window.__emit` (installed by ui::install, run earlier).
     load_runtime_file(lua, "core/window.lua", CORE_WINDOW)?;
     // Project-wide search (docs/search.org §9): the streaming consumer command,
-    // the `*search*` results buffer, and the `search-results` mode. Needs the
-    // mode framework (CORE_MODE), the search config (CORE_SEARCH), and the
-    // window tree (CORE_WINDOW) above.
+    // the results window, and the `search-results` mode. Needs the mode
+    // framework (CORE_MODE), the search config (CORE_SEARCH), and the window
+    // tree (CORE_WINDOW) above.
     load_runtime_file(lua, "core/project.lua", CORE_PROJECT)?;
     // Workspace policy (docs/workspaces_sessions.org §3): placement,
     // detection and the command family, over the settings registry, the

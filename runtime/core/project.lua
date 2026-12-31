@@ -4,10 +4,10 @@
 -- spawns the background walker, and `project-search` loops `next_batch` —
 -- parking on the `search_wait` effect whenever the accumulator runs dry —
 -- appending one display-ready `path:line:col: text` line per entry into the
--- `*search*` results buffer, shown in its own split window. Entries are
--- snapshots, deliberately not live positions: the jump re-resolves at jump
--- time and tolerates drift (grep-buffer semantics). Neutral mechanism —
--- packages restyle via the `search-results` mode keymap.
+-- results buffer, shown in its own split window. Entries are snapshots,
+-- deliberately not live positions: the jump re-resolves at jump time and
+-- tolerates drift (grep-buffer semantics). Neutral mechanism — packages
+-- restyle via the `search-results` mode keymap.
 
 iota.project = iota.project or {}
 
@@ -72,6 +72,12 @@ end, { id = "project.view-closed" })
 -- Whether a results session survives for `client` — test observability only.
 function iota.project.__has_session(client)
   return sessions[client] ~= nil
+end
+
+-- The buffer of `client`'s results window, or nil when it has none.
+function iota.project.__results_buffer(client)
+  local session = sessions[client]
+  return session and owns_buffer(session) and session.buffer or nil
 end
 
 -- Pull the next batch off the walker, parking until the job's next push.

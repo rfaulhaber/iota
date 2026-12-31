@@ -675,6 +675,112 @@ async fn a_script_kills_the_buffer_it_holds() {
     assert_eq!(open_texts(&rt), ["git !#1"]);
 }
 
+/// A path that has the bang does not settle it when another buffer is called
+/// all of the text.
+#[tokio::test]
+async fn a_bang_in_the_path_leaves_another_buffers_name_ambiguous() {
+    let (rt, mut d, mut r, v) = setup();
+    open_named(&rt, &["git", "git !"]);
+    rt.exec("iota.buffers()[2]:set_file_path('/src/git !')")
+        .unwrap();
+    let (messages, _) = run_typed(&rt, &mut d, &mut r, v, "kill-buffer git !");
+    assert_eq!(messages, ["more than one buffer matches git"]);
+    assert_eq!(open_texts(&rt).len(), 2);
+}
+
+/// The bang may be the end of a part of the name or the path too.
+#[tokio::test]
+async fn a_bang_that_a_part_of_the_name_has_does_not_discard() {
+    for (name, path) in [
+        ("git ! old", None),
+        ("src/git !", None),
+        ("notes", Some("/src/git !")),
+    ] {
+        let (rt, mut d, mut r, v) = setup();
+        open_named(&rt, &[name]);
+        rt.lua().globals().set("PATH", path).unwrap();
+        rt.exec("iota.buffers()[2]:set_file_path(PATH)").unwrap();
+        let (messages, _) = run_typed(&rt, &mut d, &mut r, v, "kill-buffer git !");
+        assert_eq!(
+            messages,
+            [format!("E89: No write since last change for buffer {name}")]
+        );
+        let (messages, _) = run_typed(&rt, &mut d, &mut r, v, "kill-buffer git ! !");
+        assert_eq!(messages, NOTHING_SAID, "{name}");
+        assert_eq!(open_texts(&rt), [""; 0], "{name}");
+    }
+}
+
+/// Open the page `command` fills and close its window with `q`: its buffer
+/// stays open. The view the window is back to.
+fn read_page(
+    rt: &LuaRuntime,
+    d: &mut Dispatcher,
+    r: &mut InputRouter,
+    v: ViewId,
+    command: &str,
+) -> ViewId {
+    let (messages, page) = run_typed(rt, d, r, v, command);
+    assert_eq!(messages, NOTHING_SAID, "{command}");
+    key(r, rt, d, page.unwrap(), "q");
+    focused(rt).0
+}
+
+/// A page about something has it in its name. Once read, the page does not
+/// stand in the way of a file that part of a name finds.
+#[tokio::test]
+async fn a_part_of_a_name_finds_the_file_and_not_a_page_about_it() {
+    for page in ["help split", "describe-command split"] {
+        for line in [
+            "b split",
+            "buffer split",
+            "bd split !",
+            "bd! split",
+            "kill-buffer split !",
+        ] {
+            let (rt, mut d, mut r, v) = setup();
+            open_named(&rt, &["other.rs", "split.rs"]);
+            let v = read_page(&rt, &mut d, &mut r, v, page);
+            let (messages, shown) = run_typed(&rt, &mut d, &mut r, v, line);
+            assert_eq!(messages, NOTHING_SAID, "{page}, {line}");
+            if line.starts_with("b ") || line.starts_with("buffer") {
+                assert_eq!(
+                    view_text(&rt, shown.unwrap()),
+                    "split.rs#1",
+                    "{page}, {line}"
+                );
+            } else {
+                let left = open_texts(&rt);
+                assert!(!left.contains(&"split.rs#1".to_owned()), "{page}, {line}");
+                assert!(left.contains(&"other.rs#0".to_owned()), "{page}, {line}");
+            }
+        }
+    }
+}
+
+/// The page is still there for its whole name, which is what completion
+/// types, and for its place in the list.
+#[tokio::test]
+async fn a_page_is_found_by_its_whole_name_or_its_index() {
+    for (line, found) in [
+        ("b Help: split", true),
+        ("b 2", true),
+        ("b split", false),
+        ("b Help", false),
+    ] {
+        let (rt, mut d, mut r, v) = setup();
+        let v = read_page(&rt, &mut d, &mut r, v, "help split");
+        let (messages, shown) = run_typed(&rt, &mut d, &mut r, v, line);
+        if found {
+            assert_eq!(messages, NOTHING_SAID, "{line}");
+            assert!(view_text(&rt, shown.unwrap()).contains("split"), "{line}");
+        } else {
+            let part = line.trim_start_matches("b ");
+            assert_eq!(messages, [format!("no buffer matches {part}")]);
+        }
+    }
+}
+
 /// A prompt hands over what was typed, blanks and all.
 #[tokio::test]
 async fn blanks_around_an_index_do_not_matter() {
@@ -788,6 +894,24 @@ async fn list_buffers_keeps_a_name_on_its_row() {
     let (results, _) = focused(&rt);
     let text = view_text(&rt, results);
     assert_eq!(text.lines().next(), Some("  1   one   7 two"), "{text}");
+}
+
+/// The window that shows the list is not in it, whatever it showed before,
+/// and the other rows keep the numbers `buffer` takes.
+#[tokio::test]
+async fn list_buffers_leaves_out_its_own_window() {
+    let (rt, mut d, mut r, v) = setup();
+    set_state(&rt, v, "normal");
+    cmd(&mut r, &rt, &mut d, v, "list-modes", &[]);
+    let (results, _) = focused(&rt);
+    open_named(&rt, &["notes"]);
+    let row = rt
+        .eval::<String>("return string.format('%3d + %s', #iota.buffers(), 'notes')")
+        .unwrap();
+    assert_eq!(row, "  3 + notes");
+    cmd(&mut r, &rt, &mut d, results, "list-buffers", &[]);
+    assert_eq!(view_text(&rt, results), format!("  1   [No Name]\n{row}\n"));
+    assert!(ui_effects(&rt).contains(&ui::UiEffect::Status("2 buffers".to_owned())));
 }
 
 /// The command line's `buffer` source completes buffer names after `b `.

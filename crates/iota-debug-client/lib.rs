@@ -587,10 +587,10 @@ fn render<W: Write>(client: &Client, output: &mut W) -> io::Result<()> {
     }
 
     if !client.status().is_empty() {
-        writeln!(output, "status: {}", printable(client.status()))?;
+        writeln!(output, "status: {}", printable_line(client.status()))?;
     }
     if !client.message().is_empty() {
-        writeln!(output, "message: {}", printable(client.message()))?;
+        writeln!(output, "message: {}", printable_line(client.message()))?;
     }
     Ok(())
 }
@@ -1052,6 +1052,12 @@ mod tests {
                 name: Some("results\nof a".to_owned()),
                 hints: vec![ViewHint::NoLineNumbers, ViewHint::Wrap, ViewHint::CellGrid],
             }),
+            ServerNotification::StatusUpdate {
+                text: "wrote\nit".to_owned(),
+            },
+            ServerNotification::MessageArea {
+                text: "failed\ttwice".to_owned(),
+            },
             ServerNotification::PanelUpdate(Panel {
                 view: ViewId(1),
                 serial: 1,
@@ -1102,6 +1108,8 @@ mod tests {
                 "   1 │ plain",
                 "panel (echo):",
                 "    a row fill(2)",
+                "status: wrote it",
+                "message: failed twice",
             ]
         );
     }

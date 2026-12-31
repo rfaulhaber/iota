@@ -1245,6 +1245,10 @@ async fn recover_list_shows_every_foreign_journal_newest_first() {
     );
     assert!(rows[2].contains("removed"), "{text}");
     assert_eq!(said(&fx.rt), vec!["status: 3 journals".to_owned()]);
+    let named = "for _, b in ipairs(iota.buffers()) do
+                   if iota.buffer.is_transient(b) then return b:name() end
+                 end";
+    assert_eq!(fx.rt.eval::<String>(named).unwrap(), "Recovery journals");
 }
 
 /// With nothing to list there is no results window.

@@ -948,6 +948,11 @@ local function named(entries, text)
   return called(entries, function(name) return trimmed(name) == want end)
 end
 
+-- The buffers with `text` in their name or path.
+local function containing(entries, text)
+  return called(entries, function(name) return name:find(text, 1, true) ~= nil end)
+end
+
 local function ambiguous(what)
   return nil, "more than one buffer matches " .. tostring(what)
 end
@@ -955,7 +960,10 @@ end
 -- Resolve `what` to an open buffer; `nil, message` otherwise. A buffer handle
 -- or a number is that buffer. Text is a 1-based index, a name or a path, and
 -- only when no buffer is called that, a part of one buffer's name or path.
--- Text that fits several buffers is refused rather than guessed at.
+-- Text that fits several buffers is refused rather than guessed at. A results
+-- buffer is found by all of its name only: the name repeats what the user
+-- asked about, and the buffer outlives its window, so a part of it would come
+-- between the user and the file they mean.
 function iota.buffer.resolve(what)
   if type(what) == "userdata" then
     if is_open(what) then return what end
@@ -975,7 +983,11 @@ function iota.buffer.resolve(what)
   end
   if #hits == 0 and index then return nil, "no buffer " .. what end
   if #hits == 0 then
-    hits = called(entries, function(name) return name:find(what, 1, true) ~= nil end)
+    local lasting = {}
+    for _, e in ipairs(entries) do
+      if not iota.buffer.is_transient(e.buffer) then lasting[#lasting + 1] = e end
+    end
+    hits = containing(lasting, what)
   end
   if #hits == 0 then return nil, "no buffer matches " .. what end
   if #hits > 1 then return ambiguous(what) end
@@ -1108,15 +1120,16 @@ iota.command.define("kill-buffer", function(ctx, what, bang)
     buf = tree_for(ctx).focus.view:buffer()
   else
     buf, err = iota.buffer.resolve(what)
-    -- `git !` is also what a buffer of that name is called. If that is the
-    -- one found, all of the text is its name, and none of it asks to discard
-    -- changes.
-    local whole = buf and bang == "!" and type(what) == "string"
-      and named(iota.buffer.list(), what .. " !") or {}
-    if #whole == 1 and whole[1]:id() == buf:id() then
-      bang = nil
-    elseif #whole > 0 then
-      buf, err = ambiguous(what)
+    -- `git !` may also be a name, or a part of one. If another buffer is
+    -- called that, the line reads two ways. If the one found has it, none of
+    -- the text asks to discard changes.
+    if buf and bang == "!" and type(what) == "string" then
+      local text = trimmed(what) .. " !"
+      local found = { { name = iota.buffer.name(buf), buffer = buf } }
+      if #containing(found, text) > 0 then bang = nil end
+      if #named(iota.buffer.list(), text) > #named(found, text) then
+        buf, err = ambiguous(what)
+      end
     end
     if not buf then iota.message(err); return end
   end
@@ -1135,13 +1148,16 @@ end, {
 
 -- `list-buffers`: one row per buffer in the results window — index, a `+`
 -- for unsaved changes, name; `<cr>` shows that buffer in the window the list
--- came from.
+-- came from. The buffer that the list is about to fill has no row.
 iota.command.define("list-buffers", function(ctx)
+  local results = iota.project.__results_buffer(ctx.client)
   local lines = {}
   for _, e in ipairs(iota.buffer.list()) do
-    -- A given name may hold a newline, and `<cr>` reads the index off its row.
-    local name = e.name:gsub("%c", " ")
-    lines[#lines + 1] = string.format("%3d %s %s", e.index, e.modified and "+" or " ", name)
+    if not (results and results:id() == e.buffer:id()) then
+      -- A given name may hold a newline, and `<cr>` reads the index off its row.
+      local name = e.name:gsub("%c", " ")
+      lines[#lines + 1] = string.format("%3d %s %s", e.index, e.modified and "+" or " ", name)
+    end
   end
   iota.project.results_fill(ctx, lines, { name = "Buffers", on_select = function(sctx, s, line)
     local index = tonumber(line:match("^%s*(%d+)"))
