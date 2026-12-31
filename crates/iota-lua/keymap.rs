@@ -11144,6 +11144,84 @@ pub(crate) mod tests {
         assert_eq!(view_text(&rt, v), "[one] two\nfour three\n6 five\n");
     }
 
+    /// A vim runtime holding `text`, in normal state with the caret at the
+    /// start.
+    fn vim_with(text: &str) -> (LuaRuntime, Dispatcher, InputRouter, ViewId) {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, text).unwrap();
+        set_state(&rt, v, "normal");
+        move_to_start(&rt, v);
+        let _ = ui_effects(&rt);
+        (rt, d, r, v)
+    }
+
+    /// `/foo`, then `:%s//<replacement>/g`. A pattern reused from `/` is
+    /// literal, and a literal query inserts its replacement verbatim, after
+    /// `:s` has already rewritten `&` and `$` into the regex engine's
+    /// expansion syntax.
+    fn slash_then_substitute(replacement: &str) -> String {
+        let (rt, mut d, mut r, v) = vim_with("-\nfoo");
+        key(&mut r, &rt, &mut d, v, "/");
+        type_line(&mut r, &rt, &mut d, v, "foo");
+        ex(&mut r, &rt, &mut d, v, &format!("%s//{replacement}/g"));
+        view_text(&rt, v)
+    }
+
+    #[tokio::test]
+    async fn an_empty_substitute_pattern_after_slash_expands_the_replacement() {
+        assert_eq!(slash_then_substitute("[&]"), "-\n[foo]");
+    }
+
+    #[tokio::test]
+    async fn an_empty_substitute_pattern_after_slash_keeps_a_dollar() {
+        assert_eq!(slash_then_substitute("$5"), "-\n$5");
+    }
+
+    /// `*` on `...` does not turn into a regex that matches any three-letter
+    /// word when `:s` reuses it.
+    #[tokio::test]
+    async fn an_empty_substitute_pattern_after_star_stays_literal() {
+        let (rt, mut d, mut r, v) = vim_with("...\nabc def\nfoo ... bar");
+        key(&mut r, &rt, &mut d, v, "*");
+        assert_eq!(
+            rt.eval::<String>("return iota.search.last.pattern")
+                .unwrap(),
+            "...",
+            "control: `*` stored the punctuation word"
+        );
+        ex(&mut r, &rt, &mut d, v, "%s//x/g");
+        assert!(view_text(&rt, v).contains("\nabc def\nfoo "));
+    }
+
+    /// `*` on the `]` of `arr[0]` searches the whole non-blank run; as a
+    /// regex it matches `arr0`.
+    #[tokio::test]
+    async fn an_empty_substitute_pattern_after_star_takes_brackets_literally() {
+        let (rt, mut d, mut r, v) = vim_with("arr[0]\narr0 arr[0]");
+        press(&mut r, &rt, &mut d, v, &["$", "*"]);
+        assert_eq!(
+            rt.eval::<String>("return iota.search.last.pattern")
+                .unwrap(),
+            "arr[0]",
+            "control"
+        );
+        ex(&mut r, &rt, &mut d, v, "%s//x/g");
+        assert!(
+            view_text(&rt, v).contains("\narr0 "),
+            "`arr0` is not the searched word: {:?}",
+            view_text(&rt, v)
+        );
+    }
+
+    #[tokio::test]
+    async fn an_empty_substitute_pattern_after_slash_stays_literal() {
+        let (rt, mut d, mut r, v) = vim_with("-\na.b aXb a.b");
+        key(&mut r, &rt, &mut d, v, "/");
+        type_line(&mut r, &rt, &mut d, v, "a.b");
+        ex(&mut r, &rt, &mut d, v, "%s//x/g");
+        assert_eq!(view_text(&rt, v), "-\nx aXb x");
+    }
+
     /// The `n` flag counts without editing; a pattern with no match reports
     /// vim's E486; a range before a rangeless command reports E481.
     #[tokio::test]
