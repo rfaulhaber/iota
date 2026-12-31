@@ -2515,6 +2515,11 @@ fn handle_notification(
                 }
                 conn.focused = Some(own);
                 iota_lua::view::seed_windows(runtime.lua(), client, own_core);
+                // The client's layout still names the mirror or the split, at
+                // the height the split left it.
+                if let Some(layout) = layout_notification(conn) {
+                    transport.send(FromServer::Notification(layout))?;
+                }
             }
         }
         ClientNotification::Goodbye => return Ok(Flow::Quit),
@@ -6429,8 +6434,6 @@ mod tests {
         }
     }
 
-    // ── Slice G-3: splits & windows ───────────────────────────────────────
-
     // ── Lines around a wrapped window (docs/display.org DV-14) ────────────
 
     /// Tests on what each client holds of the text.
@@ -6509,25 +6512,38 @@ mod tests {
         }
 
         /// The clients hold the lines of each of their windows as the text has
-        /// them: one window from the place on, or that, one more, and one above
-        /// if it wraps.
+        /// them, drawn as a snapshot would draw them now: one window from the
+        /// place on, or that, one more, and one above if it wraps.
         fn check_held(&self) {
             let lua = self.serve.runtime.lua();
             // Every view here is on the one buffer.
             let id = self.serve.shared_buffer;
             let wraps = iota_lua::display::hints(lua, id).wrap;
-            let editor = lua.app_data_ref::<Editor>().unwrap();
-            let buffer = editor.buffer(id).unwrap();
             for (client, model) in self.models.iter().enumerate() {
                 let conn = self.conn(client);
-                for (wire, _) in visible_views(conn) {
+                for (wire, core) in visible_views(conn) {
                     let view = model.view(wire).unwrap();
+                    let (place, rows) = (view.place, conn.rows_of(wire));
+                    let fresh = render::snapshot(lua, core, wire, place, rows, wraps).unwrap();
+                    let held = view.lines.iter().map(|(&line, spans)| LineUpdate {
+                        line,
+                        spans: spans.clone(),
+                        hints: view.line_hints.get(&line).cloned().unwrap_or_default(),
+                    });
+                    assert_eq!(
+                        Vec::from_iter(held),
+                        fresh.lines,
+                        "client {client}, {wire:?}"
+                    );
+
+                    let editor = lua.app_data_ref::<Editor>().unwrap();
+                    let buffer = editor.buffer(id).unwrap();
                     assert_eq!(view.hints.contains(&ViewHint::Wrap), wraps);
                     let place = conn.places[&wire].wire(buffer);
                     assert_eq!((view.version, view.place), (buffer.version(), place));
 
                     let top = place.top_line as usize;
-                    let rows = conn.rows_of(wire) as usize;
+                    let rows = rows as usize;
                     let sent = if wraps {
                         top.saturating_sub(rows)..top + 2 * rows
                     } else {
@@ -6689,8 +6705,10 @@ mod tests {
         // lines than it has rows.
         stage.send(0, resize_to(3));
         assert_eq!(page(&mut stage), 3);
-        stage.set_wrap(false);
+        // Nor does it say anything of a window that does not wrap.
         stage.send(0, resize_to(8));
+        assert_eq!(page(&mut stage), 4);
+        stage.set_wrap(false);
         assert_eq!(page(&mut stage), 8);
     }
 
@@ -6764,6 +6782,8 @@ mod tests {
         let mut stage = Stage::new(&[10, 6, 21]);
         stage.attach(1);
         stage.send(2, execute("split"));
+        stage.run(0, r#"buf:set_language("rust")"#);
+        let (mut styled, mut hinted) = (false, false);
         for step in 0..150 {
             let client = below(3);
             let starts = stage.starts();
@@ -6776,11 +6796,26 @@ mod tests {
             };
             let len = starts[starts.len() - 1];
             let from = (starts[line] + below(3)).min(len);
-            let edit = match below(4) {
-                0 => format!("buf:delete({from}, {})", (from + below(60)).min(len)),
-                1 => format!(r#"buf:insert({from}, "{step}")"#),
-                2 => format!(r#"buf:insert({from}, "{step}\n")"#),
-                _ => format!(r#"buf:insert({from}, ("{step}\n"):rep({}))"#, below(30)),
+            let to = (from + below(60)).min(len);
+            let edit = match below(8) {
+                0 | 1 => format!("buf:delete({from}, {to})"),
+                2 => format!(r#"buf:insert({from}, "{step}")"#),
+                3 => format!(r#"buf:insert({from}, "{step}\n")"#),
+                4 => format!(
+                    r#"buf:insert({from}, ("fn f() {{ {step} }}\n"):rep({}))"#,
+                    below(30)
+                ),
+                // Both restyle lines far from their own.
+                5 => format!(r#"buf:insert({from}, "/*")"#),
+                6 => format!(r#"buf:insert({from}, "*/")"#),
+                _ => format!(
+                    r#"buf:{}_decorations("test", {{
+                         {{ line = {line}, fill = "diff.added" }},
+                         {{ line = {line}, sign = {{ "+", "diff.added" }} }},
+                         {{ from = {from}, to = {to}, group = "keyword" }},
+                       }})"#,
+                    ["set", "add"][below(2)]
+                ),
             };
             let windows = visible_views(stage.conn(client));
             match below(12) {
@@ -6801,8 +6836,14 @@ mod tests {
                 }
             }
             stage.check_held();
+            let (_, view) = stage.models[0].primary_view().unwrap();
+            styled |= view.lines.values().flatten().any(|span| span.style.0 > 0);
+            hinted |= !view.line_hints.is_empty();
         }
+        assert!(styled && hinted, "nothing but plain text was drawn");
     }
+
+    // ── Slice G-3: splits & windows ───────────────────────────────────────
 
     /// A `TextInput` notification carrying `text`.
     fn text_input(text: &str) -> FromClient {

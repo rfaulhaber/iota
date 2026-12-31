@@ -577,7 +577,9 @@ forever).
   drove that view while it was mirroring, so its cursors/scroll are exactly as
   cached, and if the /buffer/ changed underneath, the server's ordinary
   version-gated render (P4-10) sends the snapshot/delta unprompted. The client
-  flips its focus locally when it sends the notification. Detaching while not
+  flips its focus locally when it sends the notification. The server announces
+  the one-window layout ahead of that render, so a client that leaves a split
+  has its own view at full height again. Detaching while not
   mirroring is a no-op; the message's =view= field stays advisory (like
   AttachView's, F-3) — detach always means "back to own view" until view
   enumeration exists. The debug client grows =:mirror= / =:detach= so

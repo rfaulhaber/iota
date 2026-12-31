@@ -168,16 +168,9 @@ pub fn run<R: BufRead + 'static, W: Write + 'static>(
                 continue;
             }
             Action::Detach => {
-                // Fire-and-forget (P4-17): no reply to tick for, so drain
-                // whatever the server already pushed and reprint directly.
                 if client.detach().is_err() {
                     break;
                 }
-                if client.drain().is_err() {
-                    break;
-                }
-                render(client, &mut *output.borrow_mut())?;
-                continue;
             }
             Action::Bench { n, key, label } => {
                 // Each iteration's timer spans exactly the round trip G5-4

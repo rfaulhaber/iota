@@ -465,7 +465,9 @@ impl Client {
     /// cursors/scroll are exactly as cached, and if the *buffer* changed
     /// underneath, the server's ordinary version-gated render (P4-10) sends
     /// the snapshot/delta unprompted. The client flips its focus locally
-    /// rather than waiting for the server to confirm.
+    /// rather than waiting for the server to confirm; the one-window layout
+    /// that follows, ahead of the next render, names the same view and gives
+    /// it back the rows a split had taken.
     pub fn detach(&mut self) -> Result<(), ClientError> {
         // `view` is advisory (like AttachView's, F-3): detach always means
         // "back to own view," so the server doesn't need it to resolve the
