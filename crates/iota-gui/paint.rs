@@ -6,10 +6,14 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use iota_protocol::{CursorShape, Layout, Rgb, Style as ProtoStyle, StyleId, StyledSpan, ViewId};
+use iota_client::panel::{PanelSpot, place_panel};
+use iota_protocol::{
+    CursorShape, Layout, Panel, PanelAnchor, Rgb, Style as ProtoStyle, StyleId, StyledSpan, ViewId,
+};
 
 use crate::gfx::{DEFAULT_FG, Quad, base_attrs, lin};
 use crate::metrics::CellMetrics;
+use crate::{PROMPT_BG, PROMPT_BORDER};
 
 /// Shaped-layout cache: one entry per (view, absolute buffer line), keyed by
 /// the span vector that produced it. Staleness is a key comparison at lookup time —
@@ -86,11 +90,12 @@ pub(crate) fn span_color(style: &ProtoStyle) -> glyphon::Color {
 
 /// `text` with the characters the shaper would start another row at replaced.
 /// It splits rich text at every bidi paragraph separator, while an editor line
-/// ends only at LF, CRLF or a lone CR and may hold the rest. Each stand-in is
-/// a blank of the same byte length, so glyph offsets still index the line.
+/// ends only at LF, CRLF or a lone CR and may hold the rest, and a panel row
+/// may hold any of them. Each stand-in is a blank of the same byte length, so
+/// glyph offsets still index the line.
 fn one_row(text: &str) -> Cow<'_, str> {
     let stand_in = |c: char| match c {
-        '\u{1c}'..='\u{1e}' => Some(' '),
+        '\n' | '\r' | '\u{1c}'..='\u{1e}' => Some(' '),
         '\u{85}' => Some('\u{a0}'),
         '\u{2029}' => Some('\u{2002}'),
         _ => None,
@@ -609,6 +614,209 @@ pub(crate) fn basename_label(path: Option<&str>) -> &str {
         .unwrap_or("[scratch]")
 }
 
+// ── Panels (docs/display.org DV-11) ─────────────────────────────────────
+
+/// A floating panel as one frame paints it. The last frame's are kept, so the
+/// mouse is answered by what is on screen rather than by what the client has
+/// been told since.
+pub(crate) struct PaintedPanel {
+    pub view: ViewId,
+    /// Which state of the view's panel this is.
+    pub serial: u64,
+    /// x, y, width and height of the box in px, its border not included.
+    pub rect: [f32; 4],
+    /// Where the rows' text starts, right of the box's own left edge.
+    pub text_x: f32,
+    /// The rows that fit, and each one shaped.
+    pub rows: Vec<Vec<StyledSpan>>,
+    pub buffers: Vec<glyphon::Buffer>,
+}
+
+impl PaintedPanel {
+    /// Lay `panel` out in `win`, whose text starts at line `top_line`:
+    /// `anchor_x` maps the anchor's line and column to px from the window's
+    /// left edge, `shape` shapes one row. `None` when the anchor is off screen
+    /// or there is no room for a row.
+    pub fn lay_out(
+        panel: &Panel,
+        win: &WinRect,
+        top_line: u64,
+        m: CellMetrics,
+        anchor_x: impl FnOnce(u64, u64) -> f32,
+        shape: impl FnMut(&[StyledSpan]) -> glyphon::Buffer,
+    ) -> Option<Self> {
+        let spot = panel_spot(panel.anchor, win, top_line, m, anchor_x)?;
+        let mut rows: Vec<Vec<StyledSpan>> =
+            panel.rows.iter().map(|row| row.spans.clone()).collect();
+        let mut buffers: Vec<glyphon::Buffer> = rows.iter().map(Vec::as_slice).map(shape).collect();
+        let width = buffers
+            .iter()
+            .map(|buffer| x_of_byte(buffer, usize::MAX))
+            .fold(0.0, f32::max);
+        let mut rect = panel_rect(win, m, spot, width, rows.len())?;
+        if spot == PanelSpot::Echo {
+            // In line with the status text below it, which is not on a cell.
+            let room = (win.w - rect[2]).max(0.0);
+            rect[0] += (m.cell_w * 0.5).min(room);
+        }
+        let shown = (rect[3] / m.line_h).round() as usize;
+        let text_x = rect[0];
+        rows.truncate(shown);
+        buffers.truncate(shown);
+        Some(PaintedPanel {
+            view: panel.view,
+            serial: panel.serial,
+            rect: pad(rect, win, m.cell_w),
+            text_x,
+            rows,
+            buffers,
+        })
+    }
+
+    /// The row under pixel `(px, py)`, which is inside the panel, and the char
+    /// column of its text there.
+    pub fn cell_at(&self, px: f32, py: f32, line_h: f32) -> Option<(usize, u64)> {
+        let row = ((py - self.rect[1]) / line_h) as usize;
+        let text: String = self
+            .rows
+            .get(row)?
+            .iter()
+            .map(|span| span.text.as_str())
+            .collect();
+        // The padding before the text belongs to its first character.
+        let x = (px - self.text_x).max(0.0);
+        Some((row, char_column_at_x(self.buffers.get(row)?, &text, x)))
+    }
+
+    /// The px extent of every span, row by row, from the box's left edge.
+    pub fn extents(&self) -> Vec<Vec<(f32, f32)>> {
+        let inset = self.text_x - self.rect[0];
+        self.rows
+            .iter()
+            .zip(&self.buffers)
+            .map(|(row, buffer)| {
+                let mut byte = 0;
+                row.iter()
+                    .map(|span| {
+                        let start = byte;
+                        byte += span.text.len();
+                        let (x0, x1) = span_extent(buffer, start, span.text.len());
+                        (x0 + inset, x1 + inset)
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+}
+
+/// The panel whose rows cover pixel `(px, py)`.
+pub(crate) fn panel_at(panels: &[PaintedPanel], px: f32, py: f32) -> Option<&PaintedPanel> {
+    panels.iter().find(|panel| {
+        let [x, y, w, h] = panel.rect;
+        px >= x && px < x + w && py >= y && py < y + h
+    })
+}
+
+/// Whether `panel` has a place in `win`, for a reader that needs no geometry.
+pub(crate) fn panel_shows(panel: &Panel, win: &WinRect, top_line: u64, m: CellMetrics) -> bool {
+    panel_spot(panel.anchor, win, top_line, m, |_, _| 0.0)
+        .and_then(|spot| panel_rect(win, m, spot, 0.0, panel.rows.len()))
+        .is_some()
+}
+
+/// `win`'s text area in whole cells. A window's px size is a cell count times
+/// a fractional cell width, so the division may land just under the count.
+fn text_cells(win: &WinRect, m: CellMetrics) -> (u16, u16) {
+    let cells = |px: f32, cell: f32| (px / cell + 0.01) as u16;
+    (cells(win.w, m.cell_w), cells(win.text_h, m.line_h))
+}
+
+/// The cell of `win` a panel is placed next to, or `None` when its anchor
+/// line is not on screen. An anchor scrolled out sideways holds to the edge.
+fn panel_spot(
+    anchor: PanelAnchor,
+    win: &WinRect,
+    top_line: u64,
+    m: CellMetrics,
+    anchor_x: impl FnOnce(u64, u64) -> f32,
+) -> Option<PanelSpot> {
+    let PanelAnchor::Text { line, col } = anchor else {
+        return Some(PanelSpot::Echo);
+    };
+    let (columns, rows) = text_cells(win, m);
+    let row = u16::try_from(line.checked_sub(top_line)?).ok()?;
+    if row >= rows {
+        return None;
+    }
+    let col = (anchor_x(line, col) / m.cell_w).round() as u16;
+    Some(PanelSpot::Cell {
+        col: col.min(columns.saturating_sub(1)),
+        row,
+    })
+}
+
+/// The px rect of a panel's text, `rows` rows of which the widest is `width`
+/// px: the shared placement rule in cells, scaled to the window.
+fn panel_rect(
+    win: &WinRect,
+    m: CellMetrics,
+    spot: PanelSpot,
+    width: f32,
+    rows: usize,
+) -> Option<[f32; 4]> {
+    let columns = (width / m.cell_w - 0.01).ceil() as u16;
+    let rows = u16::try_from(rows).unwrap_or(u16::MAX);
+    let placed = place_panel(spot, columns, rows, text_cells(win, m))?;
+    Some([
+        win.x + f32::from(placed.x) * m.cell_w,
+        win.y + f32::from(placed.y) * m.line_h,
+        f32::from(placed.width) * m.cell_w,
+        f32::from(placed.height) * m.line_h,
+    ])
+}
+
+/// `rect` with `by` px more on either side where `win` has them. The text
+/// keeps to its cells, under the anchor it belongs to; the box around it hides
+/// a whole cell of the text beneath instead of touching it.
+fn pad([x, y, w, h]: [f32; 4], win: &WinRect, by: f32) -> [f32; 4] {
+    let left = (x - by).max(win.x);
+    let right = (x + w + by).min(win.x + win.w);
+    [left, y, right - left, h]
+}
+
+/// Everything of a panel but its glyphs, back to front: a border around
+/// `rect`, the box, then each row's span backgrounds and decorations.
+/// `extents` are the spans' px extents from the box's left edge. The outer
+/// spans' backgrounds run on to the edges, so a row reads as one bar.
+pub(crate) fn panel_quads(
+    rect: [f32; 4],
+    rows: &[Vec<StyledSpan>],
+    extents: &[Vec<(f32, f32)>],
+    style_of: impl Fn(StyleId) -> ProtoStyle,
+    line_h: f32,
+) -> Vec<Quad> {
+    let [x, y, w, h] = rect;
+    let mut quads = vec![
+        solid(x - 1.0, y - 1.0, w + 2.0, h + 2.0, PROMPT_BORDER),
+        solid(x, y, w, h, PROMPT_BG),
+    ];
+    for (r, (spans, extents)) in rows.iter().zip(extents).enumerate() {
+        let row_y = y + r as f32 * line_h;
+        for (i, (span, &(x0, x1))) in spans.iter().zip(extents).enumerate() {
+            let style = style_of(span.style);
+            if let Some(bg) = style.bg {
+                let start = if i == 0 { 0.0 } else { x0 };
+                let end = if i + 1 == spans.len() { w } else { x1.min(w) };
+                if end > start {
+                    quads.push(solid(x + start, row_y, end - start, line_h, bg));
+                }
+            }
+            decoration_quads(&style, x + x0, x + x1.min(w), row_y, line_h, &mut quads);
+        }
+    }
+    quads
+}
+
 // ── Quad builders ───────────────────────────────────────────────────────
 
 /// Decoration thickness scaled to the line, kept visible at small sizes.
@@ -698,6 +906,8 @@ pub(crate) fn caret_quad(
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
+    use iota_client::gallery;
+    use iota_protocol::ServerNotification;
 
     fn span(text: &str, style: u32) -> StyledSpan {
         StyledSpan {
@@ -725,6 +935,22 @@ mod tests {
         });
         assert_eq!(shaped.lines.len(), 1);
         assert_eq!(shaped.lines[0].text().len(), text.len());
+    }
+
+    #[test]
+    fn a_panel_row_with_an_escape_and_a_newline_stays_on_one_row() {
+        let text = "a\nb\rc\r\nd\u{1b}[2J";
+        assert_eq!(one_row(text), "a b c  d\u{1b}[2J");
+        let mut fonts = crate::gfx::load_font_system();
+        if fonts.db().is_empty() {
+            return; // no fonts to shape with on this host
+        }
+        let shaped = shape_line(&mut fonts, None, 14.0, 18.0, 8, &[span(text, 0)], |_| {
+            ProtoStyle::default()
+        });
+        assert_eq!(shaped.lines.len(), 1);
+        assert_eq!(shaped.layout_runs().count(), 1);
+        assert_eq!(char_column_at_x(&shaped, text, f32::MAX), 12);
     }
 
     // ── LineCache invalidation (§6: the wrong-line-invalidation bug class) ──
@@ -1000,6 +1226,178 @@ mod tests {
         assert_eq!(basename_label(Some("no_slashes.rs")), "no_slashes.rs");
         assert_eq!(basename_label(Some("trailing/")), "[scratch]");
         assert_eq!(basename_label(None), "[scratch]");
+    }
+
+    // ── Panels (docs/display.org DV-11) ─────────────────────────────────
+
+    /// The gallery fixture's panel, and its window in cells of 10 by 20 px.
+    fn gallery_panel() -> (Panel, WinRect) {
+        let mut layout = None;
+        let mut panel = None;
+        for message in gallery::messages() {
+            match message {
+                ServerNotification::LayoutUpdate(update) => layout = Some(update),
+                ServerNotification::PanelUpdate(update) => panel = Some(update),
+                _ => {}
+            }
+        }
+        let (columns, rows) = gallery::SIZE;
+        let (width, height) = (columns as f32 * M.cell_w, rows as f32 * M.line_h);
+        let wins = layout_win_rects(layout.as_ref(), None, M, width, height);
+        (panel.unwrap(), wins[0])
+    }
+
+    #[test]
+    fn the_gallery_panel_sits_where_the_tui_puts_it() {
+        let (panel, win) = gallery_panel();
+        let spot = panel_spot(panel.anchor, &win, 0, M, |_, col| col as f32 * M.cell_w).unwrap();
+        let width = panel
+            .rows
+            .iter()
+            .map(|row| {
+                row.spans
+                    .iter()
+                    .map(|s| s.text.chars().count())
+                    .sum::<usize>()
+            })
+            .max()
+            .unwrap();
+        // The terminal's cells 29,3 and 43 by 4, less its gutter of 4.
+        assert_eq!(
+            panel_rect(&win, M, spot, width as f32 * M.cell_w, panel.rows.len()),
+            Some([250.0, 60.0, 430.0, 80.0])
+        );
+    }
+
+    #[test]
+    fn an_echo_panel_starts_where_the_status_text_does() {
+        let (mut panel, win) = gallery_panel();
+        panel.anchor = PanelAnchor::EchoArea;
+        let unshaped =
+            |_: &[StyledSpan]| glyphon::Buffer::new_empty(glyphon::Metrics::new(16.0, M.line_h));
+        let painted = PaintedPanel::lay_out(&panel, &win, 0, M, |_, _| 0.0, unshaped).unwrap();
+        assert_eq!(painted.text_x, 5.0);
+        assert_eq!(painted.rect, [0.0, 140.0, 25.0, 80.0]);
+    }
+
+    #[test]
+    fn a_panel_follows_its_anchor_in_a_scrolled_offset_window() {
+        let win = WinRect {
+            id: Some(2),
+            view: V2,
+            x: 200.0,
+            y: 100.0,
+            w: 200.0,
+            h: 120.0,
+            text_h: 100.0,
+            focused: false,
+        };
+        let text = |line| PanelAnchor::Text { line, col: 9 };
+        let spot = |line, x: f32| panel_spot(text(line), &win, 10, M, |_, _| x);
+        assert_eq!(spot(11, 50.0), Some(PanelSpot::Cell { col: 5, row: 1 }));
+        // Left of the scrolled text and past the right edge.
+        assert_eq!(spot(11, -30.0), Some(PanelSpot::Cell { col: 0, row: 1 }));
+        assert_eq!(spot(11, 900.0), Some(PanelSpot::Cell { col: 19, row: 1 }));
+        // Above and below the window's lines there is nothing to show it at.
+        assert_eq!(spot(9, 50.0), None);
+        assert_eq!(spot(15, 50.0), None);
+
+        let below = spot(11, 50.0).unwrap();
+        assert_eq!(
+            panel_rect(&win, M, below, 42.0, 2),
+            Some([250.0, 140.0, 50.0, 40.0])
+        );
+        assert_eq!(
+            panel_rect(&win, M, PanelSpot::Echo, 42.0, 2),
+            Some([200.0, 140.0, 50.0, 40.0])
+        );
+    }
+
+    #[test]
+    fn the_box_is_a_cell_wider_than_its_text_where_the_window_is() {
+        let win = WinRect {
+            id: None,
+            view: V1,
+            x: 200.0,
+            y: 0.0,
+            w: 100.0,
+            h: 100.0,
+            text_h: 100.0,
+            focused: true,
+        };
+        let padded = |x, w| pad([x, 20.0, w, 40.0], &win, 10.0);
+        assert_eq!(padded(230.0, 40.0), [220.0, 20.0, 60.0, 40.0]);
+        assert_eq!(padded(200.0, 40.0), [200.0, 20.0, 50.0, 40.0]);
+        assert_eq!(padded(200.0, 100.0), [200.0, 20.0, 100.0, 40.0]);
+    }
+
+    #[test]
+    fn a_selected_row_fills_the_panel_width() {
+        let bg = |r| Rgb { r, g: 0, b: 0 };
+        let style_of = |id: StyleId| ProtoStyle {
+            bg: (id.0 != 0).then_some(bg(id.0 as u8)),
+            ..ProtoStyle::default()
+        };
+        let rows = [
+            vec![span("plain", 0), span("tail", 1)],
+            vec![span("key", 1), span("selected", 2)],
+        ];
+        let extents = [
+            vec![(0.0, 50.0), (50.0, 90.0)],
+            vec![(10.0, 30.0), (30.0, 110.0)],
+        ];
+        let rect = [100.0, 40.0, 200.0, 40.0];
+        let quads = panel_quads(rect, &rows, &extents, style_of, 20.0);
+        let of = |color: Rgb| -> Vec<([f32; 2], [f32; 2])> {
+            let color = solid(0.0, 0.0, 0.0, 0.0, color).color;
+            quads
+                .iter()
+                .filter(|quad| quad.color == color)
+                .map(|quad| (quad.pos, quad.size))
+                .collect()
+        };
+        assert_eq!(of(bg(2)), [([130.0, 60.0], [170.0, 20.0])]);
+        // The first span's reaches the left edge; between spans each keeps to
+        // its own glyphs.
+        assert_eq!(
+            of(bg(1)),
+            [
+                ([150.0, 40.0], [150.0, 20.0]),
+                ([100.0, 60.0], [30.0, 20.0])
+            ]
+        );
+        // The box is painted first, a pixel of border around it, so a span
+        // without a background shows the box and not the text beneath.
+        assert_eq!((quads[0].pos, quads[0].size), ([99.0, 39.0], [202.0, 42.0]));
+        assert_eq!(
+            (quads[1].pos, quads[1].size),
+            ([100.0, 40.0], [200.0, 40.0])
+        );
+    }
+
+    #[test]
+    fn a_painted_panel_answers_for_the_rows_it_shows() {
+        let panel = |view, rect| PaintedPanel {
+            view,
+            serial: 1,
+            rect,
+            text_x: rect[0],
+            rows: vec![vec![span("abc", 0)]; 2],
+            buffers: vec![glyphon::Buffer::new_empty(glyphon::Metrics::new(16.0, 20.0)); 2],
+        };
+        let panels = [
+            panel(V1, [0.0, 0.0, 50.0, 40.0]),
+            panel(V2, [100.0, 40.0, 50.0, 40.0]),
+        ];
+        let at = |px, py| panel_at(&panels, px, py).map(|panel| panel.view);
+        assert_eq!(at(100.0, 40.0), Some(V2));
+        assert_eq!(at(149.9, 79.9), Some(V2));
+        assert_eq!(at(49.0, 39.0), Some(V1));
+        for (px, py) in [(99.0, 50.0), (150.0, 50.0), (120.0, 39.0), (120.0, 80.0)] {
+            assert_eq!(at(px, py), None, "pixel {px},{py}");
+        }
+        assert_eq!(panels[1].cell_at(120.0, 59.0, 20.0), Some((0, 3)));
+        assert_eq!(panels[1].cell_at(120.0, 60.0, 20.0), Some((1, 3)));
     }
 
     // ── byte/char column conversion (pure halves of the glyph walk) ─────

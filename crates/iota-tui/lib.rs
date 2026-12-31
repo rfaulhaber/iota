@@ -276,18 +276,20 @@ fn forward_mouse(
     // A panel paints over the text, so neither a click on it nor the wheel
     // reaches what is beneath.
     if let Some(view) = hovered
-        && let Some(rect) = display.panel_rect(view)
-        && rect.contains(Position::new(mouse.column, mouse.row))
+        && let Some(painted) = display.panel(view)
+        && painted
+            .rect
+            .contains(Position::new(mouse.column, mouse.row))
     {
-        let index = mouse.row - rect.y;
+        let index = mouse.row - painted.rect.y;
         if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
             && mouse.modifiers.is_empty()
             && let Some(row) = client
                 .panel(view)
                 .and_then(|panel| panel.rows.get(usize::from(index)))
         {
-            let col = mouse::panel_column(row, mouse.column - rect.x, display.tab_width());
-            client.panel_click(view, u32::from(index), col)?;
+            let col = mouse::panel_column(row, mouse.column - painted.rect.x, display.tab_width());
+            client.panel_click(view, painted.serial, u32::from(index), col)?;
             catch_up(client)?;
         }
         return Ok(());
@@ -495,6 +497,7 @@ impl MessageTimer {
 mod tests {
     use super::*;
     use crossterm::event::KeyModifiers;
+    use iota_client::gallery;
     use iota_protocol::{
         ClientNotification, FromClient, FromServer, HelloResult, Layout, LineUpdate, Modifiers,
         MouseKind, PROTOCOL_VERSION, Panel, PanelAnchor, PanelRow, Place, RequestId,
@@ -502,6 +505,7 @@ mod tests {
         ViewId, ViewSnapshot, Window, WindowId, in_process,
     };
     use ratatui::backend::TestBackend;
+    use ratatui::layout::Rect;
 
     fn span(text: &str) -> StyledSpan {
         StyledSpan {
@@ -515,7 +519,11 @@ mod tests {
     }
 
     fn render_of_lines(view: ViewId, texts: &[&str]) -> FromServer {
-        FromServer::Notification(ServerNotification::ViewSnapshot(ViewSnapshot {
+        FromServer::Notification(snapshot(view, texts))
+    }
+
+    fn snapshot(view: ViewId, texts: &[&str]) -> ServerNotification {
+        ServerNotification::ViewSnapshot(ViewSnapshot {
             view,
             version: 1,
             place: Place::default(),
@@ -528,7 +536,7 @@ mod tests {
                 })
                 .collect(),
             cursors: vec![],
-        }))
+        })
     }
 
     /// A client past its handshake and first render, and the server end it
@@ -556,9 +564,36 @@ mod tests {
         }
     }
 
-    /// A client with one 30 by 4 window over `lines`, painted once under a
-    /// panel of `rows` anchored at the start of line `line`. The server end
-    /// holds nothing the client has sent since.
+    /// The window of `view` in a layout.
+    fn window(id: u64, view: ViewId, (x, y): (u32, u32), (width, height): (u32, u32)) -> Window {
+        Window {
+            id: WindowId(id),
+            view,
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    /// `view`'s panel of `rows`, anchored at the start of line `line`.
+    fn panel_update(
+        view: ViewId,
+        serial: u64,
+        line: u64,
+        rows: Vec<PanelRow>,
+    ) -> ServerNotification {
+        ServerNotification::PanelUpdate(Panel {
+            view,
+            serial,
+            anchor: PanelAnchor::Text { line, col: 0 },
+            rows,
+            selected: None,
+        })
+    }
+
+    /// A client that has been told `messages` and painted once. The server
+    /// end holds nothing the client has sent since.
     struct Painted {
         client: Client,
         server: ServerTransport,
@@ -567,43 +602,42 @@ mod tests {
     }
 
     impl Painted {
+        /// One 30 by 4 window over `lines` and a panel of `rows` with serial
+        /// 7, anchored at the start of line `line`.
         fn new(lines: &[&str], line: u64, rows: Vec<PanelRow>) -> Self {
-            let (mut client, server) = connected();
             let view = ViewId(1);
-            server.send(render_of_lines(view, lines)).unwrap();
-            for notification in [
+            let messages = vec![
+                snapshot(view, lines),
                 ServerNotification::LayoutUpdate(Layout {
-                    windows: vec![Window {
-                        id: WindowId(1),
-                        view,
-                        x: 0,
-                        y: 0,
-                        width: 30,
-                        height: 4,
-                    }],
+                    windows: vec![window(1, view, (0, 0), (30, 4))],
                     focused: view,
                 }),
-                ServerNotification::PanelUpdate(Panel {
-                    view,
-                    serial: 7,
-                    anchor: PanelAnchor::Text { line, col: 0 },
-                    rows,
-                    selected: None,
-                }),
-            ] {
-                server.send(FromServer::Notification(notification)).unwrap();
-            }
-            client.drain().unwrap();
+                panel_update(view, 7, line, rows),
+            ];
+            Painted::showing(messages, (30, 5))
+        }
+
+        fn showing(messages: Vec<ServerNotification>, (columns, rows): (u16, u16)) -> Self {
+            let (client, server) = connected();
             // The handshake's `Hello`.
             server.try_recv().unwrap();
             let mut painted = Painted {
                 client,
                 server,
-                terminal: Terminal::new(TestBackend::new(30, 5)).unwrap(),
+                terminal: Terminal::new(TestBackend::new(columns, rows)).unwrap(),
                 display: Display::new(8),
             };
+            painted.apply(messages);
             painted.repaint();
             painted
+        }
+
+        /// Apply `messages` without painting what they change.
+        fn apply(&mut self, messages: Vec<ServerNotification>) {
+            for message in messages {
+                self.server.send(FromServer::Notification(message)).unwrap();
+            }
+            self.client.drain().unwrap();
         }
 
         fn repaint(&mut self) {
@@ -678,8 +712,12 @@ mod tests {
     }
 
     fn panel_click(row: u32, col: u32) -> ClientNotification {
+        panel_click_in(ViewId(1), row, col)
+    }
+
+    fn panel_click_in(view: ViewId, row: u32, col: u32) -> ClientNotification {
         ClientNotification::PanelClick {
-            view: ViewId(1),
+            view,
             serial: 7,
             row,
             col,
@@ -788,16 +826,82 @@ mod tests {
     #[test]
     fn a_closed_panel_gives_its_cells_back() {
         let mut painted = Painted::new(&["abc", "def"], 0, vec![panel_row(&["save"])]);
-        painted
-            .server
-            .send(FromServer::Notification(ServerNotification::PanelClose {
-                view: ViewId(1),
-            }))
-            .unwrap();
-        painted.client.drain().unwrap();
+        painted.apply(vec![ServerNotification::PanelClose { view: ViewId(1) }]);
         painted.repaint();
-        assert_eq!(painted.display.panel_rect(ViewId(1)), None);
+        assert_eq!(painted.display.panel(ViewId(1)), None);
         assert_eq!(painted.click(5, 1), [text_click(1, 1)]);
+    }
+
+    #[test]
+    fn a_click_names_the_panel_that_was_painted_not_its_replacement() {
+        let mut painted = Painted::new(&["abc"], 0, vec![panel_row(&["save"])]);
+        painted.apply(vec![panel_update(
+            ViewId(1),
+            8,
+            0,
+            vec![panel_row(&["quit"])],
+        )]);
+        // `panel_click` carries serial 7, which the server no longer accepts.
+        assert_eq!(painted.click(4, 1), [panel_click(0, 0)]);
+    }
+
+    #[test]
+    fn a_panel_in_an_unfocused_window_paints_and_answers_there() {
+        let (focused, other) = (ViewId(1), ViewId(2));
+        let messages = vec![
+            ServerNotification::LayoutUpdate(Layout {
+                windows: vec![
+                    window(1, focused, (0, 0), (20, 5)),
+                    window(2, other, (20, 5), (20, 5)),
+                ],
+                focused,
+            }),
+            snapshot(focused, &["one", "two"]),
+            snapshot(other, &["three", "four", "five"]),
+            panel_update(
+                other,
+                7,
+                1,
+                vec![panel_row(&["save"]), panel_row(&["quit"])],
+            ),
+        ];
+        let mut painted = Painted::showing(messages, (40, 11));
+        // The window starts at cell 20,5 and its gutter is 4 cells; line 1
+        // is on its second row, so the panel begins on its third.
+        assert_eq!(
+            painted.display.panel(other).unwrap().rect,
+            Rect::new(24, 7, 4, 2)
+        );
+        assert_eq!(painted.display.panel(focused), None);
+        assert_eq!(painted.cells(24, 7, 4), "save");
+        assert_eq!(painted.cells(24, 8, 4), "quit");
+        assert_eq!(painted.click(26, 8), [panel_click_in(other, 1, 2)]);
+        // The same cells of the focused window are its text's.
+        assert_eq!(painted.click(6, 2), [text_click(2, 0)]);
+    }
+
+    #[test]
+    fn the_gallery_panel_covers_the_text_below_its_word() {
+        let (columns, rows) = gallery::SIZE;
+        let size = (columns as u16, rows as u16 + 1);
+        let painted = Painted::showing(gallery::messages(), size);
+        let rect = painted.display.panel(gallery::VIEW).unwrap().rect;
+        // The gutter's 4 cells, then column 25; on the rows below line 2.
+        assert_eq!(rect, Rect::new(29, 3, 43, 4));
+        assert_eq!(painted.cells(29, 2, 4), "word");
+        assert_eq!(painted.cells(22, 3, 20), "vered c<cr>  A key a");
+        assert_eq!(
+            painted.cells(29, 5, 43).trim_end(),
+            "<esc> An escape ^[[2J and a newline"
+        );
+        // The theme's selected row, to the panel's right edge. It starts after
+        // the wide key, whose trailing cells ratatui keeps no style for.
+        let selected = ratatui::style::Color::Rgb(0x61, 0xaf, 0xef);
+        for x in rect.left() + 4..rect.right() {
+            let cell = &painted.terminal.backend().buffer()[(x, 4)];
+            assert_eq!(cell.bg, selected, "column {x}");
+        }
+        assert_eq!(painted.cells(4, 7, 25), "This line is not covered.");
     }
 
     #[test]

@@ -2,17 +2,10 @@
 
 Real gaps iota 1.0 ships with knowingly: each one is something a daily user can notice, none corrupts a file or overwrites one silently, and each entry names the design section that owns its fix. The list began as the alpha checkpoint's scope triage (=iota-project-plan.org=, AC-2, 2026-07-28), was re-read at the beta checkpoint (2026-09-28) and grew by the persistence limitations Phase 11 shipped with (2026-10-12). For 1.0 it was re-read against the code (=docs/documentation_and_polish.org= DP-18): the two entries that were cheap and user-visible were fixed instead — buffer-word completion now splits Unicode words, and tabs render at their stops — and the rest re-ship below. A closed entry stays, marked done, with how it was closed.
 
-* TODO The GUI draws no panel
+* DONE The GUI draws no panel
+CLOSED: [2026-12-30 Wed]
 
-Completion, hover, signature help, the code-action pick and which-key
-all paint through the one server-rendered panel message
-(=docs/completion.org= CP-1, =docs/documentation_and_polish.org= DP-12).
-The TUI and the debug client draw it; the GUI client does not yet
-(=docs/completion.org= CS-1, =docs/gui.org=), so under =--gui= those
-five show nothing — and
-=lsp-code-action= enters its =pick= state with no list on screen
-(=<esc>= or =C-g= leaves it). The GUI is experimental at 1.0 (DP-29);
-drawing the panel is its next slice.
+Completion, hover, signature help, the code-action pick and which-key all paint through the one server-rendered panel message (=docs/completion.org= CP-1, =docs/documentation_and_polish.org= DP-12), which only the TUI and the debug client drew. =iota --gui= draws it too, placed by the rule it shares with the TUI and listed in its accessibility tree with the selected row marked; a left click on a row accepts that candidate or runs that action in both clients (=docs/display.org= DV-11 and DV-12, slice DS-2).
 
 * TODO Injections highlight — but only highlight
 

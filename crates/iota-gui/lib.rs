@@ -38,8 +38,8 @@ use std::time::{Duration, Instant};
 
 use iota_client::{Client, ClientError};
 use iota_protocol::{
-    ClientResponse, CursorShape, FromServer, KeyEvent, Modifiers, Rgb, ServerNotification,
-    ServerRequest, Style, StyleId, StyledSpan, ViewId,
+    ClientResponse, CursorShape, FromServer, KeyEvent, Modifiers, PanelAnchor, Rgb,
+    ServerNotification, ServerRequest, Style, StyleId, StyledSpan, ViewId,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -65,14 +65,17 @@ const STATUS_BG: Rgb = Rgb {
     b: 0x40,
 };
 
-/// Prompt overlay box background (GC-3 chrome, like [`STATUS_BG`]).
+/// Background of the boxes this client paints over the text (GC-3 chrome,
+/// like [`STATUS_BG`]): the prompt overlay and the panels. It is the default
+/// theme's panel background, so a panel row without one, such as an empty line
+/// in a hover, does not stand out as a band of another shade.
 const PROMPT_BG: Rgb = Rgb {
-    r: 0x3B,
-    g: 0x42,
+    r: 0x3E,
+    g: 0x44,
     b: 0x52,
 };
 
-/// Prompt overlay border.
+/// The border of those boxes.
 const PROMPT_BORDER: Rgb = Rgb {
     r: 0x6A,
     g: 0x74,
@@ -217,6 +220,7 @@ pub fn run(client: &mut Client, options: Options) -> Result<(), GuiError> {
         last_title: String::from("iota"),
         scroll_anims: HashMap::new(),
         hscroll: HashMap::new(),
+        panels: Vec::new(),
         last_frame: None,
         focused: true,
         blink_epoch: Instant::now(),
@@ -331,6 +335,9 @@ struct App<'a> {
     /// frame (`paint::settle_px`) and read back by click mapping and the
     /// accessibility tree. Snaps rather than animates.
     hscroll: HashMap<ViewId, f32>,
+    /// The panels of the frame on screen, which the mouse meets before the
+    /// text (docs/display.org DV-12).
+    panels: Vec<paint::PaintedPanel>,
     /// When the previous animation frame painted — the dt clock. `None`
     /// outside animation so the first frame after idle ticks with dt 0.
     last_frame: Option<Instant>,
@@ -403,6 +410,31 @@ fn line_span_quads(
         }
         byte += len;
     }
+}
+
+/// Answer a left press at pixel `at` when one of the painted `panels` is under
+/// it (docs/display.org DV-12); `None` leaves the press to the text. Only a
+/// plain press is reported, but a panel keeps every other one from the text
+/// too.
+fn press_panel(
+    client: &Client,
+    panels: &[paint::PaintedPanel],
+    modifiers: Modifiers,
+    (px, py): (f32, f32),
+    line_h: f32,
+) -> Option<Result<(), ClientError>> {
+    let panel = paint::panel_at(panels, px, py)?;
+    let cell = panel
+        .cell_at(px, py, line_h)
+        .filter(|_| modifiers == Modifiers::NONE);
+    Some(cell.map_or(Ok(()), |(row, col)| {
+        client.panel_click(
+            panel.view,
+            panel.serial,
+            row as u32,
+            u32::try_from(col).unwrap_or(u32::MAX),
+        )
+    }))
 }
 
 impl App<'_> {
@@ -484,7 +516,8 @@ impl App<'_> {
     /// (GU-4), then the wire's `Mouse` message naming the clicked window's
     /// view — focus-follows-click stays server-side Lua policy. Clicks on
     /// any status row are swallowed (G3-6); a row past the buffer's cached
-    /// end sends column 0 (TUI parity — the server clamps).
+    /// end sends column 0 (TUI parity — the server clamps). A panel over the
+    /// text takes the press first.
     fn click(&mut self, event_loop: &ActiveEventLoop) {
         // Modal prompt: document clicks are ignored (GC-3). Composition:
         // the spliced layout's columns don't map to document columns, and
@@ -495,6 +528,14 @@ impl App<'_> {
         let Some((px, py)) = self.cursor_px else {
             return;
         };
+        let Some(line_h) = self.gfx.as_ref().map(|gfx| gfx.metrics.line_h) else {
+            return;
+        };
+        let at = (px as f32, py as f32);
+        if let Some(result) = press_panel(self.client, &self.panels, self.modifiers, at, line_h) {
+            self.check_send(event_loop, result);
+            return;
+        }
         let wins = self.win_rects();
         let Some(win) = paint::win_at(&wins, px as f32, py as f32).copied() else {
             return;
@@ -532,10 +573,17 @@ impl App<'_> {
     /// states). Hover-routed since GC-4 (G4-6): the wheel scrolls the window
     /// under the pointer, using that window's own `top_line` — falling back
     /// to the focused view when no layout is cached or the pointer sits
-    /// outside every window. Focus never changes (hover ≠ click).
+    /// outside every window. Focus never changes (hover ≠ click). Over a panel
+    /// it scrolls nothing: the text under the pointer is covered.
     fn wheel(&mut self, event_loop: &ActiveEventLoop, delta: MouseScrollDelta) {
         let Some(gfx) = self.gfx.as_ref() else { return };
         let line_h = gfx.metrics.line_h;
+        if self
+            .cursor_px
+            .is_some_and(|(px, py)| paint::panel_at(&self.panels, px as f32, py as f32).is_some())
+        {
+            return;
+        }
         let wins = self.win_rects();
         let hovered = self
             .cursor_px
@@ -797,6 +845,19 @@ impl App<'_> {
                     focused: win.focused,
                     cursor,
                     lines,
+                    panel: client
+                        .panel(win.view)
+                        .filter(|panel| {
+                            prompts.is_empty() && paint::panel_shows(panel, win, view.top_line, m)
+                        })
+                        .map(|panel| access::AccessPanel {
+                            rows: panel
+                                .rows
+                                .iter()
+                                .map(|row| row.spans.iter().map(|s| s.text.as_str()).collect())
+                                .collect(),
+                            selected: panel.selected.map(|row| row as usize),
+                        }),
                 });
             }
             let status = if client.message().is_empty() {
@@ -1109,6 +1170,65 @@ impl App<'_> {
         let live_views: HashSet<ViewId> = wins.iter().map(|win| win.view).collect();
         hscroll.retain(|view, _| live_views.contains(view));
 
+        // Floating panels (docs/display.org DV-11), placed against the settled
+        // grid: text gliding through a scroll animation arrives under its
+        // panel. A prompt is modal, so there are none while it is up. Reshaped
+        // every paint, like the prompt: a page of short rows, and frames are
+        // event-driven.
+        let mut panels: Vec<paint::PaintedPanel> = Vec::new();
+        let mut panel_quads: Vec<gfx::Quad> = Vec::new();
+        let no_prompt = self.prompts.is_empty();
+        for (win, left) in wins.iter().zip(&lefts).filter(|_| no_prompt) {
+            let (Some(view), Some(panel)) = (client.view(win.view), client.panel(win.view)) else {
+                continue;
+            };
+            // Mid-animation the anchor's line may not be on screen yet.
+            if let PanelAnchor::Text { line, .. } = panel.anchor
+                && let Some(spans) = view.lines.get(&line)
+            {
+                ensure_shaped(cache, gfx, client, win.view, line, spans);
+            }
+            let anchor_x = |line, col| {
+                let byte = paint::byte_of_char_column(&view.line_text(line), col);
+                let x = view
+                    .lines
+                    .get(&line)
+                    .and_then(|spans| cache.get(win.view, line, spans))
+                    .map_or(col as f32 * m.cell_w, |buffer| {
+                        paint::x_of_byte(buffer, byte)
+                    });
+                x - left
+            };
+            let shape = |spans: &[StyledSpan]| {
+                paint::shape_line(
+                    &mut gfx.font_system,
+                    gfx.family.as_deref(),
+                    gfx.font_size,
+                    m.line_h,
+                    gfx.tab_width,
+                    spans,
+                    |id| client.style(id),
+                )
+            };
+            let Some(panel) =
+                paint::PaintedPanel::lay_out(panel, win, view.top_line, m, anchor_x, shape)
+            else {
+                continue;
+            };
+            let quads = paint::panel_quads(
+                panel.rect,
+                &panel.rows,
+                &panel.extents(),
+                |id| client.style(id),
+                m.line_h,
+            );
+            // The border stops at the window's edge.
+            panel_quads.extend(quads.into_iter().filter_map(|quad| {
+                paint::clip_quad_rect(quad, win.x, win.y, win.x + win.w, win.y + win.text_h)
+            }));
+            panels.push(panel);
+        }
+
         // Pass 2: build quads and text areas over the (now immutable) caches.
         let mut under: Vec<gfx::Quad> = Vec::new();
         let mut over: Vec<gfx::Quad> = Vec::new();
@@ -1325,6 +1445,12 @@ impl App<'_> {
             STATUS_BG,
         ));
 
+        // Panels: after everything already in `over`, so they cover the
+        // carets and decorations beneath, and in the over-text range, so they
+        // cover the glyphs. Their own rows render in the overlay text pass,
+        // above these quads.
+        over.append(&mut panel_quads);
+
         // Prompt overlay quads (GC-3): pushed after everything already in
         // `over`, so the modal draws above carets and decorations; its
         // glyphs render in the overlay text pass, above these quads. A dim
@@ -1470,10 +1596,30 @@ impl App<'_> {
                 custom_glyphs: &[],
             });
         }
-        // Overlay glyphs (GC-3): the prompt's message and input rows render
-        // through the second text renderer, above the over-text quads that
-        // painted the box.
+        // Overlay glyphs (GC-3): the panels' rows and the prompt's message and
+        // input rows render through the second text renderer, above the
+        // over-text quads that painted their boxes.
         let mut overlay_areas: Vec<glyphon::TextArea> = Vec::new();
+        for panel in &panels {
+            let [x, y, w, _] = panel.rect;
+            for (row, buffer) in panel.buffers.iter().enumerate() {
+                let top = y + row as f32 * m.line_h;
+                overlay_areas.push(glyphon::TextArea {
+                    buffer,
+                    left: panel.text_x,
+                    top,
+                    scale: 1.0,
+                    bounds: glyphon::TextBounds {
+                        left: x as i32,
+                        top: top as i32,
+                        right: (x + w).ceil() as i32,
+                        bottom: (top + m.line_h) as i32,
+                    },
+                    default_color: gfx::DEFAULT_FG,
+                    custom_glyphs: &[],
+                });
+            }
+        }
         if let Some(pp) = &prompt_paint {
             let inner_left = pp.box_x + m.cell_w;
             let inner_right = pp.box_x + pp.box_w - m.cell_w;
@@ -1665,6 +1811,7 @@ impl App<'_> {
             .filter_map(|win| client.view(win.view).map(|view| (win.view, view.top_line)))
             .collect();
         cache.evict_distant(&anchors, rows);
+        self.panels = panels;
         Ok(())
     }
 }
@@ -1929,5 +2076,140 @@ impl ApplicationHandler<UserEvent> for App<'_> {
             Some(deadline) => ControlFlow::WaitUntil(deadline),
             None => ControlFlow::Wait,
         });
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use iota_client::gallery;
+    use iota_protocol::{
+        ClientNotification, FromClient, HelloResult, MouseKind, PROTOCOL_VERSION, RequestId,
+        ServerResponse, ServerTransport, in_process,
+    };
+
+    const M: metrics::CellMetrics = metrics::CellMetrics {
+        cell_w: 10.0,
+        line_h: 20.0,
+    };
+
+    /// A client showing the gallery, and the server end, which holds nothing
+    /// the client has sent since.
+    fn gallery_client() -> (Client, ServerTransport) {
+        let (client_t, server_t) = in_process();
+        server_t
+            .send(FromServer::Response {
+                id: RequestId(0),
+                result: Ok(ServerResponse::Hello(HelloResult {
+                    server_name: "test".to_owned(),
+                    version: PROTOCOL_VERSION,
+                })),
+            })
+            .unwrap();
+        for message in gallery::messages() {
+            server_t.send(FromServer::Notification(message)).unwrap();
+        }
+        let mut client = Client::connect(client_t, "test").unwrap();
+        client.drain().unwrap();
+        // The handshake's `Hello`.
+        server_t.try_recv().unwrap();
+        (client, server_t)
+    }
+
+    /// The gallery's panel as a frame paints it, its rows shaped by `shape`.
+    fn painted(
+        client: &Client,
+        shape: impl FnMut(&[StyledSpan]) -> glyphon::Buffer,
+    ) -> paint::PaintedPanel {
+        let win = paint::layout_win_rects(client.layout(), None, M, 800.0, 240.0)[0];
+        let panel = client.panel(gallery::VIEW).unwrap();
+        let at = |_, col| col as f32 * M.cell_w;
+        paint::PaintedPanel::lay_out(panel, &win, 0, M, at, shape).unwrap()
+    }
+
+    /// A row nothing has been shaped for: every click on it is past its text.
+    fn unshaped(_: &[StyledSpan]) -> glyphon::Buffer {
+        glyphon::Buffer::new_empty(glyphon::Metrics::new(16.0, M.line_h))
+    }
+
+    fn sent(server: &ServerTransport) -> Option<(ViewId, u64, u32, u32)> {
+        match server.try_recv().unwrap()? {
+            FromClient::Notification(ClientNotification::PanelClick {
+                view,
+                serial,
+                row,
+                col,
+                kind: MouseKind::Press(iota_protocol::MouseButton::Left),
+                modifiers: Modifiers::NONE,
+            }) => Some((view, serial, row, col)),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_click_names_the_panel_that_was_painted_not_its_replacement() {
+        let (mut client, server) = gallery_client();
+        let panels = [painted(&client, unshaped)];
+        let mut replacement = client.panel(gallery::VIEW).unwrap().clone();
+        replacement.serial = 2;
+        replacement.rows.truncate(1);
+        client
+            .apply_message(FromServer::Notification(ServerNotification::PanelUpdate(
+                replacement,
+            )))
+            .unwrap();
+
+        let [x, y, ..] = panels[0].rect;
+        let at = (x + 1.0, y + 2.5 * M.line_h);
+        press_panel(&client, &panels, Modifiers::NONE, at, M.line_h)
+            .unwrap()
+            .unwrap();
+        let (_, serial, row, _) = sent(&server).unwrap();
+        assert_eq!((serial, row), (1, 2));
+    }
+
+    #[test]
+    fn only_a_plain_press_on_a_panel_is_sent_and_none_reaches_the_text() {
+        let (client, server) = gallery_client();
+        let panels = [painted(&client, unshaped)];
+        let [x, y, w, _] = panels[0].rect;
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::NONE
+        };
+        let press = |modifiers, at| press_panel(&client, &panels, modifiers, at, M.line_h);
+        assert!(press(ctrl, (x, y)).is_some());
+        assert_eq!(sent(&server), None);
+        assert!(press(Modifiers::NONE, (x + w, y)).is_none());
+        assert!(press(Modifiers::NONE, (x, y - 1.0)).is_none());
+        assert_eq!(sent(&server), None);
+    }
+
+    #[test]
+    fn a_click_on_a_wide_first_column_reports_the_second() {
+        let mut fonts = gfx::load_font_system();
+        if fonts.db().is_empty() {
+            return; // no fonts to shape with on this host
+        }
+        let (client, server) = gallery_client();
+        let panels = [painted(&client, |spans| {
+            paint::shape_line(&mut fonts, None, 16.0, M.line_h, 8, spans, |id| {
+                client.style(id)
+            })
+        })];
+        // The second row is 漢字, two spaces and "Wide, selected".
+        let wide = paint::x_of_byte(&panels[0].buffers[1], "漢字  ".len());
+        let [left, y, w, _] = panels[0].rect;
+        let text = panels[0].text_x;
+        assert_eq!(text, left + M.cell_w);
+        // The padding at either end, and the first letter after the gap.
+        for (x, col) in [(left, 0), (text + wide + 1.0, 4), (left + w - 1.0, 18)] {
+            let at = (x, y + 1.5 * M.line_h);
+            press_panel(&client, &panels, Modifiers::NONE, at, M.line_h)
+                .unwrap()
+                .unwrap();
+            assert_eq!(sent(&server), Some((gallery::VIEW, 1, 1, col)), "pixel {x}");
+        }
     }
 }

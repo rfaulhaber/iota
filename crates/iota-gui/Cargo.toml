@@ -25,6 +25,9 @@ bytemuck.workspace = true
 log.workspace = true
 thiserror.workspace = true
 
+[dev-dependencies]
+iota-client = { path = "../iota-client", features = ["test-support"] }
+
 [target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))'.dependencies]
 camino.workspace = true
 fontconfig-parser.workspace = true

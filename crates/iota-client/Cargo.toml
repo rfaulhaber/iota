@@ -10,6 +10,10 @@ path = "lib.rs"
 [lints]
 workspace = true
 
+[features]
+# The display gallery both clients are tested on.
+test-support = []
+
 [dependencies]
 iota-protocol = { path = "../iota-protocol" }
 crossbeam-channel.workspace = true

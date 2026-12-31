@@ -18,6 +18,9 @@ ratatui = "0.29"
 unicode-segmentation.workspace = true
 unicode-width = "0.2"
 
+[dev-dependencies]
+iota-client = { path = "../iota-client", features = ["test-support"] }
+
 # Catching the signals that would leave the terminal raw needs sigaction.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

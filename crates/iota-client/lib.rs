@@ -8,6 +8,8 @@
 //!
 //! Per Protocol Discipline (Rule 2), this crate depends only on `iota-protocol`.
 
+#[cfg(feature = "test-support")]
+pub mod gallery;
 pub mod panel;
 
 use std::borrow::Cow;
@@ -368,17 +370,21 @@ impl Client {
     }
 
     /// Report a left press on row `row` of `view`'s panel, at char column
-    /// `col` of the row's text (docs/display.org DV-12). It carries the serial
-    /// of the cached panel, so the server can drop a click on rows it has
-    /// replaced since. Without a panel nothing is sent, and so no render
-    /// follows.
-    pub fn panel_click(&self, view: ViewId, row: u32, col: u32) -> Result<(), ClientError> {
-        let Some(panel) = self.panels.get(&view) else {
-            return Ok(());
-        };
+    /// `col` of the row's text (docs/display.org DV-12). `serial` is that of
+    /// the panel that was painted, which the caller keeps from its last frame:
+    /// a message may have replaced the cached panel since, and only the
+    /// painted one says which row the pointer was over. The server drops the
+    /// click when the serial is no longer current, and answers either way.
+    pub fn panel_click(
+        &self,
+        view: ViewId,
+        serial: u64,
+        row: u32,
+        col: u32,
+    ) -> Result<(), ClientError> {
         self.notify(ClientNotification::PanelClick {
             view,
-            serial: panel.serial,
+            serial,
             row,
             col,
             kind: MouseKind::Press(MouseButton::Left),
@@ -1356,7 +1362,7 @@ mod tests {
     }
 
     #[test]
-    fn a_panel_click_carries_the_shown_panels_serial_and_needs_a_panel() {
+    fn a_panel_click_carries_the_serial_that_was_painted() {
         let (client_t, server_t) = in_process();
         server_t
             .send(FromServer::Response {
@@ -1374,14 +1380,11 @@ mod tests {
         // The handshake's `Hello`.
         server_t.try_recv().unwrap();
 
-        client.panel_click(ViewId(1), 0, 0).unwrap();
-        assert_eq!(server_t.try_recv().unwrap(), None);
-
         server_t
             .send(FromServer::Notification(ServerNotification::PanelUpdate(
                 Panel {
                     view: ViewId(1),
-                    serial: 5,
+                    serial: 6,
                     anchor: iota_protocol::PanelAnchor::EchoArea,
                     rows: vec![],
                     selected: None,
@@ -1389,7 +1392,8 @@ mod tests {
             )))
             .unwrap();
         client.drain().unwrap();
-        client.panel_click(ViewId(1), 2, 3).unwrap();
+        // The panel with serial 5 is still on screen.
+        client.panel_click(ViewId(1), 5, 2, 3).unwrap();
         assert_eq!(
             server_t.try_recv().unwrap(),
             Some(FromClient::Notification(ClientNotification::PanelClick {

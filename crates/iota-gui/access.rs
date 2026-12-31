@@ -49,6 +49,14 @@ fn prompt_run_id(chunk: usize) -> NodeId {
     NodeId((3 << 60) | (chunk as u64 & 0xFF))
 }
 
+fn panel_id(win: u64) -> NodeId {
+    NodeId((4 << 60) | (win & 0xFFF))
+}
+
+fn option_id(win: u64, row: usize) -> NodeId {
+    NodeId((5 << 60) | ((win & 0xFFF) << 48) | (row as u64 & 0xFFFF_FFFF_FFFF))
+}
+
 /// One layout window's contribution to the tree.
 pub(crate) struct AccessWin {
     /// Layout window id, or [`FALLBACK_WIN`] pre-layout.
@@ -68,6 +76,15 @@ pub(crate) struct AccessWin {
     /// of the cached viewport.
     pub cursor: Option<(u64, u64)>,
     pub lines: Vec<AccessLine>,
+    /// The floating panel shown over the window's text.
+    pub panel: Option<AccessPanel>,
+}
+
+/// A floating panel (docs/display.org DV-11), one string per row. It never
+/// owns focus: the keys that move its selection go to the text.
+pub(crate) struct AccessPanel {
+    pub rows: Vec<String>,
+    pub selected: Option<usize>,
 }
 
 /// One visible line: its settled-grid position (animation offsets are
@@ -274,6 +291,20 @@ pub(crate) fn build_tree(
         if win.focused {
             focus = id;
         }
+        if let Some(panel) = &win.panel {
+            let mut options: Vec<NodeId> = Vec::with_capacity(panel.rows.len());
+            for (row, text) in panel.rows.iter().enumerate() {
+                let mut option = Node::new(Role::ListBoxOption);
+                option.set_label(text.as_str());
+                option.set_selected(panel.selected == Some(row));
+                options.push(option_id(win.key, row));
+                nodes.push((option_id(win.key, row), option));
+            }
+            let mut list = Node::new(Role::ListBox);
+            list.set_children(options);
+            nodes.push((panel_id(win.key), list));
+            root_children.push(panel_id(win.key));
+        }
     }
 
     let mut status_node = Node::new(Role::Label);
@@ -346,6 +377,7 @@ mod tests {
             focused: true,
             cursor,
             lines,
+            panel: None,
         }
     }
 
@@ -493,6 +525,47 @@ mod tests {
         assert_ne!(run_id(1, 40, 0), run_id(1, 40, 1));
         assert_ne!(doc_id(1), doc_id(2));
         assert_ne!(doc_id(FALLBACK_WIN), ROOT);
+        assert_ne!(panel_id(1), panel_id(2));
+        assert_ne!(option_id(1, 0), option_id(2, 0));
+        assert_ne!(option_id(1, 0), option_id(1, 1));
+    }
+
+    #[test]
+    fn a_panel_is_a_list_with_its_selected_row() {
+        let without = win(vec![line(0, "sa")], Some((0, 2)));
+        let update = build_tree(&[without], "", None, 20.0);
+        assert!(
+            update
+                .nodes
+                .iter()
+                .all(|(_, node)| node.role() != Role::ListBox)
+        );
+
+        let mut with = win(vec![line(0, "sa")], Some((0, 2)));
+        with.panel = Some(AccessPanel {
+            rows: vec!["save".into(), "say".into()],
+            selected: Some(1),
+        });
+        let update = build_tree(&[with], "", None, 20.0);
+        let list = node_of(&update, panel_id(7));
+        assert_eq!(list.role(), Role::ListBox);
+        let options: Vec<_> = list
+            .children()
+            .iter()
+            .map(|&id| node_of(&update, id))
+            .map(|node| (node.role(), node.label(), node.is_selected()))
+            .collect();
+        assert_eq!(
+            options,
+            [
+                (Role::ListBoxOption, Some("save"), Some(false)),
+                (Role::ListBoxOption, Some("say"), Some(true)),
+            ]
+        );
+        let root = node_of(&update, ROOT);
+        assert_eq!(root.children(), &[doc_id(7), panel_id(7), STATUS]);
+        // Keys still go to the text.
+        assert_eq!(update.focus, doc_id(7));
     }
 
     #[test]

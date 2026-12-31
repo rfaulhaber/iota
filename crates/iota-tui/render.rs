@@ -31,7 +31,16 @@ use crate::width;
 pub struct Display {
     tab_width: u16,
     left_cols: HashMap<ViewId, u16>,
-    panel_rects: HashMap<ViewId, Rect>,
+    panels: HashMap<ViewId, PaintedPanel>,
+}
+
+/// A panel as the last frame painted it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PaintedPanel {
+    /// The screen cells it covers.
+    pub rect: Rect,
+    /// Which state of the view's panel those cells show.
+    pub serial: u64,
 }
 
 impl Display {
@@ -39,7 +48,7 @@ impl Display {
         Display {
             tab_width,
             left_cols: HashMap::new(),
-            panel_rects: HashMap::new(),
+            panels: HashMap::new(),
         }
     }
 
@@ -54,9 +63,9 @@ impl Display {
         self.left_cols.get(&view).copied().unwrap_or(0)
     }
 
-    /// The screen cells `view`'s panel covers, if the last frame painted one.
-    pub fn panel_rect(&self, view: ViewId) -> Option<Rect> {
-        self.panel_rects.get(&view).copied()
+    /// `view`'s panel, if the last frame painted one.
+    pub fn panel(&self, view: ViewId) -> Option<PaintedPanel> {
+        self.panels.get(&view).copied()
     }
 
     /// Settle `view`'s scroll so the primary caret, at display column
@@ -101,7 +110,7 @@ fn settle(current: u16, column: u16, width: u16) -> u16 {
 /// no windows — this falls back to the single full-frame view, unchanged
 /// from before splits existed.
 pub fn draw(frame: &mut Frame, client: &Client, display: &mut Display) {
-    display.panel_rects.clear();
+    display.panels.clear();
     let area = frame.area();
     let status = if client.message().is_empty() {
         client.status()
@@ -330,7 +339,10 @@ fn paint_text_area(
     if let Some(panel) = panel
         && let Some(rect) = draw_panel(frame, text_area, view, panel, style_of, tab_width, left_col)
     {
-        display.panel_rects.insert(view_id, rect);
+        let serial = panel.serial;
+        display
+            .panels
+            .insert(view_id, PaintedPanel { rect, serial });
     }
     cursor_position(view, text_area, tab_width, left_col)
 }
