@@ -16,11 +16,12 @@
 use iota_core::buffer::Buffer;
 use iota_core::editor::Editor;
 use iota_core::view::{View, ViewId as CoreViewId};
+use iota_lua::decorations::{self, LineMark};
 use iota_lua::diagnostics;
 use iota_lua::highlight::{self, LineSpan, StyleDef, UnderlineKind as EngineUnderline};
 use iota_lua::panel;
 use iota_protocol::{
-    CursorMarker, LineUpdate, Panel, PanelAnchor, PanelRow, Place, Rgb, Style, StyleId,
+    CursorMarker, LineHint, LineUpdate, Panel, PanelAnchor, PanelRow, Place, Rgb, Style, StyleId,
     StyleTableUpdate, StyledSpan, UnderlineKind, ViewDelta, ViewId as WireViewId, ViewSnapshot,
 };
 use mlua::Lua;
@@ -66,6 +67,9 @@ pub(crate) struct RenderState {
     /// the background restyles lines without an edit, and the first window to
     /// render drains that damage; a mismatch re-snapshots the others.
     pub(crate) syntax_epoch: u64,
+    /// The buffer's [`decorations::epoch`] at that render: decorating a
+    /// buffer is no edit either, so a mismatch re-snapshots.
+    pub(crate) decoration_epoch: u64,
     /// A signature of the view's non-collapsed cursors — every `(anchor,
     /// head)` pair, hashed; `0` when every cursor is collapsed
     /// (docs/keybinding_packages.org K-10). Selections are painted from the
@@ -193,12 +197,15 @@ pub(crate) fn render(
         view.set_drawn_caret(buffer);
     }
 
+    decorations::settle(lua, buffer_id, &damage);
+
     // Sync the syntax tree and fold in lines whose highlighting changed
     // without a text edit (attach repaint, cross-line reparse effects).
     damage.merge(&highlight::refresh(lua, buffer_id, &damage));
 
     let diag_epoch = diagnostics::epoch(lua, buffer_id);
     let syntax_epoch = highlight::epoch(lua, buffer_id);
+    let decoration_epoch = decorations::epoch(lua, buffer_id);
     let state = RenderState {
         top_line,
         height,
@@ -208,6 +215,7 @@ pub(crate) fn render(
         overlay_epoch,
         diag_epoch,
         syntax_epoch,
+        decoration_epoch,
         panel_epoch: panel::epoch(lua, core_view),
         selection_sig,
         report,
@@ -229,6 +237,9 @@ pub(crate) fn render(
     let syntax_changed = last
         .as_ref()
         .is_some_and(|l| l.syntax_epoch != syntax_epoch);
+    let decorations_changed = last
+        .as_ref()
+        .is_some_and(|l| l.decoration_epoch != decoration_epoch);
     let selection_changed = last
         .as_ref()
         .is_some_and(|l| l.selection_sig != selection_sig);
@@ -237,6 +248,7 @@ pub(crate) fn render(
         || overlay_changed
         || diagnostics_changed
         || syntax_changed
+        || decorations_changed
         || selection_changed
     {
         return Some((
@@ -261,15 +273,21 @@ pub(crate) fn render(
     let editor = lua.app_data_ref::<Editor>()?;
     let view = editor.view(core_view)?;
     let buffer = editor.buffer(buffer_id)?;
-    // Paint order (docs/lsp.org §6, K-10): syntax, then diagnostics, then
-    // view overlays, then selections — search highlights win over squiggles
-    // and a region wins over both, by later paint.
+    // Paint order (docs/display.org DV-17, docs/lsp.org §6, K-10): syntax,
+    // then decorations, then diagnostics, then view overlays, then
+    // selections — search highlights win over squiggles and a region wins
+    // over both, by later paint.
+    let spans = decorations::merge_spans(lua, buffer, buffer_id, spans, &indices);
     let spans = diagnostics::merge_spans(lua, buffer, buffer_id, spans, &indices);
     let spans = merge_overlays(view, buffer, spans, &indices);
     let spans = merge_selections(view, buffer, spans, &indices, selection_style);
+    let marks = decorations::line_marks(lua, buffer, buffer_id, &indices);
     let lines = indices
         .iter()
-        .map(|&index| line_update(buffer, index, spans_for(&spans, index)))
+        .map(|&index| {
+            let hints = line_hints(marks.get(&index).map_or(&[], Vec::as_slice));
+            line_update(buffer, index, spans_for(&spans, index), hints)
+        })
         .collect();
 
     let delta = ViewDelta {
@@ -391,14 +409,19 @@ pub(crate) fn snapshot(
     let editor = lua.app_data_ref::<Editor>()?;
     let view = editor.view(core_view)?;
     let buffer = editor.buffer(buffer_id)?;
-    // Same paint order as the delta path: diagnostics under overlays under
-    // selections.
+    // Same paint order as the delta path: decorations under diagnostics
+    // under overlays under selections.
+    let spans = decorations::merge_spans(lua, buffer, buffer_id, spans, &indices);
     let spans = diagnostics::merge_spans(lua, buffer, buffer_id, spans, &indices);
     let spans = merge_overlays(view, buffer, spans, &indices);
     let spans = merge_selections(view, buffer, spans, &indices, selection_style);
+    let marks = decorations::line_marks(lua, buffer, buffer_id, &indices);
     let lines = indices
         .iter()
-        .map(|&index| line_update(buffer, index, spans_for(&spans, index)))
+        .map(|&index| {
+            let hints = line_hints(marks.get(&index).map_or(&[], Vec::as_slice));
+            line_update(buffer, index, spans_for(&spans, index), hints)
+        })
         .collect();
 
     Some(ViewSnapshot {
@@ -538,7 +561,12 @@ fn selection_signature(view: &View, buffer: &Buffer) -> u64 {
 /// The full styled content of one logical line: highlight spans over the
 /// line's text, gaps in the default style. A single default span (the D-3
 /// shape) when the buffer has no highlighter.
-fn line_update(buffer: &Buffer, index: usize, spans: Option<&[LineSpan]>) -> LineUpdate {
+fn line_update(
+    buffer: &Buffer,
+    index: usize,
+    spans: Option<&[LineSpan]>,
+    hints: Vec<LineHint>,
+) -> LineUpdate {
     let text = buffer
         .line(index)
         .map(|line| strip_eol(&line))
@@ -546,8 +574,28 @@ fn line_update(buffer: &Buffer, index: usize, spans: Option<&[LineSpan]>) -> Lin
     LineUpdate {
         line: index as u64,
         spans: styled_spans(&text, spans),
-        hints: Vec::new(),
+        hints,
     }
+}
+
+/// The hints for a line's decorations: at most one fill and one sign, the
+/// last of each.
+fn line_hints(marks: &[LineMark]) -> Vec<LineHint> {
+    let last = |wanted: fn(&LineMark) -> bool| marks.iter().rev().find(|&mark| wanted(mark));
+    [
+        last(|mark| matches!(mark, LineMark::Fill(_))),
+        last(|mark| matches!(mark, LineMark::Sign(..))),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|mark| match mark {
+        LineMark::Fill(style) => LineHint::Fill(StyleId(*style)),
+        LineMark::Sign(text, style) => LineHint::Sign(StyledSpan {
+            text: text.clone(),
+            style: StyleId(*style),
+        }),
+    })
+    .collect()
 }
 
 fn styled_spans(text: &str, spans: Option<&[LineSpan]>) -> Vec<StyledSpan> {
@@ -1115,6 +1163,184 @@ mod tests {
 
     // ── Edits made elsewhere (DESIGN §3.2) ───────────────────────────────
 
+    /// The last fill and the last sign are what a line gets, after an edit as
+    /// in a snapshot, and a range lies between syntax and diagnostics.
+    #[tokio::test]
+    async fn decorations_reach_the_wire_in_a_snapshot_and_in_a_delta() {
+        let (runtime, id, view) = runtime_with_view("one two\n").await;
+        let lua = runtime.lua();
+        runtime.exec("buf = iota.buffers()[1]").unwrap();
+        runtime
+            .exec(
+                r#"buf:set_decorations("a", {
+                     { line = 0, fill = "diff.removed" }, { line = 0, sign = { "-", "diff.removed" } },
+                     { from = 0, to = 7, group = "keyword" },
+                   })
+                   buf:set_decorations("b", {
+                     { line = 0, sign = { "+", "diff.added" } }, { line = 0, fill = "diff.added" },
+                   })"#,
+            )
+            .unwrap();
+        let publish = |start: u64, end: u64| {
+            let at = |character: u64| serde_json::json!({ "line": 0, "character": character });
+            let range = serde_json::json!({ "start": at(start), "end": at(end) });
+            let list = serde_json::json!([{ "range": range, "severity": 1, "message": "" }]);
+            assert!(diagnostics::publish(lua, id, &list, true));
+        };
+        publish(4, 7);
+        let style = |group: &str| StyleId(highlight::style_for_group(lua, group).unwrap().unwrap());
+        let added = style("diff.added");
+        let hints = [
+            LineHint::Fill(added),
+            LineHint::Sign(StyledSpan {
+                text: "+".to_owned(),
+                style: added,
+            }),
+        ];
+        let runs = |line: &LineUpdate| -> Vec<(String, StyleId)> {
+            let spans = line.spans.iter();
+            spans.map(|span| (span.text.clone(), span.style)).collect()
+        };
+
+        let (first, state) = render(lua, view, WireViewId(0), None, 0).unwrap();
+        let Render::Snapshot(snapshot) = first else {
+            panic!("the first render is a snapshot");
+        };
+        assert_eq!(snapshot.lines[0].hints, hints);
+        assert_eq!(snapshot.lines[1].hints, []);
+        assert_eq!(
+            runs(&snapshot.lines[0]),
+            [
+                ("one ".to_owned(), style("keyword")),
+                ("two".to_owned(), style("diagnostic.error")),
+            ]
+        );
+
+        edit(&runtime, view, 0, 0, "x");
+        let (second, _) = render(lua, view, WireViewId(0), Some(state), 0).unwrap();
+        let Render::Delta(delta) = second else {
+            panic!("an edit is a delta");
+        };
+        assert_eq!(delta.lines[0].hints, hints);
+        assert_eq!(
+            runs(&delta.lines[0]),
+            [
+                ("x".to_owned(), StyleId(0)),
+                ("one ".to_owned(), style("keyword")),
+                ("two".to_owned(), style("diagnostic.error")),
+            ]
+        );
+    }
+
+    /// What decorations cost: 10 000 lines with a fill and three ranges each
+    /// set in one call, ten decorated lines appended, one window rendered,
+    /// and one key typed at the top, which moves every mark. The numbers are
+    /// in docs/display.org §6. Run:
+    /// `cargo test -p iota-server --release measure_decorations -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore]
+    #[allow(clippy::print_stdout)]
+    async fn measure_decorations() {
+        const LINES: usize = 10_000;
+        const ROUNDS: usize = 40;
+        let line = "let value = compute(value); // a comment\n";
+        let mut costs: Vec<(&str, Vec<std::time::Duration>)> = Vec::new();
+        let mut note = |what: &'static str, cost| match costs.iter_mut().find(|c| c.0 == what) {
+            Some((_, all)) => all.push(cost),
+            None => costs.push((what, vec![cost])),
+        };
+        for _ in 0..ROUNDS {
+            let (runtime, id, view) = runtime_with_view(&line.repeat(LINES)).await;
+            let lua = runtime.lua();
+            {
+                let mut editor = lua.app_data_mut::<Editor>().unwrap();
+                editor.view_mut(view).unwrap().set_viewport_height(50);
+            }
+            runtime.exec("buf = iota.buffers()[1]").unwrap();
+            runtime
+                .exec(&format!(
+                    r#"WIDTH = {}
+                       function items(first, last)
+                         local out = {{}}
+                         for line = first, last do
+                           local at = line * WIDTH
+                           out[#out + 1] = {{ line = line, fill = "diff.added" }}
+                           out[#out + 1] = {{ from = at, to = at + 3, group = "keyword" }}
+                           out[#out + 1] = {{ from = at + 12, to = at + 19, group = "function" }}
+                           out[#out + 1] = {{ from = at + 28, to = at + 40, group = "comment" }}
+                         end
+                         return out
+                       end
+                       ALL, MORE = items(0, {}), items({}, {})"#,
+                    line.len(),
+                    LINES - 1,
+                    LINES,
+                    LINES + 9,
+                ))
+                .unwrap();
+            let draw = |last| render(lua, view, WireViewId(0), last, 0).unwrap().1;
+            let state = draw(None);
+            let marks = |lua: &Lua| {
+                let editor = lua.app_data_ref::<Editor>().unwrap();
+                editor.buffer(id).unwrap().mark_count()
+            };
+
+            let start = std::time::Instant::now();
+            edit(&runtime, view, 0, 0, "x");
+            draw(Some(state.clone()));
+            note("key at the top, undecorated", start.elapsed());
+            edit_undo(&runtime, view);
+            let state = draw(Some(state));
+
+            let before = marks(lua);
+            let start = std::time::Instant::now();
+            runtime.exec("buf:set_decorations('n', ALL)").unwrap();
+            note("set_decorations", start.elapsed());
+            let held = marks(lua) - before;
+
+            let start = std::time::Instant::now();
+            let state = draw(Some(state));
+            note("render", start.elapsed());
+
+            let start = std::time::Instant::now();
+            edit(&runtime, view, 0, 0, "x");
+            note("key at the top, decorated: edit", start.elapsed());
+            let state = draw(Some(state));
+            note(
+                "key at the top, decorated: edit and render",
+                start.elapsed(),
+            );
+            edit_undo(&runtime, view);
+            let state = draw(Some(state));
+
+            let end = line.len() * LINES;
+            {
+                let mut editor = lua.app_data_mut::<Editor>().unwrap();
+                let (_, buffer) = editor.view_and_buffer_mut(view).unwrap();
+                buffer.insert(end, &line.repeat(10)).unwrap();
+            }
+            let start = std::time::Instant::now();
+            runtime.exec("buf:add_decorations('n', MORE)").unwrap();
+            note("add_decorations, 10 lines", start.elapsed());
+            draw(Some(state));
+
+            let start = std::time::Instant::now();
+            runtime.exec("buf:clear_decorations('n')").unwrap();
+            note("clear_decorations", start.elapsed());
+            assert_eq!(marks(lua), before);
+            assert!(held >= 8 * LINES, "{held}");
+        }
+        for (what, mut all) in costs {
+            all.sort();
+            println!(
+                "{what:<45} min {:>10.1?}  p50 {:>10.1?}  max {:>10.1?}",
+                all[0],
+                all[all.len() / 2],
+                all[all.len() - 1]
+            );
+        }
+    }
+
     /// Two views on thirty numbered lines, five rows each. The second is
     /// scrolled to line 10 with its caret on line `caret`, and drawn once.
     async fn typing_and_watching(
@@ -1157,6 +1383,11 @@ mod tests {
         render(runtime.lua(), view, WireViewId(0), last, 0)
             .unwrap()
             .1
+    }
+
+    fn edit_undo(runtime: &iota_lua::runtime::LuaRuntime, view: CoreViewId) {
+        let mut editor = runtime.lua().app_data_mut::<Editor>().unwrap();
+        assert!(editor.undo(view).unwrap());
     }
 
     fn edit(

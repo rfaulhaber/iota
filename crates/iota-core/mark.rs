@@ -54,6 +54,11 @@ impl MarkStore {
         self.marks.insert(MarkData { offset, bias })
     }
 
+    /// Make room for `additional` more marks.
+    pub fn reserve(&mut self, additional: usize) {
+        self.marks.reserve(additional);
+    }
+
     /// The current byte offset of a mark, or `None` if it was removed.
     pub fn offset(&self, id: MarkId) -> Option<usize> {
         self.marks.get(id).map(|m| m.offset)

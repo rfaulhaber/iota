@@ -8,6 +8,7 @@ pub mod completion;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod crash_recovery;
+pub mod decorations;
 pub mod diagnostics;
 pub mod error;
 #[cfg(test)]

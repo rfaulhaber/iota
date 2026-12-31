@@ -400,6 +400,27 @@ impl UserData for BufferHandle {
             Ok(t)
         });
 
+        // Styling that belongs to the buffer (docs/display.org DV-17), as
+        // opposed to a view's overlays: it is held by marks, so it moves with
+        // its text and every window on the buffer shows it.
+        methods.add_method(
+            "set_decorations",
+            |lua, this, (namespace, items): (String, Table)| {
+                crate::decorations::set(lua, this.id, namespace, &items)
+            },
+        );
+
+        methods.add_method(
+            "add_decorations",
+            |lua, this, (namespace, items): (String, Table)| {
+                crate::decorations::add(lua, this.id, namespace, &items)
+            },
+        );
+
+        methods.add_method("clear_decorations", |lua, this, namespace: String| {
+            crate::decorations::clear(lua, this.id, namespace)
+        });
+
         methods.add_method("byte_to_line", |lua, this, offset: usize| {
             this.with_buffer(lua, |buf| {
                 stale::check(lua, this.id, buf.version())?;
@@ -618,6 +639,7 @@ impl UserData for BufferHandle {
         methods.add_method("close", |lua, this, ()| {
             crate::lsp::buffer_closed(lua, this.id);
             crate::syntax_jobs::forget(lua, this.id);
+            crate::decorations::remove(lua, this.id);
             let mut editor = lua
                 .app_data_mut::<Editor>()
                 .ok_or_else(|| mlua::Error::external("editor not initialized"))?;

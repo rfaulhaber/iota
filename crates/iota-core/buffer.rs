@@ -901,6 +901,35 @@ impl Buffer {
         Ok(self.marks.insert(offset, bias))
     }
 
+    /// Create a mark at each offset, or none if one of them is not usable.
+    ///
+    /// Neighboring offsets are checked against the same piece of the text, so
+    /// a sorted set costs far less than [`create_mark`](Buffer::create_mark)
+    /// for each.
+    pub fn create_marks(
+        &mut self,
+        marks: impl Iterator<Item = (usize, Bias)> + Clone,
+    ) -> Result<Vec<MarkId>> {
+        let (mut chunk, mut start) = ("", 0);
+        let mut count = 0;
+        for (offset, _) in marks.clone() {
+            if offset > self.store.len_bytes() {
+                self.validate_offset(offset)?;
+            }
+            if !(start..=start + chunk.len()).contains(&offset) {
+                (chunk, start) = self.store.chunk_at_byte(offset);
+            }
+            if !chunk.is_char_boundary(offset - start) {
+                return Err(Error::NotCharBoundary { offset });
+            }
+            count += 1;
+        }
+        self.marks.reserve(count);
+        let mut created = Vec::with_capacity(count);
+        created.extend(marks.map(|(offset, bias)| self.marks.insert(offset, bias)));
+        Ok(created)
+    }
+
     /// Resolve a mark to its current byte offset, or `None` if it was removed.
     pub fn mark_offset(&self, id: MarkId) -> Option<usize> {
         self.marks.offset(id)
@@ -2092,6 +2121,34 @@ mod tests {
             Error::NotCharBoundary { offset: 4 }
         ));
         assert_eq!(buf.mark_count(), 0);
+    }
+
+    #[test]
+    fn create_marks_makes_all_or_none() {
+        // Long enough for the store to keep it in several pieces, with a
+        // character of two bytes at every third.
+        let text = "a\u{f6}".repeat(5000);
+        let mut buf = Buffer::from(text.as_str());
+        let offsets: Vec<usize> = (0..=text.len()).filter(|at| at % 3 != 2).collect();
+        let wanted: Vec<(usize, Bias)> = offsets.iter().map(|&at| (at, Bias::After)).collect();
+        for bad in [text.len() + 1, 2, 9002] {
+            let mut wanted = wanted.clone();
+            wanted.push((bad, Bias::Before));
+            assert_eq!(
+                buf.create_marks(wanted.iter().copied())
+                    .unwrap_err()
+                    .to_string(),
+                buf.create_mark(bad, Bias::Before).unwrap_err().to_string()
+            );
+            assert_eq!(buf.mark_count(), 0);
+        }
+        let marks = buf.create_marks(wanted.iter().copied()).unwrap();
+        let held: Vec<usize> = marks
+            .iter()
+            .map(|&mark| buf.mark_offset(mark).unwrap())
+            .collect();
+        assert_eq!(held, offsets);
+        assert_eq!(buf.mark_bias(marks[0]), Some(Bias::After));
     }
 
     #[test]

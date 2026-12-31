@@ -129,6 +129,12 @@ iota.syntax.theme = {
   ["diagnostic.warning"] = { underline = "curl", underline_color = "#e5c07b" },
   ["diagnostic.info"]    = { underline = "curl", underline_color = "#56b6c2" },
   ["diagnostic.hint"]    = { underline = "dotted", underline_color = "#5c6370" },
+  -- Change groups (docs/display.org DV-17): the fill of a changed line and
+  -- the sign beside it. The background stays dark enough to read syntax color
+  -- on, and only the sign takes the foreground.
+  ["diff.added"]   = { fg = "#98c379", bg = "#2c3b2e" },
+  ["diff.removed"] = { fg = "#e06c75", bg = "#43292e" },
+  ["diff.changed"] = { fg = "#e5c07b", bg = "#3b3727" },
   -- Completion panel groups (docs/completion.org §4): resolved by name once
   -- per session open. Backgrounds, so panel rows read as a floating surface
   -- over the buffer; the selected row inverts to the accent, `matched` bolds

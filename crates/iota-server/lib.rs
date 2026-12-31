@@ -2631,9 +2631,12 @@ fn needs_resync(
     if last.map_or(0, |state| state.panel_epoch) != panel::epoch(runtime.lua(), core) {
         return true;
     }
-    // Neither does a restyle: a language attached, or a tree that replaced the
-    // approximate one this window drew from.
+    // Neither does a restyle: a language attached, a tree that replaced the
+    // approximate one this window drew from, or the buffer's decorations.
     if last.map(|state| state.syntax_epoch) != Some(view_syntax_epoch(runtime, core)) {
+        return true;
+    }
+    if last.map(|state| state.decoration_epoch) != Some(view_decoration_epoch(runtime, core)) {
         return true;
     }
     if last.map_or(0, |state| state.report) != conn.reports.get(&wire).copied().unwrap_or(0) {
@@ -2647,11 +2650,17 @@ fn needs_resync(
 
 /// The [`highlight::epoch`](iota_lua::highlight::epoch) of `core`'s buffer.
 fn view_syntax_epoch(runtime: &LuaRuntime, core: CoreViewId) -> u64 {
-    let buffer = runtime
-        .lua()
-        .app_data_ref::<Editor>()
-        .and_then(|editor| editor.view(core).map(|view| view.buffer_id()));
-    buffer.map_or(0, |id| iota_lua::highlight::epoch(runtime.lua(), id))
+    view_buffer(runtime, core).map_or(0, |id| iota_lua::highlight::epoch(runtime.lua(), id))
+}
+
+/// The [`decorations::epoch`](iota_lua::decorations::epoch) of `core`'s buffer.
+fn view_decoration_epoch(runtime: &LuaRuntime, core: CoreViewId) -> u64 {
+    view_buffer(runtime, core).map_or(0, |id| iota_lua::decorations::epoch(runtime.lua(), id))
+}
+
+fn view_buffer(runtime: &LuaRuntime, core: CoreViewId) -> Option<BufferId> {
+    let editor = runtime.lua().app_data_ref::<Editor>()?;
+    editor.view(core).map(|view| view.buffer_id())
 }
 
 /// A view's current viewport origin and height — the `(top_line, height)` the
@@ -2806,7 +2815,7 @@ mod tests {
     }
 
     use super::*;
-    use iota_protocol::{Place, Style, in_process};
+    use iota_protocol::{LineHint, LineUpdate, Place, Style, in_process};
 
     /// Drive the server with a Hello request and assert it opens a view and
     /// returns a snapshot of the (empty) scratch buffer.
@@ -7928,6 +7937,214 @@ mod tests {
         drop(client_a);
         drop(client_b);
         handle.join().unwrap().unwrap();
+    }
+
+    // ── Changes without an edit (docs/display.org DV-21) ─────────────────
+
+    /// Three clients on one buffer: the acting one shows it in two windows,
+    /// one has a window of its own, and one mirrors the acting window.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Onlooker {
+        ActingWindow,
+        SecondWindow,
+        OtherClient,
+        Mirror,
+    }
+
+    const EVERY_WINDOW: [Onlooker; 4] = [
+        Onlooker::ActingWindow,
+        Onlooker::SecondWindow,
+        Onlooker::OtherClient,
+        Onlooker::Mirror,
+    ];
+
+    /// Run `body`, Lua that has `ctx` and the shared buffer as `buf`, as a
+    /// command of the acting client, and return what the server then sent
+    /// about `window`. The buffer reads `one`, `two`, `three`, and a `body`
+    /// may yield. `before` runs first, unobserved.
+    fn sent_about(window: Onlooker, before: &str, body: &str) -> Vec<ServerNotification> {
+        let config = format!(
+            r#"local function define(name, body)
+                 iota.command.define(name, function(ctx)
+                   body(ctx, ctx.view:buffer())
+                   iota.status(name .. " done")
+                 end)
+               end
+               define("before", function(ctx, buf) {before} end)
+               define("act", function(ctx, buf) {body} end)
+               define("settled", function() end)"#
+        );
+        let (transports, servers): (Vec<_>, Vec<_>) = (0..3).map(|_| in_process()).unzip();
+        let handle = std::thread::spawn(move || {
+            let server = Server::new().unwrap();
+            server.load_config(&config).unwrap();
+            server.serve(None, servers)
+        });
+        let [acting, other, mirroring] = &transports[..] else {
+            panic!("three clients");
+        };
+        // Everything the segments of a command sent has arrived everywhere
+        // once the acting client hears from a command after it.
+        let run = |command: &str| {
+            let mut sent = Vec::new();
+            for command in [command, "settled"] {
+                acting.send(execute(command)).unwrap();
+                let done = format!("{command} done");
+                loop {
+                    let FromServer::Notification(message) = acting.recv().unwrap() else {
+                        continue;
+                    };
+                    let is_done = matches!(
+                        &message,
+                        ServerNotification::StatusUpdate { text } if *text == done
+                    );
+                    sent.push(message);
+                    if is_done {
+                        break;
+                    }
+                }
+            }
+            sent
+        };
+
+        hello(acting);
+        resize(acting, 80, 24);
+        acting.send(text_input("one\ntwo\nthree")).unwrap();
+        let first = render_parts(&recv_render(acting)).unwrap().0;
+        acting.send(execute("split")).unwrap();
+        let second = recv_layout(acting).focused;
+        acting.send(execute("focus-next")).unwrap();
+        while recv_layout(acting).focused != first {}
+        hello(other);
+        hello(mirroring);
+        mirror(mirroring);
+        run("before");
+        for client in [acting, other, mirroring] {
+            drain_pending(client);
+        }
+
+        let to_acting = run("act");
+        let (view, sent) = match window {
+            Onlooker::ActingWindow => (first, to_acting),
+            Onlooker::SecondWindow => (second, to_acting),
+            Onlooker::OtherClient | Onlooker::Mirror => {
+                let client = if window == Onlooker::Mirror {
+                    mirroring
+                } else {
+                    other
+                };
+                let messages = drain_pending(client).into_iter();
+                let messages = messages.filter_map(|message| match message {
+                    FromServer::Notification(message) => Some(message),
+                    _ => None,
+                });
+                // Each of these has one window.
+                let messages: Vec<_> = messages.collect();
+                let view = messages.iter().find_map(about).unwrap_or(first);
+                (view, messages)
+            }
+        };
+        drop(transports);
+        handle.join().unwrap().unwrap();
+        let mut sent = sent;
+        sent.retain(|message| about(message) == Some(view));
+        sent
+    }
+
+    /// The view a message draws or describes.
+    fn about(message: &ServerNotification) -> Option<WireViewId> {
+        match message {
+            ServerNotification::ViewSnapshot(snapshot) => Some(snapshot.view),
+            ServerNotification::ViewDelta(delta) => Some(delta.view),
+            ServerNotification::ViewInfo(info) => Some(info.view),
+            _ => None,
+        }
+    }
+
+    /// The last content sent for `line`.
+    fn last_sent(sent: &[ServerNotification], line: u64) -> Option<&LineUpdate> {
+        sent.iter().rev().find_map(|message| {
+            let lines = match message {
+                ServerNotification::ViewSnapshot(snapshot) => &snapshot.lines,
+                ServerNotification::ViewDelta(delta) => &delta.lines,
+                _ => return None,
+            };
+            lines.iter().find(|update| update.line == line)
+        })
+    }
+
+    const DECORATE: &str = r#"buf:set_decorations("test", {
+        { line = 1, fill = "diff.added" },
+        { line = 1, sign = { "+", "diff.added" } },
+        { from = 4, to = 6, group = "keyword" },
+    })"#;
+
+    fn assert_decorated(window: Onlooker, sent: &[ServerNotification]) {
+        let line = last_sent(sent, 1).unwrap_or_else(|| panic!("{window:?} saw nothing: {sent:?}"));
+        assert!(
+            matches!(
+                &line.hints[..],
+                [LineHint::Fill(fill), LineHint::Sign(sign)]
+                    if fill.0 > 0 && sign.text == "+" && sign.style == *fill
+            ),
+            "{window:?}: {line:?}"
+        );
+        let runs: Vec<(&str, bool)> = line
+            .spans
+            .iter()
+            .map(|span| (span.text.as_str(), span.style.0 > 0))
+            .collect();
+        assert_eq!(runs, [("tw", true), ("o", false)], "{window:?}");
+    }
+
+    #[test]
+    fn a_decoration_repaints_the_acting_window() {
+        let window = Onlooker::ActingWindow;
+        assert_decorated(window, &sent_about(window, "", DECORATE));
+    }
+
+    #[test]
+    fn a_decoration_repaints_a_second_window() {
+        let window = Onlooker::SecondWindow;
+        assert_decorated(window, &sent_about(window, "", DECORATE));
+    }
+
+    #[test]
+    fn a_decoration_repaints_another_clients_window() {
+        let window = Onlooker::OtherClient;
+        assert_decorated(window, &sent_about(window, "", DECORATE));
+    }
+
+    #[test]
+    fn a_decoration_repaints_a_mirror() {
+        let window = Onlooker::Mirror;
+        assert_decorated(window, &sent_about(window, "", DECORATE));
+    }
+
+    #[test]
+    fn a_decoration_repaints_from_a_resumed_command() {
+        let resumed = format!("iota.async.sleep(1) {DECORATE}");
+        for window in EVERY_WINDOW {
+            assert_decorated(window, &sent_about(window, "", &resumed));
+        }
+    }
+
+    #[test]
+    fn clearing_decorations_repaints_every_window() {
+        for window in EVERY_WINDOW {
+            let sent = sent_about(window, DECORATE, r#"buf:clear_decorations("test")"#);
+            let line = last_sent(&sent, 1).unwrap();
+            assert!(line.hints.is_empty(), "{window:?}: {line:?}");
+            assert!(line.spans.iter().all(|span| span.style.0 == 0));
+        }
+    }
+
+    #[test]
+    fn clearing_nothing_sends_other_windows_nothing() {
+        for window in [Onlooker::SecondWindow, Onlooker::OtherClient] {
+            let sent = sent_about(window, DECORATE, r#"buf:clear_decorations("other")"#);
+            assert_eq!(sent, [], "{window:?}");
+        }
     }
 
     // ── RR-5: the measure_render_observers harness (P3) ────────────────────
