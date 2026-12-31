@@ -233,6 +233,7 @@ node.
   ~{ anchor, head, kind, primary }~: ~anchor~ and ~head~ are offsets
   (equal for a collapsed caret), ~kind~ is "char", "line" or "block",
   and ~primary~ marks the one primary cursor.
+- ~View:is_open()~ :: Whether the view still exists. Every other method but ~id~ raises on a closed one, so a command that waited for something checks this first.
 - ~View:cursor_count()~ :: How many cursors the view has.
 - ~View:add_cursor(offset)~ :: Add a collapsed cursor at ~offset~.
 - ~View:set_selections(selections, primary)~ :: Replace the whole

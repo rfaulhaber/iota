@@ -360,6 +360,10 @@ impl UserData for ViewHandle {
         // the operator-pending slot). Opaque; only equality/identity matters.
         methods.add_method("id", |_lua, this, ()| Ok(this.id.data().as_ffi()));
 
+        methods.add_method("is_open", |lua, this, ()| {
+            Self::with_editor(lua, |editor| Ok(editor.view(this.id).is_some()))
+        });
+
         methods.add_method("cursor_count", |lua, this, ()| {
             Self::with_editor(lua, |editor| {
                 let view = editor.view(this.id).ok_or_else(view_closed)?;

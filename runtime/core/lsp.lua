@@ -191,13 +191,19 @@ function iota.lsp.symbols(view, query) return request_at(view, "symbols", query)
 function iota.lsp.rename(view, name) return request_at(view, "rename", name) end
 function iota.lsp.code_actions(view) return request_at(view, "code_action") end
 
--- Formatting is buffer-scoped: no cursor involved, and the tab width
--- is policy. It is the resolved indent unit, the same one `tab` uses.
+-- Formatting is buffer-scoped: no cursor involved, and the indentation is
+-- policy. It is the resolved indent unit, the same one `tab` uses, and for a
+-- unit of one tab the width is what the buffer's tabs are written for.
 function iota.lsp.format(buffer)
   if iota.lsp.__request == nil then
     return nil, { code = "unavailable", message = "lsp unavailable" }
   end
-  local token, err = iota.lsp.__request(buffer, "formatting", 0, #iota.syntax.indent_unit(buffer))
+  local unit = iota.syntax.indent_unit(buffer)
+  local tabs = unit:find("\t", 1, true) ~= nil
+  local token, err = iota.lsp.__request(buffer, "formatting", 0, {
+    tab_size = tabs and iota.settings.get("tab_width", { buffer = buffer }) or math.max(#unit, 1),
+    insert_spaces = not tabs,
+  })
   if not token then return nil, err end
   coroutine.yield({ __effect = "lsp", token = token })
   return iota.lsp.__take(token)
@@ -382,9 +388,12 @@ end
 -- results window.
 local last_hover = nil
 
+-- A window closed while its request was out has nowhere to show the answer,
+-- so the commands below that act on the window then end without a word.
 iota.command.define("lsp-hover", function(ctx)
   local head, version = panel_origin(ctx)
   local hover, err = iota.lsp.hover(ctx.view)
+  if not ctx.view:is_open() then return end
   if err then iota.message("lsp: " .. err.message); return end
   if not hover then iota.message("no hover info"); return end
   last_hover = hover.contents
@@ -415,6 +424,7 @@ end, { desc = "Show the full text of the last hover" })
 
 iota.command.define("lsp-definition", function(ctx)
   local result, err = iota.lsp.definition(ctx.view)
+  if not ctx.view:is_open() then return end
   if err then iota.message("lsp: " .. err.message); return end
   if not result then iota.message("no definition found"); return end
   if #result.locations == 1 then
@@ -452,6 +462,7 @@ end, {
 iota.command.define("lsp-signature", function(ctx)
   local head, version = panel_origin(ctx)
   local sig, err = iota.lsp.signature(ctx.view)
+  if not ctx.view:is_open() then return end
   if err then iota.message("lsp: " .. err.message); return end
   if not sig then iota.message("no signature help"); return end
   -- One row for the label, with the active parameter styled differently over
@@ -776,6 +787,10 @@ end
 iota.command.define("lsp-code-action", function(ctx)
   local head = primary_cursor(ctx.view).head
   local outcome, err = iota.lsp.code_actions(ctx.view)
+  if not ctx.view:is_open() then
+    if outcome then iota.lsp.__action_discard(outcome.pick) end
+    return
+  end
   if err then iota.message("lsp: " .. err.message); return end
   if not outcome then iota.message("no code actions"); return end
   local id = ctx.view:id()
@@ -791,30 +806,41 @@ iota.command.define("lsp-code-action", function(ctx)
   ctx.view:set_state("pick")
 end, { desc = "Choose and apply a code action at the cursor" })
 
--- Run action `index` of `pick`.
+-- Run action `index` of `pick`. An action with both an edit and a command
+-- comes back as the edit, whose `next` is a pick holding only the command. It
+-- runs once the edit is in, and not when the edit was refused or a file of it
+-- could not be saved, since the command may rely on that file.
 local function run_action(ctx, pick, index)
   local title = pick.titles[index]
+  local edited = false
   local step, perr = iota.lsp.__action_pick(pick.token, index)
   while step do
     if step.edit then
       local go, preview, refused = confirm_edit(ctx, step)
+      local result, aerr
+      if go then
+        result, aerr = iota.lsp.apply_edit(step, ctx)
+        settle_preview(preview, result)
+      end
+      local complete = result and #result.failed == 0
+      if step.next and not complete then iota.lsp.__action_discard(step.next) end
       if not go then
         iota.message(refused and "lsp: " .. refused.message or "code action cancelled")
         return
       end
-      local result, aerr = iota.lsp.apply_edit(step, ctx)
-      settle_preview(preview, result)
       if not result then iota.message("lsp: " .. aerr.message); return end
       local edits = plural(result.applied, "edit")
-      if #result.failed > 0 then
-        iota.message(string.format("partly applied: %s (%s); %s", title, edits,
-          unsaved_echo(result.failed)))
-      else
-        iota.message(string.format("applied: %s (%s)", title, edits))
+      if not complete then
+        iota.message(string.format("partly applied: %s (%s)%s; %s", title, edits,
+          step.next and ", its command not run" or "", unsaved_echo(result.failed)))
+        return
       end
-      return
+      iota.message(string.format("applied: %s (%s)", title, edits))
+      if not step.next then return end
+      edited = true
+      step, perr = iota.lsp.__action_pick(step.next, 1)
     elseif step.executed then
-      iota.message("executed: " .. title)
+      if not edited then iota.message("executed: " .. title) end
       return
     elseif step.resolve or step.command then
       local token = step.resolve or step.command
