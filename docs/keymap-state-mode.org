@@ -114,7 +114,7 @@ A count typed before a register multiplies with one typed after it, as in vim: =
 
 Some bindings take the next key as data, such as vim's =m=, =f=, =q= and =@=. A node with =capture = true= does not run at once: the router holds it, and the next key arrives as =ctx.arg=. The engine does not know what the argument means. =capture= may also be a predicate over =ctx=, asked only for the binding that won. vim's =q= takes a register name when idle and stops at once while recording. vim's =r= uses an exclusive state of its own instead, because it has to accept =<cr>=, which would cancel a capture.
 
-The command sees the count in =ctx.count=, but not a register prefix. A =capture= binding should not also be a prefix: if its timeout fires, it runs without an argument.
+The command sees the count in =ctx.count= and a register prefix in =ctx.register=. A =capture= binding may also begin longer ones. A key that continues one of those does so, any other key is the argument, and once the timeout has passed every key is.
 
 ** The ambiguity timeout
 

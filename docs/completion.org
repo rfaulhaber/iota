@@ -302,14 +302,7 @@ While a session is open, a mode in the =completion= category (above language and
 A state's own keymap takes precedence over modes, so what works depends on the package:
 - default (=cua=) :: the keys above work. Its =<cr>= binding steps aside when a row is selected.
 - vim :: =C-n=, =C-p= and =C-g= work. =<cr>= in insert state steps aside when a row is selected. =<esc>= leaves insert state, which closes the session.
-- emacs :: =C-n= and =C-p= move by line, so no key opens completion in a buffer or moves through the menu. =M-x completion-trigger=, =completion.auto= and a click on a row work, and =<cr>= accepts a selected row. =C-g= runs the global cancel, which closes the session.
-
-To complete from the keyboard under emacs, bind the commands in =init.lua=:
-
-#+begin_src lua
-iota.state.keymap("insert")["M-/"] = { run = "completion-next" }
-iota.state.keymap("insert")["M-?"] = { run = "completion-prev" }
-#+end_src
+- emacs :: =C-M-i= opens completion and selects the next row. Some terminals send it as =M-<tab>=, which is bound too. =C-n= and =C-p= move by line, and through the menu while it is open. =<cr>= accepts a selected row. =C-g= runs the global cancel, which closes the session.
 
 * Lua API
 

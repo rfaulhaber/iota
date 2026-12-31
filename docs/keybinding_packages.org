@@ -261,7 +261,7 @@ With no pattern at all, =:s= repeats the last substitution, on the current line 
 
 =runtime/emacs/init.lua= redefines the =insert= state and stays in it. Its bindings are in that state's map, apart from the ones it adds to the =search= state. Typing inserts at point, over a region too: there is no delete-selection mode.
 
-=C-x=, =C-h= and =<esc>= are prefix maps, and the state has =timeout = false=, so a prefix waits forever. The =<esc>= map mirrors every =M-= binding, for terminals that send Alt as an escape prefix.
+=C-x=, =C-h= and =<esc>= are prefix maps, and the state has =timeout = false=, so a prefix waits forever. The =<esc>= map mirrors every =M-= and =C-M-= binding of the state (=<esc> C-s= is =C-M-s=), for terminals that send Alt as an escape prefix. It looks them up as they are pressed, so a key bound in =init.lua= has its =<esc>= form too.
 
 ** Universal argument
 
@@ -278,7 +278,7 @@ The package's own commands go through a =cmd(name, fn, opts)= wrapper, which doe
 - It deactivates the mark when the command changed the buffer, unless the command has =keeps_mark=.
 - It registers the emacs name as a command when the name is free, so that =M-x forward-char= works and help can find the key. A name already taken keeps its definition.
 
-Typed text does the same bookkeeping itself. A key that names a core command, such as =C-x C-s=, =C-x 2=, =<tab>=, =C-j= or =M-%=, does none of it, so the previous command, the argument and the mark stay as they were.
+Typed text does the same bookkeeping itself. For any other command, such as =C-x C-s=, =<tab>=, =C-j= or a key of your own, the state's =settle= hook ends what the command before it left open: a kill after it starts a new entry, =M-y= refuses, and a pending argument is dropped. The mark stays as it was.
 
 =query-replace= and =switch-to-buffer= are aliases of =replace-interactive= and =buffer=.
 
@@ -300,7 +300,7 @@ The ring belongs to the package and holds sixty entries. Its head is copied to t
 
 ** Search and other commands
 
-=C-s= and =C-r= are the core incremental search. Inside a search they accept it and step to the next or previous match, and =M-r=, =M-c= and =M-s w= toggle regex, case and whole-word matching. =M-%= is =replace-interactive=. =C-x C-w= is =write-file=, which reads a path on the command line with the buffer's path as the default. =M-u=, =M-l= and =M-c= use the Unicode case mappings.
+=C-s= and =C-r= are the core incremental search. Inside a search they accept it and step forward and backward, whichever way it was going, and =M-r=, =M-c= and =M-s w= toggle regex, case and whole-word matching. =<esc>= cancels the search there, so those keys have no =<esc>= form. =C-M-i= (=M-<tab>=) opens completion and takes the next candidate. =M-%= is =replace-interactive=. =C-x C-w= is =write-file=, which reads a path on the command line with the buffer's path as the default. =M-u=, =M-l= and =M-c= use the Unicode case mappings.
 
 ** Limits
 
@@ -312,7 +312,7 @@ The ring belongs to the package and holds sixty entries. Its head is copied to t
 
 - Shift with the arrows, =<home>= or =<end>= extends the selection, and =C-S-<left>= and =C-S-<right>= extend it by a word. =C-<left>= and =C-<right>= move by a word. Plain arrows and =<esc>= drop the selection. =C-<home>= and =C-<end>= go to the ends of the buffer, and =C-a= selects all of it.
 - Typing and pasting replace a selection in one undo step. =<bs>= and =<del>= delete it.
-- =C-c= copies, =C-x= cuts and =C-v= pastes. With nothing selected, copy and cut take the whole line. Copy and cut write to both the system clipboard and the unnamed register. =C-v= reads the clipboard and falls back to the register when the client returns nothing, so copy and paste work within a session whatever the client can do. The TUI writes the clipboard (OSC 52) but cannot read it.
+- =C-c= copies, =C-x= cuts and =C-v= pastes. With nothing selected, copy and cut take the whole line. Copy and cut write to both the system clipboard and the unnamed register. =C-v= reads the clipboard. It pastes from the register when the client returns nothing, so copy and paste work within a session whatever the client can do, and when the clipboard still holds what was copied here, so each of several cursors gets its own part back. The TUI writes the clipboard (OSC 52) but cannot read it.
 - =C-o= opens a file, =C-q= quits, =C-f= finds, =<f3>= and =S-<f3>= go to the next and previous match, =<f1>= opens help and =M-x= runs a command by name. Inside a search, =M-r=, =M-c= and =M-w= toggle regex, case and whole-word matching. =C-s=, =C-z= and =C-y= come from base. =C-q= is an ordinary command run by the server, so a client has no quit key of its own.
 
 When it loads, the status line shows =C-s save · C-o open · C-f find · C-q quit · F1 help=. It has no keys for adding cursors and no Shift selection by page.

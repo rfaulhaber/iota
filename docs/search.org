@@ -284,12 +284,11 @@ Replace has no key, so run =replace= or =replace-interactive= by name.
 - =C-M-s=, =C-M-r= :: the same with a regex.
 - =M-%= :: =replace-interactive=, also available as =query-replace=.
 
-Inside a search, =C-s= accepts it and runs =search-next=, and =C-r= accepts it and runs =search-prev=. The search is closed afterwards, and pressing either key again starts a new one. With nothing typed yet, the same keys repeat the last search, so =C-s C-s= finds the previous pattern again. =M-r=, =M-c= and =M-s w= switch regex, case and whole word.
+Inside a search, =C-s= accepts it and moves to the next match forward, and =C-r= accepts it and moves backward, whichever way the search was going. The search is closed afterwards, and pressing either key again starts a new one. With nothing typed yet, the same keys repeat the last search, so =C-s C-s= finds the previous pattern again. =M-r=, =M-c= and =M-s w= switch regex, case and whole word.
 
 * Limits
 
 - cua and emacs do not set =smart_case=, so their searches are case-sensitive until the case switch is toggled.
-- In emacs, after a backward search =C-r= inside the prompt steps forward and =C-s= steps backward, because =search-next= and =search-prev= are relative to the search's direction.
 - Project search has no replace.
 - An edit removes the highlights, including those that =keep_highlight= leaves up, until the search runs again.
 - There is no way to limit a search to a kind of syntax node.

@@ -589,6 +589,7 @@ impl InputRouter {
                     (
                         run,
                         combine_counts(pending.count_before_register, pending.count),
+                        pending.register.clone(),
                     )
                 })
             });
@@ -597,10 +598,12 @@ impl InputRouter {
             }
             taken
         };
-        if let Some((run, count)) = captured {
+        if let Some((run, count, register)) = captured {
             close_which_key(lua, view);
             if token.chars().count() == 1 {
-                let ctx = build_context(lua, client, view, Some(token), text, count, None, &[])?;
+                let register = register.as_deref();
+                let ctx =
+                    build_context(lua, client, view, Some(token), text, count, register, &[])?;
                 ctx.set("arg", token)?;
                 self.dispatch_and_fire(lua, dispatcher, client, view, run, ctx)?;
             }
@@ -719,23 +722,7 @@ impl InputRouter {
             self.arm_which_key(lua, view)
         } else if let Some(run) = outcome.run {
             if outcome.capture {
-                // The binding wants one more key as its argument: park it
-                // and wait, keeping count/register for the captured command. The
-                // resolved tokens are consumed, so drop them (and any deadline).
-                // which-key shows the wait as its one `awaiting argument` row.
-                {
-                    let mut router = router_state(lua)?;
-                    if let Some(pending) = router.pending.get_mut(&view) {
-                        pending.tokens.clear();
-                        pending.texts.clear();
-                        pending.deadline = None;
-                        pending.pure_prefix = false;
-                        pending.awaiting_arg = Some(run);
-                        pending.client = client;
-                    }
-                }
-                close_which_key(lua, view);
-                return self.arm_which_key(lua, view);
+                return self.await_argument(lua, client, view, run);
             }
             // The entry outlives the dispatch on purpose: a command may read
             // the sequence that invoked it through `iota.keymap.pending`. It is
@@ -744,11 +731,50 @@ impl InputRouter {
             forget_pending(lua, view)?;
             result
         } else {
+            // A binding that takes an argument may also begin longer ones. A key
+            // that continues none of them is its argument.
+            if let Some((_, before)) = tokens.split_last()
+                && !before.is_empty()
+            {
+                let outcome = walk(lua, &ctx, before)?;
+                if let Some(run) = outcome.run
+                    && outcome.capture
+                {
+                    self.await_argument(lua, client, view, run)?;
+                    return self.resolve_key(lua, dispatcher, client, view, token, text);
+                }
+            }
             let result =
                 self.flush_to_fallback(lua, dispatcher, client, view, outcome.fallback.as_ref());
             forget_pending(lua, view)?;
             result
         }
+    }
+
+    /// Park `run`, whose binding wants one more key as its argument, and wait,
+    /// keeping the count and register for it. The resolved tokens are consumed,
+    /// so drop them (and any deadline). which-key shows the wait as its one
+    /// `awaiting argument` row.
+    fn await_argument(
+        &mut self,
+        lua: &Lua,
+        client: u64,
+        view: ViewId,
+        run: Function,
+    ) -> mlua::Result<()> {
+        {
+            let mut router = router_state(lua)?;
+            if let Some(pending) = router.pending.get_mut(&view) {
+                pending.tokens.clear();
+                pending.texts.clear();
+                pending.deadline = None;
+                pending.pure_prefix = false;
+                pending.awaiting_arg = Some(run);
+                pending.client = client;
+            }
+        }
+        close_which_key(lua, view);
+        self.arm_which_key(lua, view)
     }
 
     /// Arm which-key for `view`'s pending entry: `which_key.delay`
@@ -1100,7 +1126,8 @@ impl InputRouter {
 
     /// On timeout, re-walk the pending sequence as final: dispatch the complete
     /// binding at the current node if any, else flush to the fallback. The
-    /// `more` fact is irrelevant here, because no further key is coming.
+    /// `more` fact is irrelevant here, because no further key is coming. A
+    /// binding that takes an argument goes on waiting, for that alone.
     fn resolve_on_timeout(
         &mut self,
         lua: &Lua,
@@ -1141,13 +1168,19 @@ impl InputRouter {
         .and_then(|ctx| {
             let outcome = walk(lua, &ctx, &tokens)?;
             if let Some(run) = outcome.run {
+                if outcome.capture {
+                    return self.await_argument(lua, client, view, run).map(|()| true);
+                }
                 self.dispatch_and_fire(lua, dispatcher, client, view, run, ctx)
             } else {
                 self.flush_to_fallback(lua, dispatcher, client, view, outcome.fallback.as_ref())
             }
+            .map(|()| false)
         });
-        forget_pending(lua, view)?;
-        result
+        if !matches!(result, Ok(true)) {
+            forget_pending(lua, view)?;
+        }
+        result.map(|_| ())
     }
 
     /// Replay each buffered token through the state fallback (self-insert in the
@@ -13009,6 +13042,336 @@ pub(crate) mod tests {
                 .all(|(_, said, _, _)| said.iter().any(|m| m == "Keyboard macro defined")),
             "(switch, messages on C-x ), text before <f4>, text after <f4>): {got:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn cua_pastes_each_cursors_part_from_a_readable_clipboard() {
+        fn run(readable: bool) -> String {
+            let (rt, mut d, mut r, v) = setup_cua();
+            define_cursor_commands(&rt);
+            r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "ab\ncd\n")
+                .unwrap();
+            press(&mut r, &rt, &mut d, v, &["C-<home>"]);
+            cmd(&mut r, &rt, &mut d, v, "cursor-below", &[]);
+            press(
+                &mut r,
+                &rt,
+                &mut d,
+                v,
+                &["S-<right>", "S-<right>", "C-c", "<esc>", "C-v"],
+            );
+            if readable {
+                echo_clipboard(&rt, &mut d);
+            } else {
+                decline_clipboard(&rt, &mut d);
+            }
+            view_text(&rt, v)
+        }
+        assert_eq!(
+            run(false),
+            "abab\ncdcd\n",
+            "control: a client that declines"
+        );
+        assert_eq!(run(true), "abab\ncdcd\n", "a client that reads it back");
+        // A copy made elsewhere since is pasted whole at every cursor.
+        let (rt, mut d, mut r, v) = setup_cua();
+        define_cursor_commands(&rt);
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "ab\ncd\n")
+            .unwrap();
+        press(&mut r, &rt, &mut d, v, &["C-<home>"]);
+        cmd(&mut r, &rt, &mut d, v, "cursor-below", &[]);
+        press(&mut r, &rt, &mut d, v, &["S-<right>", "C-c", "<esc>"]);
+        let _ = client_requests(&rt);
+        key(&mut r, &rt, &mut d, v, "C-v");
+        let requests = client_requests(&rt);
+        let [crate::client_request::ClientRequestEffect::ClipboardRead { command, .. }] =
+            requests.as_slice()
+        else {
+            unreachable!("expected one ClipboardRead, got {requests:?}");
+        };
+        d.resolve(*command, Some("x\ny".to_owned()));
+        d.pump(rt.lua()).unwrap();
+        assert_eq!(view_text(&rt, v), "ax\nyb\ncx\nyd\n");
+    }
+
+    /// A key that names a core command is not recorded as the last command.
+    #[tokio::test]
+    async fn emacs_yank_pop_refuses_after_a_core_command() {
+        let (rt, mut d, mut r, v) = setup_emacs();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "AAA\nBBB\n")
+            .unwrap();
+        press(&mut r, &rt, &mut d, v, &["M-<", "C-k", "C-n", "C-k", "C-y"]);
+        decline_clipboard(&rt, &mut d);
+        assert_eq!(view_text(&rt, v), "\nBBB\n");
+        key(&mut r, &rt, &mut d, v, "C-j");
+        assert_eq!(view_text(&rt, v), "\nBBB\n\n");
+        key(&mut r, &rt, &mut d, v, "M-y");
+        assert_eq!(
+            view_text(&rt, v),
+            "\nBBB\n\n",
+            "the last command was C-j, not a yank"
+        );
+    }
+
+    /// A core command ends a run of kills and the pending argument.
+    #[tokio::test]
+    async fn emacs_core_commands_end_a_kill_run_and_the_argument() {
+        let (rt, mut d, mut r, v) = setup_emacs();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "one\ntwo")
+            .unwrap();
+        press(&mut r, &rt, &mut d, v, &["M-<", "C-k", "C-j", "C-e", "C-f"]);
+        press(&mut r, &rt, &mut d, v, &["C-k"]);
+        assert_eq!(
+            rt.eval::<String>(r#"return iota.register.get('"')[1]"#)
+                .unwrap(),
+            "two"
+        );
+        let (rt, mut d, mut r, v) = setup_emacs();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "abcdefgh")
+            .unwrap();
+        press(&mut r, &rt, &mut d, v, &["M-<", "C-u", "3", "C-j", "C-f"]);
+        assert_eq!(caret_offset(&rt, v), 2, "one newline, then one character");
+        // Through `M-x`: the argument waits for the command, and a core one
+        // ends it.
+        press(&mut r, &rt, &mut d, v, &["C-u", "3", "M-x"]);
+        type_line(&mut r, &rt, &mut d, v, "forward-char");
+        assert_eq!(caret_offset(&rt, v), 5);
+        press(&mut r, &rt, &mut d, v, &["C-u", "3", "M-x"]);
+        type_line(&mut r, &rt, &mut d, v, "redraw");
+        key(&mut r, &rt, &mut d, v, "C-f");
+        assert_eq!(caret_offset(&rt, v), 6);
+    }
+
+    /// The yank belongs to the view, and another buffer in the window is
+    /// another view.
+    #[tokio::test]
+    async fn emacs_yank_pop_refuses_in_another_buffer() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rt, mut d, mut r, v) = setup_emacs();
+        let path = format!("{}/a.txt", dir.path().display());
+        edit(&mut r, &rt, &mut d, v, &path, "one\ntwo\n").await;
+        let v = focused(&rt, v);
+        press(&mut r, &rt, &mut d, v, &["C-k", "C-n", "C-k", "C-y"]);
+        decline_clipboard(&rt, &mut d);
+        let other = format!("{}/b.txt", dir.path().display());
+        edit(&mut r, &rt, &mut d, v, &other, "0123456789\n").await;
+        let v = focused(&rt, v);
+        let _ = messages(&rt);
+        key(&mut r, &rt, &mut d, v, "M-y");
+        assert_eq!(view_text(&rt, v), "0123456789\n");
+        assert_eq!(messages(&rt), ["Previous command was not a yank"]);
+    }
+
+    /// `C-s` goes forward and `C-r` backward, whichever way the search began.
+    #[tokio::test]
+    async fn emacs_isearch_keys_name_the_direction() {
+        // Matches begin at 0, 4, 8 and 12, and point starts at 8.
+        fn at(tokens: &[&str]) -> usize {
+            let (rt, mut d, mut r, v) = setup_emacs();
+            r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "foo.foo.foo.foo")
+                .unwrap();
+            place_carets(&rt, v, &[8]);
+            press(&mut r, &rt, &mut d, v, tokens);
+            let (anchor, head) = primary_span(&rt, v);
+            anchor.min(head)
+        }
+        let forward = at(&["C-s", "f", "o", "o", "C-s"]);
+        assert_eq!(forward, 12, "control: C-s C-s goes forward");
+        assert_eq!(at(&["C-r", "f", "o", "o", "<cr>"]), 4, "control: C-r");
+        let got = [
+            ("C-r foo C-s", at(&["C-r", "f", "o", "o", "C-s"])),
+            ("C-r foo C-r", at(&["C-r", "f", "o", "o", "C-r"])),
+            (
+                "C-r foo RET C-s C-s",
+                at(&["C-r", "f", "o", "o", "<cr>", "C-s", "C-s"]),
+            ),
+            (
+                "C-r foo RET C-r C-r",
+                at(&["C-r", "f", "o", "o", "<cr>", "C-r", "C-r"]),
+            ),
+        ];
+        // What emacs does with the same keys, as the match point ends on.
+        let forward_ok = |m: usize| m >= 4;
+        let backward_ok = |m: usize| m < 4;
+        assert!(
+            forward_ok(got[0].1)
+                && backward_ok(got[1].1)
+                && forward_ok(got[2].1)
+                && backward_ok(got[3].1),
+            "match start after each sequence (C-s must be >= 4, C-r < 4): {got:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn emacs_esc_reaches_a_meta_binding_from_init() {
+        let (rt, mut d, mut r, v) = setup_emacs();
+        rt.exec(
+            r#"iota.state.keymap("insert")["M-z"] = { run = function() RAN = (RAN or 0) + 1 end }"#,
+        )
+        .unwrap();
+        key(&mut r, &rt, &mut d, v, "M-z");
+        assert_eq!(rt.eval::<i64>("return RAN").unwrap(), 1, "control: M-z");
+        press(&mut r, &rt, &mut d, v, &["<esc>", "z"]);
+        assert_eq!(
+            rt.eval::<i64>("return RAN").unwrap(),
+            2,
+            "<esc> z should be M-z; buffer is {:?}",
+            view_text(&rt, v)
+        );
+    }
+
+    /// A user's replacement of a shipped `M-` binding leaves `<esc>` on the
+    /// old one.
+    #[tokio::test]
+    async fn emacs_esc_follows_a_rebound_meta_key() {
+        let (rt, mut d, mut r, v) = setup_emacs();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "foo bar")
+            .unwrap();
+        key(&mut r, &rt, &mut d, v, "M-<");
+        press(&mut r, &rt, &mut d, v, &["<esc>", "f"]);
+        assert_eq!(
+            caret_offset(&rt, v),
+            3,
+            "control: <esc> f is the shipped M-f"
+        );
+        key(&mut r, &rt, &mut d, v, "M-<");
+        rt.exec(r#"iota.state.keymap("insert")["M-f"] = { run = function() RAN = true end }"#)
+            .unwrap();
+        press(&mut r, &rt, &mut d, v, &["<esc>", "f"]);
+        assert!(
+            rt.eval::<bool>("return RAN == true").unwrap(),
+            "<esc> f should run the new M-f; it moved the caret to {}",
+            caret_offset(&rt, v)
+        );
+    }
+
+    /// Emacs reads `ESC C-s` as `C-M-s`. Help and which-key list the ESC map as
+    /// they do any other prefix, and a key set on it comes first.
+    #[tokio::test]
+    async fn emacs_esc_reaches_control_meta_and_is_listed() {
+        let (rt, mut d, mut r, v) = setup_emacs();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "cat cot")
+            .unwrap();
+        press(&mut r, &rt, &mut d, v, &["M-<", "<esc>", "C-s"]);
+        assert_eq!(state_of(&rt, v), "search");
+        key(&mut r, &rt, &mut d, v, "<esc>");
+        assert_eq!(state_of(&rt, v), "insert", "in a search <esc> cancels");
+        rt.exec(
+            r#"
+            iota.state.keymap("insert")["<esc>"].u = { run = function() OWN = true end }
+            iota.command.define("probe", function(ctx)
+              LISTED = {}
+              for _, row in ipairs(iota.keymap.continuations(ctx, { "<esc>" })) do
+                LISTED[row.token] = row.run
+              end
+            end)"#,
+        )
+        .unwrap();
+        cmd(&mut r, &rt, &mut d, v, "probe", &[]);
+        assert_eq!(
+            rt.eval::<(String, String, Option<String>)>(
+                r#"return LISTED["f"], LISTED["C-s"], LISTED["<esc>"]"#
+            )
+            .unwrap(),
+            (
+                "forward-word".to_owned(),
+                "isearch-forward-regexp".to_owned(),
+                None
+            )
+        );
+        press(&mut r, &rt, &mut d, v, &["<esc>", "u"]);
+        assert!(rt.eval::<bool>("return OWN == true").unwrap());
+    }
+
+    #[tokio::test]
+    async fn emacs_keys_open_and_move_the_completion_menu() {
+        let (rt, mut d, mut r, v) = setup_emacs();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "hello help\nhe")
+            .unwrap();
+        rt.exec(
+            r#"iota.command.define("probe-menu", function(ctx)
+                 OPEN = iota.completion.active(ctx.view)
+                 ROW = iota.completion.selected(ctx.view) or 0
+               end)"#,
+        )
+        .unwrap();
+        let mut after = |token: &str| {
+            key(&mut r, &rt, &mut d, v, token);
+            crate::completion::sweep(rt.lua(), Some(v));
+            cmd(&mut r, &rt, &mut d, v, "probe-menu", &[]);
+            rt.eval::<(bool, usize)>("return OPEN, ROW").unwrap()
+        };
+        assert_eq!(after("C-M-i"), (true, 0));
+        assert_eq!(after("C-M-i"), (true, 1));
+        assert_eq!(after("C-n"), (true, 2));
+        assert_eq!(after("C-p"), (true, 1));
+        cmd(&mut r, &rt, &mut d, v, "completion-dismiss", &[]);
+        // With no menu they move by line.
+        key(&mut r, &rt, &mut d, v, "C-p");
+        assert_eq!(caret_line(&rt, v), 0);
+        key(&mut r, &rt, &mut d, v, "M->");
+        key(&mut r, &rt, &mut d, v, "M-<tab>");
+        cmd(&mut r, &rt, &mut d, v, "probe-menu", &[]);
+        assert!(rt.eval::<bool>("return OPEN").unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_capture_binding_gets_the_register() {
+        let (rt, mut d, mut r, v) = setup();
+        set_state(&rt, v, "normal");
+        rt.exec(
+            r#"
+            local keys = iota.state.keymap("normal")
+            keys["Z"] = { run = function(ctx) PLAIN = ctx.register end }
+            keys["Q"] = { capture = true, run = function(ctx) ARG, CAPTURED = ctx.arg, ctx.register end }
+            "#,
+        )
+        .unwrap();
+        press(&mut r, &rt, &mut d, v, &["\"", "a", "Z"]);
+        assert_eq!(rt.eval::<String>("return PLAIN").unwrap(), "a", "control");
+        press(&mut r, &rt, &mut d, v, &["\"", "a", "Q", "x"]);
+        assert_eq!(rt.eval::<String>("return ARG").unwrap(), "x", "control");
+        assert_eq!(
+            rt.eval::<Option<String>>("return CAPTURED")
+                .unwrap()
+                .as_deref(),
+            Some("a")
+        );
+    }
+
+    /// A node with `capture` and a longer binding: here a user's `m m` over
+    /// vim's `m{a-z}`.
+    #[tokio::test]
+    async fn a_capture_binding_that_is_a_prefix_waits_for_its_argument() {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "one\ntwo")
+            .unwrap();
+        set_state(&rt, v, "normal");
+        rt.exec(
+            r#"
+            local keys = iota.state.keymap("normal")
+            keys["Z"] = { capture = true, run = function(ctx) ARGS[#ARGS + 1] = tostring(ctx.arg) end,
+                          Z = { run = function() end } }
+            ARGS = {}
+            keys["m"].m = { run = function() end }
+            "#,
+        )
+        .unwrap();
+        // The timeout.
+        key(&mut r, &rt, &mut d, v, "Z");
+        let deadline = r.next_timeout_deadline(rt.lua()).unwrap();
+        r.fire_next_due(rt.lua(), &mut d, deadline).unwrap();
+        assert!(rt.eval::<bool>("return #ARGS == 0").unwrap());
+        key(&mut r, &rt, &mut d, v, "x");
+        assert_eq!(rt.eval::<Vec<String>>("return ARGS").unwrap(), ["x"]);
+        // vim's own `m`, both typed quickly and after the timeout.
+        press(&mut r, &rt, &mut d, v, &["g", "g", "m", "a", "j", "m"]);
+        let deadline = r.next_timeout_deadline(rt.lua()).unwrap();
+        r.fire_next_due(rt.lua(), &mut d, deadline).unwrap();
+        press(&mut r, &rt, &mut d, v, &["b", "`", "a"]);
+        assert_eq!(caret_offset(&rt, v), 0);
+        press(&mut r, &rt, &mut d, v, &["`", "b"]);
+        assert_eq!(caret_offset(&rt, v), 4);
     }
 
     // ── vim motion and object edge cases ─────────────────────────────────

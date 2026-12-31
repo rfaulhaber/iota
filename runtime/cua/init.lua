@@ -260,7 +260,14 @@ local function paste(ctx)
   -- the text, or nil if the client declined / has no clipboard.
   local text = iota.clipboard.read()
   local slots, linewise
-  if text ~= nil then
+  local held, held_linewise = iota.register.get('"')
+  if text ~= nil and held
+    and text == table.concat(held, "\n") .. (held_linewise and "\n" or "")
+  then
+    -- The clipboard still holds what a copy here wrote, so each cursor can get
+    -- back its own part, which the joined text no longer tells apart.
+    slots, linewise = held, held_linewise
+  elseif text ~= nil then
     -- A trailing "\n" means linewise, matching the copy sentinel and vim's own
     -- clipboard heuristic. Strip it because the linewise paste adds it back.
     linewise = text:sub(-1) == "\n"
@@ -269,7 +276,7 @@ local function paste(ctx)
   else
     -- No client clipboard: fall back to the unnamed register an in-session
     -- copy/cut wrote, so a paste after a copy always gets the text back.
-    slots, linewise = iota.register.get('"')
+    slots, linewise = held, held_linewise
   end
   if not slots or #slots == 0 then
     iota.message("clipboard empty")

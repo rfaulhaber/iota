@@ -75,7 +75,7 @@ The first tagged release. The 0.1.0 alpha was never tagged, so this section list
 - If you pause after a prefix key, a panel lists the keys that can follow. =which_key.delay= sets the wait in milliseconds (400 by default, 0 for none, =false= to turn it off).
 
 ** Completion
-- =C-n= and =C-p= open the completion menu and move through it, and =<cr>= accepts the selected candidate. Under emacs those two keys move by line, so the menu opens with =M-x completion-trigger= or =completion.auto=, and a row is chosen with the mouse. =completion.auto= opens it as you type and is off by default; =completion.auto_min_chars= sets how much you have to type first.
+- =C-n= and =C-p= open the completion menu and move through it, and =<cr>= accepts the selected candidate. Under emacs the menu opens with =C-M-i=, and those two keys move by line until it is open. =completion.auto= opens it as you type and is off by default; =completion.auto_min_chars= sets how much you have to type first.
 - Candidates come from the words in the buffer, file paths and the language server, are matched fuzzily, and show which characters matched. A menu holds at most 4000 of them and says when it was clipped.
 - Accepting a candidate applies at every caret as one undo step, and adds the import that the server sends with it.
 
