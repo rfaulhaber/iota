@@ -1,533 +1,246 @@
-#+TITLE: The Async Server Loop — Design
+#+TITLE: The server loop
 #+STARTUP: overview
 
-#+begin_quote
-Expands =DESIGN.org= §4 (two-domain execution) and §5 (command pipeline)
-the way =docs/keymap-state-mode.org= expands §8 and =docs/treesitter.org=
-expands §12. Drafted 2026-07-10 for Slice AL-1 (project plan item 44):
-the standing cross-cutting refactor named by every deferred-attribution
-note since D-7, and the enabler for background-domain parsing.
-#+end_quote
+The server handles every event on one thread, and slow work such as a large parse or a file write runs on other threads and reports back to it. This document describes that loop and the asynchronous parts around it; the code is in =crates/iota-server/lib.rs=, in =crates/iota-lua/= (=command.rs=, =task.rs=, =syntax_jobs.rs=, =io_effects.rs=) and in =crates/iota-core/io.rs=.
 
-* 1. What "async" means here
-Every earlier document predicted this refactor as "a =tokio::select!= over the transport and a sleep" (=docs/keymap-state-mode.org= Slice B as-built, =docs/treesitter.org= §4). That prediction assumed the loop blocked on a single transport. The loop as built (P4-8) no longer matches that assumption: it already drains *one merged crossbeam channel* (=ServerEvent=) fed by per-connection forwarder threads and the accept thread, blocking with =recv_deadline= on the keychord-ambiguity deadline.
+* The loop
 
-So the refactor is not "make the loop async-await." It is: *make every background completion a first-class wake source of the merged channel, and make every Lua excursion an attributed segment.* The loop stays a synchronous, single-threaded drain; Lua never runs off the main thread (=DESIGN.org= §4.2's "resumed on the main thread between keystrokes" is satisfied literally); transports are untouched. The merged channel does what the predicted =select!= would have done.
+The loop is a synchronous drain of one =crossbeam= channel of =ServerEvent= values.
 
-The slice is defined by three defects, all found during scouting:
+- =Accepted= :: a new connection from the accept thread.
+- =Client= :: a message from a connection, or its disconnection. Each connection has a forwarder thread that moves its inbound messages into the channel.
+- =Wake= :: a background source has something ready. The event has no payload.
 
-1. *No wake.* The serve loop's blocking point does not watch the =Dispatcher='s resumption channel (=resume_tx=/ =resume_rx=, =command.rs=). =pump()= runs only inside =after_input= and the keychord-timeout branch, so a completed background job (=iota.async.sleep=) resumes only when /some other client event/ happens to arrive. A sleeping command on an idle server sleeps forever.
-2. *Misattribution.* =emit_ui_effects(acting)= drains the global
-   =UiEffects= queue once per input and routes =Status=/=Message= — and
-   the =Quit=/=Shutdown= verbs — to whichever connection triggered the
-   drain. Correct for prompt-resumes (the response's connection is
-   verified), wrong for scheduler-resumes: client A's slept command
-   resumed under client B's keystroke sends A's status (or worse, A's
-   =iota.quit()=) to B. The same rule leaves =relay_client_requests=
-   addressing a resumed command's prompt to the wrong client (the P4-21
-   known gap).
-3. *The timeout branch drops effects.* The keychord-ambiguity branch
-   calls =pump()= but never drains effects at all: anything a
-   timeout-resumed command emits sits queued until unrelated future input
-   drains (and misattributes) it.
+The loop blocks in one place. While an ambiguous key sequence (a prefix that is also a binding) or a which-key hint is pending, it waits at most until that deadline. Otherwise it waits for the next event.
 
-* 2. Decisions
-- AL1-1 :: *The merged event channel is the select.* New wake sources are producers into the existing =events_tx=, and the loop stays a synchronous single-threaded =recv_deadline= drain. There are no async transports, no =tokio::select!=, and no Lua off the main thread.
+All Lua runs on this thread, and only this thread changes editor state. Background jobs run on a multi-threaded =tokio= runtime and never call into Lua. They send a result on a channel of their own and then call the waker, a closure that puts a =Wake= into the event channel.
 
-  /Rationale:/ The =select!= prediction predates the P4-8 merged channel, which already multiplexes N connections + accept + deadline. Crossbeam senders are callable from tokio tasks (non-blocking, unbounded); converting transports to async I/O would churn =iota-protocol=/=iota-client= with no semantic gain. Since Lua still runs only on the main thread, §4.2's threading contract holds.
+A failed =accept= is retried after 200 ms, because returning from the accept thread would unlink the socket.
 
-- AL1-2 :: *A doorbell, not a data channel.* The =Dispatcher= gains a waker
-  (=Arc<dyn Fn() + Send + Sync>=, default no-op) rung after every =Resumption=
-  send — from job completions and =resolve()= alike. The server's waker
-  enqueues =ServerEvent::Wake=; resumption /values/ stay on the dispatcher's
-  internal channel.
+A server with no listener stops when every client has left. A daemon keeps running with no clients.
 
-  /Rationale:/ Keeps =iota-lua= free of server event types. Spurious wakes are
-  harmless (=pump= on an empty channel is a no-op); N completions coalesce
-  naturally (each wake drains what is ready). One mechanism serves commands
-  and parse results (AL1-6).
+** Stopping
 
-- AL1-3 :: *=pump= moves out of =after_input= and into its own loop branch.* The input path handles only the acting segment; ready resumptions are processed by =Wake= iterations, one command per segment. =handle_response= no longer calls =after_input=, because =resolve()= rings the doorbell and the resume happens as the next event.
+When the server stops, it flushes the crash-recovery journals and waits up to 5 s for file writes in flight, so that a save followed at once by a quit is not lost. It then reports any unsaved text no journal could keep, and shuts the language servers down last. Reads in flight are dropped. A single client leaving never waits.
 
-  /Rationale:/ With a doorbell there is no reason to piggyback resumption on unrelated input, and that piggybacking is what causes the attribution bug. Same-thread FIFO keeps response-resumes effectively immediate (one extra loop spin). Running an earlier-queued keystroke before a resume is a reordering §4.2 permits, and =E_STALE= already guards it.
+* Wake sources
 
-- AL1-4 :: *Every Lua excursion is an attributed segment.* After each segment (initial dispatch, one pumped resume, one timeout firing) the server drains =UiEffects= + =ClientRequests= and routes them to the segment's *owner*: the acting connection for input segments, the command's recorded owner for resumes, the pending keychord's arming connection for timeout firings. =Quit= tears down the owner, =Shutdown= stays global, and =relay_client_requests= addresses the owner.
+Each =Wake= is handled in this order.
 
-  /Rationale:/ The root defect is that effects are attributed to whoever triggered the drain. Attributing them to the owner fixes it for status, message, quit, shutdown, prompts, and clipboard with one rule. Draining per segment (not per input) also fixes the same-tick cross-command mixing edge recorded in =docs/protocol.org= (P4-19 as-built).
+1. Parked commands whose result has arrived resume, one at a time, each as a segment of its own.
+2. Finished background parses are installed.
+3. Finished search scans are installed, one at a time.
+4. Language server traffic and due document syncs are processed.
+5. Files the watcher saw change run the =file-changed= hook.
+6. A due crash-recovery journal is written, and the =journal-tick= hook runs.
 
-- AL1-5 :: *The server tracks owners; the dispatcher reports demotions.* =iota-lua= stays connection-free. The =Dispatcher= records newly parked =CommandId=s (first park only, not re-parks) in a =take_newly_demoted()= queue; after each segment the server drains it and maps each id to the segment's owner in a =command_owners: HashMap<CommandId, ConnId>=. Entries drop on completion, cancel, and =cancel_all=. Owner disconnect does *not* cancel the command: it keeps running, its owner-targeted effects are dropped, and its client requests resolve =nil= immediately.
+A spurious wake is harmless, and one wake may cover several completions. A command's result is sent before the waker is called, so the woken loop always finds it.
 
-  /Rationale:/ =ConnId= is a serve-loop concept; teaching the dispatcher about connections would invert the dependency. Reporting only the first park is what lets ownership survive any number of park/resume cycles. Letting the command keep running after a disconnect matches F-4 daemon semantics (a save must not die because a terminal detached), and resolving =nil= mirrors the existing =remove_session= rule for pending requests.
+Two deadlines also end the wait. A due key sequence runs its binding as a segment. A due which-key hint only paints a panel.
 
-- AL1-6 :: *Background parse for expensive parses only, over a store
-  snapshot.* =TextStore= gains =clone_box()= (=RopeyStore=: structural =Rope=
-  clone, cheap). =buffer:set_language(name)= on a buffer larger than
-  =SYNC_PARSE_MAX= bytes drains-and-discards the edit log, snapshots the
-  store, and spawns a scheduler job that parses the snapshot and sends
-  ={buffer, generation, tree, parsed_version}= on a parse channel + rings the
-  doorbell. Smaller buffers parse inline exactly as today. Incremental
-  keystroke =sync()= stays inline (measured sub-ms).
+* Commands that yield
 
-  /Rationale:/ =docs/treesitter.org= §4 names the attach parse of a large file as the one budget-blowing cost; backgrounding it moves =sync= off the hot path without changing its callers, as that design said it would. =Tree=/=Parser= are =Send + Sync= in tree-sitter 0.25 and =Tree::clone= is a refcounted C-side copy. Only the store snapshot was missing. The threshold keeps small-file attach (every test, most real files) synchronous and API-identical.
+Each command runs in a fresh Lua coroutine. A command that returns without yielding has done its work inside the segment that called it. A command that yields is parked, and finishes in later segments (=DESIGN.org= §4). Lua suspends in one way only: it yields a table naming an effect, and the dispatcher in =command.rs= starts a job or registers a waiter.
 
-- AL1-7 :: *Pending-attach behaves as detached; install catches up on the main thread.* While a parse is in flight the =SyntaxStore= holds a generation-stamped pending marker: syntax queries return their detached results (=nil=) and highlighting renders unstyled. The existing =line_spans= version guard already enforces this. On =Wake= the server installs ready results: generation mismatch (detach/re-attach raced the parse) discards the tree; otherwise =Syntax= is assembled from the parsed tree, the edit log accumulated since the snapshot is drained and replayed (=Tree::edit= + one incremental parse), highlight policy resolves (the Lua crossing stays on the main thread), and a full repaint renders. An overflowed catch-up log respawns the background parse from a fresh snapshot.
+The effects a command can reach are:
 
-  /Rationale:/ "No styling yet" is already the only staleness the render path tolerates (=highlight.rs:293=); pending-attach reuses that behavior instead of inventing stale-tree rendering. The marker uses a generation (a fresh counter per attach request) rather than the epoch alone, because the racing detach must invalidate a parse that /hasn't produced an epoch yet/. Catch-up is cheap because it replays only the keystrokes typed during the parse.
+- =iota.async.sleep(ms)= and =iota.async.echo(text)=.
+- =iota.prompt(message, default)= and =iota.clipboard.read(register)=, which ask the client. No job starts; the command waits for the reply.
+- File operations (=iota.io= and =iota.fs=).
+- Language server requests.
+- Internal waits, such as project search and replace, the buffer-word completion source and crash recovery.
 
-  /Amended 2026-12-30:/ AL1-6 and AL1-7 describe the attach. A second kind of job, the reparse of a buffer that already has a tree, took over the keystroke syncs that exceed a time budget; there the highlighter does render from the older tree. See §7.1.
+The coroutine resumes with what the effect produced. A prompt or clipboard read gives the text, or =nil= when it was declined or unavailable. A file operation gives =true=, or =nil, message, code, seen= on failure.
 
-- AL1-8 :: *Spawn directly from the =set_language= call site via app-data =SyntaxJobs=, not an effect queue.* A small struct (scheduler handle clone + parse sender + waker) is installed beside the =SyntaxStore=, and =set_language= over the threshold snapshots and spawns inline.
+The buffer may have changed while a command was parked. Positions taken before the yield raise =E_STALE= when used, and marks remap across edits (=DESIGN.org= §4). A Lua error in a resumed command is reported to the command's owner and ends the command.
 
-  /Rationale:/ The effect-queue pattern exists to defer work the Lua segment
-  cannot do; spawning is non-blocking and needs no deferral. A queue would add
-  a drain phase and an ordering question for zero benefit.
+=iota.command.spawn(fn)= queues a function that runs as a command at the end of the current segment. Code that cannot yield, such as a hook fired from Rust, uses it to start asynchronous work.
 
-* 3. The loop, after
-#+begin_example
-events_rx ◀── forwarder threads (per connection: FromClient / Disconnected)
-          ◀── accept thread (Accepted)
-          ◀── doorbell: job completions, resolve(), parse completions (Wake)
+* Segments
 
-loop:
-  recv_deadline(input.next_deadline())      ── unchanged blocking point
-  ├─ Accepted(t)        → register_session
-  ├─ Client(id, msg)    → feed → [input segment, owner = id]
-  │                        drain effects/requests → owner; render
-  ├─ Client(id, gone)   → remove_session
-  ├─ Wake               → loop pump_one():
-  │                          [resume segment, owner = command_owners[id]]
-  │                          drain effects/requests → owner; render
-  │                        install ready parse results → repaint → render
-  └─ deadline elapsed   → per due pending: fire →
-                           [timeout segment, owner = arming connection]
-                           drain effects/requests → owner; render
-#+end_example
+A segment is one run of Lua on the loop thread: one input event, one resumed command, one timed-out key sequence, or the follow-up to a search result, a file change, a journal tick or a buffer closed while handling something else. Lua queues its output (status messages, quit, prompts) instead of sending it, and the server delivers that output at the end of the segment. Delivering per segment keeps one command's output apart from another's.
 
-Every segment ends with the same tail, factored from today's =after_input=: drain =UiEffects= (routing =Status=/=Message=/=Quit= to the owner, =CursorStyle=/=Layout= by their own ids as today), honor =Shutdown=, relay =ClientRequests= to the owner (recording =pending_requests[req] = (owner, command)=), drain =take_newly_demoted()= into =command_owners=, emit mode changes, render. The input segment keeps its extra step (=render_acting= last as the client's sync point, the G5-4 latency contract), and =broadcast_to_observers= fans out exactly as today. =render_view= remains the single emission chokepoint (G5-3).
+The end of a segment runs these steps in order:
 
-If the owner is gone at drain time, =Status=/=Message=/=Quit= are dropped (the session map lookup misses), =Shutdown= still stops the server, and prompts and clipboard reads resolve =nil= without a wire send.
+1. Keys queued with =iota.keymap.inject=, as macro replay does, are processed as input from the owner.
+2. The language server client, the file watcher and the journals note edits and new paths.
+3. Completion sessions and panels that have become stale are closed.
+4. Functions queued with =iota.command.spawn= start.
+5. Commands that parked for the first time are recorded as the owner's.
+6. UI effects are delivered.
+7. Prompts and clipboard requests are sent.
+8. Mode changes are sent.
+9. A global cancel asked for during the segment runs.
 
-The keychord deadline model (=recv_deadline= + re-walk, Slice B as-built) carries over unchanged, as predicted. The only fix in that branch is the missing effect drain. To attribute timeout firings, the router's per-view =Pending= records the arming client as an opaque =u64= (the =Layout= effect precedent), and =fire_due= yields per-firing results so each firing drains as its own segment.
+A resumed command that changes a view's state has the state's =on_exit= and =on_enter= hooks run in the same segment.
 
-* 4. Background parse data flow
-#+begin_example
-set_language(name)                              [main thread, in-segment]
-  registry check (raises on unknown — stays synchronous)
-  len ≤ SYNC_PARSE_MAX → Syntax::new inline (today's path, unchanged)
-  len > SYNC_PARSE_MAX →
-    take_syntax_edits() discarded            ── history before the snapshot
-    store.clone_box()                        ── O(1) rope snapshot
-    SyntaxStore: PendingParse{generation}    ── queries now "detached"
-    scheduler.spawn(parse snapshot)          ── cancellable, off-thread
+** Owners
 
-parse job                                        [blocking pool]
-  Syntax::from_snapshot(name, snapshot, parsed_version)   ── root and layers
-  parse_tx.send(ParseDone{buffer, generation, syntax})
-  waker()                                     ── ServerEvent::Wake
+Every segment has an owner, the connection its output belongs to, or none.
 
-install (on Wake)                               [main thread]
-  generation stale?          → drop tree (detach/re-attach won the race)
-  buffer gone?               → drop
-  drain edit log → Tree::edit replay + one budgeted parse      ── catch-up
-    (Overflowed → respawn from a fresh snapshot instead)
-  SyntaxStore install; highlight attach (Lua policy crossing, main thread)
-  full-repaint flag → render sessions viewing the buffer
-#+end_example
+| Segment                   | Owner                                                                     |
+|---------------------------+---------------------------------------------------------------------------|
+| input event               | the connection that sent it                                               |
+| resumed command           | the connection whose segment first parked it, however often it parks again |
+| timed-out key sequence    | the connection that typed the prefix                                      |
+| search result             | the connection that typed the search                                      |
+| file change, journal tick | none                                                                      |
 
-=buffer:set_language(nil)= and a second =set_language= bump the generation and cancel the in-flight job (a completed job's result is discarded by the generation check regardless). =buffer:language()= keeps reporting the requested language (the intent); =syntax_node_at=/=syntax_root=/=syntax_captures= return their detached results until install. The four synchronous Lua =sync()= call sites are unchanged on purpose: a command that asks for syntax waits for the tree it needs, and the time counts against that command's interactive budget, not the render path's.
+** Where effects go
 
-* 5. What this slice does not do
-- *Async transports / non-blocking socket sends.* Scouting flagged that =SocketEnd::write_frame= blocks the loop thread on a stalled client's socket buffer. The problem is real, but it is specific to the transport and independent of the wake and attribution work, and local trusted clients drain promptly. Deferred with the remote-client non-goal (=CLAUDE.md=). /(Closed 2026-09-08 by Slice F-6, =docs/protocol.org=: a per-connection writer thread behind a bounded queue evicts a client that stops reading.)/
-- *Async save / file-IO yield effects.* Production =:w= still blocks on =fs_err::write= (the acknowledged view.rs stopgap), and =iota.load_buffer= still uses the mlua-async path flagged in D7. Fixing both means adding an =__effect = "io"= vocabulary to the dispatcher. That is a coherent follow-up (AL-2 candidate), and this slice's wake and attribution machinery makes it straightforward, but item 44 names parsing and attribution, and the slice is large enough.
-- *Background highlighting / span computation.* This is the remainder of Phase 6. AL1-6/7 unblock it (the parse is off-thread and the render path tolerates absence), but it is not implemented here.
-- *Per-consumer edit-log cursors.* The =SyntaxLog= stays single-consumer; the background parse never reads it off-thread (it is drained and discarded at spawn, and drained and replayed at install, both on the main thread). The multi-consumer question stays parked, along with the damage log's identical caveat.
+| Effect                                              | Delivered to                                                 |
+|-----------------------------------------------------+--------------------------------------------------------------|
+| status and message                                  | the owner; dropped if there is none                          |
+| status and message naming a buffer (={buffer = b}=) | every client with a window on the buffer                     |
+| =iota.quit=                                         | removes the owner                                            |
+| =iota.shutdown=                                     | stops the server, with or without an owner                   |
+| prompt, clipboard read                              | the owner; with none, the command resumes with =nil= at once |
+| clipboard write                                     | the owner; dropped if there is none                          |
+| cursor style                                        | every client focused on the view                             |
+| layout change                                       | the client it names                                          |
 
-* 6. Tests
-- *Wake:* a dispatched =iota.async.sleep(short)= + =iota.status= resumes and delivers the status with *no further client input* (fails as a hang today). The same holds through a prompt =resolve= (response-resume works without the after_input pump).
-- *Attribution:* two clients. A's command sleeps, then sets a status, and B types during the sleep; the status reaches A only. A's =iota.quit()= after a sleep removes A's session, not B's. A's sleep-then-prompt request arrives at A (closes the P4-21 known gap). A timeout-fired binding's status is delivered immediately (today this fails because the status stays queued).
-- *Owner lifecycle:* =command_owners= is empty after completion, C-g
-  =cancel_all=, and owner disconnect (no leak); a job completing after its
-  owner left drops its effects and resolves its prompt =nil= without
-  panicking.
-- *Snapshot:* =clone_box= isolation (mutate original after cloning; the
-  clone is unchanged) as a property test beside the existing store suite.
-- *Background parse:* an over-threshold buffer's =set_language= returns fast, queries report detached until install, a convergence-render then shows styled spans, and post-install queries see the /current/ buffer version after typing-during-parse (catch-up). Generation guard: a detach before install stays detached; re-attach to another language installs only the second parse. An overflow during the parse respawns it, and it eventually converges.
-- *Regression:* full workspace suite; golden corpus untouched (no wire change, so this slice does not exercise the protocol freeze); =:bench= keystroke p50 unchanged (the doorbell adds nothing to the input path).
+A segment that quits treats its owner as already gone for the requests it queued.
 
-* 7. As-built (2026-07-10)
-Landed as designed, with these deviations and measurements:
+A reply to a prompt or clipboard request is accepted only from the connection the request went to. It wakes the loop, and the command resumes after any events already queued. No message retracts a prompt.
 
-- *=SYNC_PARSE_MAX= = 64 KiB, measured.* The bundled rust grammar parses at ~4–5 MB/s (release; 64 KiB ≈ 17 ms, 256 KiB ≈ 73 ms, 1 MiB ≈ 219 ms), an order of magnitude slower than assumed when the design said "provisional 256 KiB", so the constant comes from the measurement. iota's two largest sources (~150–180 KB) are big enough to dogfood the background path.
-- *Wake segments render with the input path's fan-out, not =render_all=.* The first live smoke showed why the design's "render once at the end" was wrong: =render()= emits a delta even for a no-change view, so a =render_all= per wake pushed unsolicited no-op renders that put the lockstep debug client one render behind per background event. As built: a resumed command renders its owner unconditionally (cursor may move without an edit) plus the version-gated observer broadcast (a segment that changed nothing sends nothing); a parse install renders only the windows showing the installed buffer (=render_buffer_windows=). That render is forced because an attach bumps no version for the gate to see. The keychord timeout branch keeps its historical =render_all=.
-- *The debug client settles instead of assuming lockstep.* As the permanent protocol harness (G5-7) it now has to cope with a server that pushes. The shared input tail is =tick= (the sync point, unchanged, so =:bench= still measures the G5-4 round trip) followed by a non-blocking =drain=, and the empty-line reprint drains first. As a result the display converges on pushed state instead of trailing it by one render per wake.
-- *=Pending.client= already existed* (G3-2 threaded the arming client for =ctx.client=); the router change came down to recording per-firing results: =fire_due= became =fire_next_due= returning the arming client, one firing per call. =pump_one= reports a resumed command's Lua error /inside/ =Pumped= (id + terminal preserved for ownership cleanup) rather than as =Err=; =dispatch_function= alone feeds =take_newly_demoted=, so re-parks through =resume_one= never re-report. The doorbell is a =ResumeGate=, which bundles the channel and the waker and rings strictly after the send, so no future effect arm can deliver a resumption without waking the loop.
-- *A quit segment drains its client requests as owner-gone* (prompts resolve =nil=, writes drop) instead of returning early. This is the design's AL1-4 rule, and it also closed the P4-19 edge case of a quit and a prompt in the same tick.
-- *=ParseDone= carries a whole =Syntax=*, assembled on the worker with its injection layers. /(Until 2026-12-30 it carried =Parser= and =Tree= and the install assembled them, which left the layers to the main thread.)/
-- *=edit='s =buffer-open= hook already auto-attaches by extension*, so opening a large file starts the background parse before any explicit =set-language=; a later explicit attach bumps the generation, and the first parse's result is discarded. This was observed live and works as the generation rules require.
-- *Measured*: scratch-buffer keystroke p50 44 µs (G-5 baseline ~39 µs, so the doorbell and per-segment drains add nothing measurable); on a 205 KB rust buffer with syntax attached, keystroke p50 666 µs (incremental sync + highlight refresh; inside the ≤1 ms budget with ~⅓ headroom, the first datum for the boundary-cost watch on large highlighted files); =set-language= on that buffer returns in ~17 ms (walk + spawn + snapshot) vs ~50–70 ms inline. 739 workspace tests (27 new: 6 core/treesitter, 14 iota-lua, 7 server integration), clippy/fmt/boundary clean, golden corpus untouched at 33 pins. Live smoke 9/9 over the release debug client.
+** Disconnects
 
-** 7.1 Reparse jobs and cancellation (2026-12-30)
-A render's incremental parse has a time budget (=docs/treesitter.org= §6.6). When it runs out, =syntax_jobs::sync_for_render= sends the rest to the background:
+When a connection goes, the =client-detach= hook fires, requests waiting on it resolve with =nil=, and its views are closed except the primary view and those another client uses. The hook handler runs as a command with no owner. It may park, but it cannot prompt, inject keys, cancel or shut the server down; those are dropped with a warning.
 
-#+begin_example
-render → sync_for_render                         [main thread]
-  splice the edit log into the tree's offsets
-  known to be slow?  no → parse within REPARSE_BUDGET → done, cancel any job
-  out of time → draw from the inexact tree, and
-    job running → mark it stale if the text moved on
-    otherwise   → Syntax::fork → spawn Reparse
+Commands the client had parked keep running, so that a save is not lost because a terminal closed. Their later status messages go nowhere. A client that stops reading its socket is evicted and handled the same way.
 
-reparse job                                      [blocking pool]
-  Reparse::run(stop)   ── stop: canceled, or stale for STALE_PARSE_GRACE
-  parse_tx.send(ParseDone); waker()
+** Rendering
 
-install (on Wake)                                [main thread]
-  not the buffer's current job? → drop
-  finished    → Syntax::adopt: replay later edits, swap trees
-                → render the windows; that render parses what is left
-  interrupted → fork again from the current text
-#+end_example
+- After input, the sender's windows are rendered once its effects have been sent, then other clients' windows that are out of date.
+- After a resumed command, the owner's focused window is always rendered, since the command may have moved a cursor without editing. Other windows are rendered only if out of date, which is the case for a window mirroring the same view or showing a buffer whose version has advanced.
+- After a parse, search result or diagnostics arrive, every window showing the buffer is rendered, because none of these changes the buffer version.
+- After a key timeout, every client is rendered.
+- After a file change or journal tick, out-of-date windows are rendered.
+- If a hook or a cancel closed a buffer that a window shows, the window is sent again before the loop blocks.
 
-- *Jobs run under =spawn_blocking=.* A parse can take seconds without an await point, which would starve a runtime worker.
-- *A canceled parse stops.* Tree-sitter's progress callback checks the scheduler's token, so detaching, attaching another language or closing the buffer ends the job within a millisecond or so instead of leaving it to the generation check. Dropping =SyntaxJobs= cancels them all, because the runtime waits for its blocking tasks and a long parse would otherwise delay quitting.
-- *At most one job per buffer.* Results are matched by ticket, so a late report from a replaced job is dropped.
-- *The replaced tree is freed on the runtime.* When it shares little with its successor that takes milliseconds.
+The server sends state without being asked, so a client must not assume one render per input. The debug client waits for the next render after sending input, then drains whatever else has arrived.
 
-** Deferred (AL-1 gaps)
-- File-IO yield effects (async atomic save, =load_buffer= migration) — the
-  AL-2 candidate; =ViewHandle:save= still blocks the loop on =fs_err::write=.
-- Non-blocking socket sends (a stalled client's OS buffer can block the
-  loop thread; local trusted clients drain promptly) — /closed 2026-09-08,
-  Slice F-6 (=docs/protocol.org=)/.
-- Backgrounding the overflow full reparse (=Syntax::sync='s
-  =SyntaxDrain::Overflowed= arm still parses inline; the machinery to move
-  it now exists) — /closed 2026-12-30 for renders (§7.1); a structural query still parses inline/.
-- C-g cancellation wiring must clear =command_owners= when it lands (noted
-  on the field) — designed as §9 (slice CG).
-- The parse job occupies a runtime worker for the parse's duration;
-  =spawn_blocking= is the refinement if it ever contends — /closed 2026-12-30 (§7.1)/.
-- Multi-window repaint after install shares the TS-3 single-consumer damage
-  caveat: the first window's refresh drains the repaint; a second window on
-  the same buffer restyles on its next edit-driven render — /closed 2026-12-30 by =highlight::epoch= (=docs/treesitter.org= §6.6)/.
+* Background parsing
 
-* 8. Slice AL-2: file-IO effects
-The AL-1 follow-up named in the plan (item 45): file IO joins the dispatcher's yield-effect vocabulary. This retires the two acknowledged stopgaps (production =:w= blocking the loop thread on =fs_err::write= in =view.rs=, "matches the skeleton's prior crude behaviour", and =:e='s blocking read) and also the D7 wart, the mlua-async second mechanism (=runtime.rs::load_buffer= =create_async_function=, =BufferHandle:save= =add_async_method=) that no dispatched command could ever reach. After AL-2 Lua suspends in exactly *one* way: by yielding an effect table.
+A parse too slow for a keystroke runs on =tokio='s blocking pool, at most one job per buffer. A parse can run for seconds without yielding, which would starve a runtime worker. Tree-sitter calls a progress callback as it parses, and the callback checks the job's cancel token, so a canceled parse stops promptly. Dropping the server cancels every parse, because the runtime waits for blocking tasks when it is dropped and a long parse would delay exit. =C-g= does not cancel parses. =docs/treesitter.org= covers the syntax tree itself.
 
-The job bodies already exist: =iota_core::io::write_atomic= (temp + fsync + rename) and the load/detect/decode pipeline. AL-2 plumbs them into the coroutine protocol, with the sequence =DESIGN.org= §4.2 prescribes: gather synchronously, yield, apply synchronously.
+** Attaching a language
 
-** 8.1 Decisions
-- AL2-1 :: *Staged effects: Lua sees tokens, never bytes.* An =IoStaging= app-data map (=Arc<parking_lot::Mutex<…>>=, shared with jobs) holds each operation's payload; the shims yield ={__effect = "io", token}=. Outbound content (ordinarily a save's rope snapshot; see AL2-3 as amended) moves /into/ the job at spawn; inbound results (a read's decoded text) are staged /back/ by the job and consumed by an apply primitive on the main thread.
+=buffer:set_language(name)= raises at once for an unknown grammar. A buffer of at most =SYNC_PARSE_MAX= bytes (64 KiB) is parsed on the spot. The bundled Rust grammar parses 4 to 5 MB/s, so 64 KiB takes about 15 ms.
 
-  /Rationale:/ A 200 KB save pushed through a Lua string is a pointless allocation, and a 1 GB read surfacing as a Lua value would be far worse. The resumption channel carries only control values, and payloads cross the thread boundary exactly once, inside Rust.
+For a larger buffer the server takes a snapshot of the text, which is a cheap clone of the rope, parses it in the background, and returns at once. Until the tree arrives, =buffer:language()= reports the requested name, syntax queries answer as they do for a buffer with no language, and the text is drawn unstyled.
 
-- AL2-2 :: *=ResumeValue= grows =Outcome(Result<(), String>)=, and resumption
-  becomes multi-value*: =Ok= resumes the coroutine as =true=, =Err(m)= as
-  =nil, m= — the §9 environmental-failure convention crossing the park/resume
-  boundary. =Unit=/=Text= resume exactly as before.
+When the parse finishes, the loop replays the edits made in the meantime, installs the tree, attaches highlighting and renders the windows. Replaying is limited to the reparse budget below; a render finishes what is left. If more edits were made than the edit log holds (512), the parse starts over from a new snapshot.
 
-  /Rationale:/ The shims need ok-vs-error without sentinel strings; two Lua
-  return values is the convention every =iota.*= environmental API already
-  follows.
+Another =set_language=, including =set_language(nil)=, or closing the buffer cancels the job, and a result that arrives anyway is discarded. A parse that fails logs a warning and leaves the buffer with no language.
 
-- AL2-3 :: *Save = stage → write → commit, version-gated.*
-  =view:stage_save(path?)= runs synchronously in the segment: adopts an
-  explicit path, refuses lossy-loaded buffers and pathless saves (=nil, {code,
-  message}=), snapshots the store (=Buffer::snapshot_store=), records the
-  buffer version, registers the in-flight path. The job materializes and
-  encodes the snapshot, then runs =write_atomic=. =view:commit_save(token)= on
-  the resumed segment clears =modified= *iff the version is unchanged* — a
-  buffer edited mid-write stays dirty, because the disk now holds the older
-  content — and returns ="wrote {path}"=. *One in-flight write per path*: a
-  second =stage_save= while one is pending returns =nil, {code =
-  "save_in_flight", …}=.
+** Reparsing
 
-  /Rationale:/ The modified flag must mean "differs from disk"; an unconditional clear (the old =BufferHandle:save= behavior) gives the wrong answer after a mid-write edit. Serializing writers per path is a cheap way to avoid the alternative, where two concurrent =write_atomic=s to one path race on their /renames/ and an older save can land last while the flag says otherwise. The second save is refused rather than queued: the user typed =:w= twice within one write's latency, and telling them beats a hidden queue. Paths are compared as given (no canonicalization), which is good enough for the editor's own save loop.
+Each render brings a buffer's tree up to date before computing highlights, within a budget of 4 ms. Ordinary edits finish well inside it. An edit that does not has usually reshaped the whole parse, as an unclosed quote or bracket does, and its cost has no useful upper bound. When more than 512 edits have piled up, as after a large replace, there is no usable tree to draw from, so the budget for parsing from nothing is 16 ms.
 
-  /As amended (2026-12-30):/ an explicit path is adopted by =commit_save=, not =stage_save=. Until the write lands the buffer keeps its old path, identity and watch, so a save-as that is refused, fails or is declined at a prompt leaves the next plain =save= going where it went before. The commit adopts the path only while the buffer still has the one it had at staging; a buffer renamed or bound elsewhere meanwhile keeps its newer path and the write counts as a copy. A buffer edited mid-write adopts the path and stays modified.
+When the budget runs out, the highlighter draws from the previous tree with the edits spliced into its offsets, and a copy of that tree goes to a background job that finishes the parse. While a buffer is known to be slow, renders do not spend the budget at all. The buffer stops counting as slow when a background parse finishes within the budget.
 
-  /As amended (2026-09-10, RR-4):/ the "memcpy-class transcode, fine inline" call above was wrong at scale: =buffer.text()= + =encoding::encode= on a multi-MiB buffer cost milliseconds on the interactive segment, and keeping such costs off the keystroke path is the purpose of AL-2. =stage_save= now snapshots the store (=Buffer::snapshot_store=, an O(1) rope clone) and the encoding under the same borrow it reads the version from. =commit_save= compares =version=, not bytes, so the version at snapshot time is still all its staleness check relies on. =PendingContent::Snapshot= carries the pair into the job, which slices and encodes it immediately before =write_atomic=. =PendingContent::Bytes= remains for a caller that already holds encoded bytes and has no buffer-like source to snapshot; neither =ViewHandle::stage_save= nor =BufferHandle::stage_save= uses it today. The job still holds two full copies of the text during encode (the materialized =String= and the encoded =Vec<u8>=) because =encoding::encode= takes =&str=. An owned entry point taking =String= would let the UTF-8 case reuse the buffer instead of copying it. That is left as a follow-up.
+If the buffer is edited while a job runs, the job is marked stale and stopped once it has run for 250 ms (=STALE_PARSE_GRACE=). The grace lets continued typing still receive a fresher tree now and then without starting a job per key, while a parse that the next key made pointless does not hold up the useful one.
 
-- AL2-4 :: *Edit = stage read → load job → apply.* The job reads, detects the encoding, decodes, and stages a =LoadedFile{text, encoding, lossy, new_file}=. NotFound stages an empty new-file payload (the G5-2 rule still applies); any other error resumes =nil, message= with nothing staged. =view:apply_load(token)= on the resumed segment does today's wholesale replace (one transaction, one undo node, adopts path/encoding/lossy, clears modified) and returns the ="opened {path}"= / ="\"{path}\" [new file]"= status.
+A finished tree replaces the old one, with the edits made meanwhile replayed onto it, and the windows are rendered; that render parses what remains. If there were more than 512 such edits, or the job was stopped, a new job starts from the current text. A job that fails for another reason is not retried until the next edit is rendered, so a parse that always fails cannot loop. The replaced tree is freed on the runtime, since freeing it can take milliseconds.
 
-  /Rationale:/ Moving only the /read/ off-thread keeps the buffer mutation on the main thread, where every mutation happens (invariant #3). If another command edits the buffer mid-load, the outcome is the same as today: the load wins wholesale. That is now a stated behavior and no longer an accident.
+* File reads and writes
 
-- AL2-5 :: *Server-stop paths drain in-flight writes, bounded.* =IoStaging=
-  counts in-flight writes under a =parking_lot::Condvar=; every serve-loop
-  return point waits for zero with a 5 s ceiling (log and go on timeout).
-  Reads are droppable; =quit= (one client leaving) never waits.
+A command reads or writes a file in three steps. A synchronous primitive stages the operation and returns a token, the command yields, and on resumption another primitive applies the result. The bytes stay in Rust, so a large file never becomes a Lua string, and the buffer changes only on the loop thread. =iota.fs= is the exception: it hands whole files to Lua for the editor's own state, such as sessions and recovery journals.
 
-  /Rationale:/ Dropping the tokio runtime aborts tasks at their next await point. An aborted atomic write does not corrupt anything (temp + rename), but it is a silently lost save. This is the one data-loss window this slice opens, and shutdown is the only place it can be closed. A condvar is used because polling with =std::thread::sleep= is banned in the workspace, and blocking the loop thread during shutdown is fine.
-
-- AL2-6 :: *The mlua-async mechanism is deleted.* =runtime.rs::load_buffer=,
-  =BufferHandle:save=, their =exec_async= tests (migrated to the effect path),
-  and — nothing else needing it — mlua's =async= feature flag.
-
-  /Rationale:/ This leaves one suspension mechanism (D7's yield-as-effect) instead of two. The second was unreachable from dispatched commands and existed only for tests. A smaller mlua surface is a bonus.
-
-- AL2-7 :: *Cancel leaves a staged read until swept.* A command canceled while parked on a read leaks its staged result (bounded: one file) until =IoStaging::clear= runs; the standing C-g wiring note (AL-1) now covers =command_owners= /and/ staging. Writes leak nothing, because their payload moved into the job, which runs to completion regardless.
-
-  /Rationale:/ Cancellation is not wired up today, so building sweep plumbing for it now would be speculation. The leak is bounded, observable, and documented at the field.
-
-- AL2-8 :: *=write_atomic= reproduces the entry it replaces (Unix).* A rename swaps a directory entry, so the write decides, before it starts, what the finished entry must look like: one =symlink_metadata= at the top of the blocking closure, and every save in the editor passes through it. An existing regular file keeps =mode & 0o777= (setuid/setgid/sticky deliberately dropped), applied to the temp file /before/ the rename so mode and content land together. A symlink is *followed*: =canonicalize= gives the referent, the temp file is created beside /it/ (same filesystem, no =EXDEV=), the referent's mode is preserved, and the link survives. An unresolvable link (dangling, loop) is refused with nothing written. A file that does not exist is created at =0o666= filtered by the umask, like any other new file, never the =0o600= a bare =NamedTempFile= has. A directory, fifo, socket or device target is refused; a metadata error propagates rather than silently defaulting the mode. After the rename the parent directory is fsynced, so the entry is as durable as the bytes. Hard links are *not* preserved: the rename detaches other names sharing the inode, which is the trade vim makes by default. Refusals reach Lua through the existing generic =io_write= code, and the message gives the reason. Non-Unix keeps the plain temp-and-persist body.
-
-  /Rationale:/ The permission bits and the symlink are part of what the user saved. A save that narrows a =0o755= script to =0o600=, or replaces a dotfile symlink with a regular file, loses something that the editor never showed the user. Deciding in =write_atomic=, the one function every save passes through, is what makes the guarantee hold for the LSP's detached-buffer saves as well as =:w=. The directory fsync is the one part no unit test can observe, so it is stated as part of the contract.
-
-  /As amended (2026-12-30):/ the entry keeps its owner and group too, set on the temp file before its mode. A process that may not give the file away keeps the group alone; where the group cannot be kept either, the group permission bits are cleared and a warning is logged, since those bits would otherwise grant access to a different group. The temp file stays =0o600= until both are settled. ACLs and extended attributes are not carried over. Private state files (=write_atomic_private=) skip this: they are always the user's own, =0o600=. An unforced write to an existing file the process cannot open for writing is refused with =Error::ReadOnly=, because a rename needs permission on the directory only and would replace a file the user had protected; a forced one replaces it and keeps its mode. This check is Unix-only: on Windows the rename onto a read-only file fails by itself.
-
-** 8.2 Surfaces
-=runtime/core/command.lua= gains the shims (beside =iota.async.*= /
-=iota.prompt=):
+** Lua functions
 
 #+begin_src lua
-iota.io.save(view, path?)  -- → status | nil, {code, message}
-iota.io.edit(view, path)   -- → status | nil, {code, message}
+iota.io.save(view, path, opts)   -- status, or nil, { code, message, seen }
+iota.io.edit(view, path)         -- status, or nil, { code, message }
+iota.io.list_dir(path)           -- { { name, dir }, ... } sorted by name, or nil, err
+iota.fs.read(path)               -- text, or nil, { code, message }
+iota.fs.write(path, text, opts)  -- true, or nil, { code, message }
+iota.fs.remove(path)             -- true, or nil, { code, message }
 #+end_src
 
-=runtime/base/init.lua='s =save= and =edit= commands call them. The =edit= command keeps its prompt fallback and =buffer-open= hook tail. It may now park twice, first on the prompt and then on the read, which D7's carried-forward observations already handle, and the =buffer:sync()= bless before the caret reset stays. The vim package inherits through the shared commands. The old synchronous =view:save= / =view:edit= methods are *deleted*; their tests migrate. =ViewHandle= gains the granular primitives (=stage_save= / =commit_save= / =stage_read= / =apply_load=), which are synchronous Rust and main-thread only.
+These park, so they raise when called where nothing can yield (the top level of =init.lua=, or a hook that Rust fires outside a command), before anything is staged. Relative paths resolve against the server's working directory. The staging primitives (=stage_save=, =commit_save=, =stage_read=, =apply_load=) are also methods on views and buffers; language server workspace edits use the buffer forms.
 
-** 8.3 Tests
-- Save: happy path through dispatch + pump (file written atomically, modified cleared, ="wrote …"=); version-gated commit (an edit between stage and commit leaves modified true); in-flight refusal (a second stage on the same path returns =save_in_flight=, and staging succeeds again after the write lands); write failure (unwritable target) returns =nil, err= and cleans the staging entry; lossy-load and no-path refusals unchanged.
-- The AL2-8 contract, at =write_atomic= itself (unix-gated): =0o755= and
-  =0o640= survive a save; a new file matches a sibling written by an
-  ordinary create (never the process umask, which the test suite shares);
-  a save through a symlink leaves the link a link and updates the
-  referent, mode intact; a dangling link and a directory target are
-  refused with nothing created; a denied write leaves the target's bytes
-  /and/ mode alone; the hard-link pin (the other name keeps the old
-  inode, =nlink= back to 1).
-- Edit: content loads through the effect path (query after pump sees the file); NotFound gives an empty buffer, =[new file]= and an adopted path; reading a directory returns =nil, err= and leaves the buffer untouched; prompt-then-read double park works.
-- Drain: returns immediately when idle; blocks until a straggler clears
-  (driven by hand on =IoStaging=, no real slow disk needed); times out
-  rather than hanging.
-- Server integration: =save= via =ExecuteCommand= delivers its status
-  through the wake path with no further input; save-then-immediate-quit
-  lands the file on disk (the AL2-5 guarantee, end-to-end).
-- Regression: no wire change; golden corpus untouched; scratch =:bench=
-  p50 unchanged.
+| Function           | Error codes                                                                           |
+|--------------------+---------------------------------------------------------------------------------------|
+| =iota.io.save=     | =lossy_load=, =no_path=, =save_in_flight=, =io_write=, =changed_on_disk=, =read_only= |
+| =iota.io.edit=     | =io_read=, =io_apply=                                                                 |
+| =iota.io.list_dir= | =io_list=, =unavailable=                                                              |
+| =iota.fs.read=     | =not_found=, =fs_read=, =unavailable=                                                 |
+| =iota.fs.write=    | =write_in_flight=, =fs_write=, =unavailable=                                          |
+| =iota.fs.remove=   | =write_in_flight=, =fs_remove=, =unavailable=                                         |
 
-** 8.4 As-built (2026-07-10)
-Landed as designed. Deviations and notes:
+=iota.fs.read= takes regular UTF-8 files of at most 4 MiB. =iota.fs.write= creates missing parent directories with mode =0o700= and writes the file =0o600=. With =opts.backup=, a file already there is first renamed to =<path>.bak= (or =.bak2= and so on).
 
-- *The read job reuses =iota_core::io::load_buffer=* (constructing and discarding a throwaway =Buffer=) rather than a raw read + detect + decode: =iota-lua= has fs-err's tokio feature only as a dev-dependency, and the core pipeline is the already-tested code. A spare rope per open costs almost nothing next to the disk read.
-- *=io_effects::install= is called from =keymap::install=*, beside =client_request::install=. That is the bootstrap the server already runs, so no separate server wiring is needed. =drain_writes= is called from one place: splitting =run= from =run_inner= sends every serve-loop exit through the drain.
-- *=error.rs= dropped =LuaOutcomeExt=*: deleting the mlua-async paths removed its only consumers. The io primitives build their ={code, message}= tables inline (lowercase codes per this design).
-- *Two G5-3 ordering tests and the walking-skeleton save test updated*:
-  a demoted =edit=/=save= splits its traffic into the input segment's
-  render followed by the resumed segment's status → =ViewInfo= → content
-  render. The G5-3 invariant (identity precedes the render that needs it)
-  is unchanged; the tests now assert it on the resumed path, and one of
-  them additionally pins that no =ViewInfo= leaks before the resume. The
-  skeleton test ticks twice.
-- *The mlua =async= feature is gone*; =send=/=lua54=/=serialize=/ =vendored= remain. Only one suspension mechanism exists.
-- *Known bounded leak* (AL2-7 refined): a command canceled after its write completed but before =commit_save= leaves an orphan metadata entry (no bytes) that =clear= deliberately retains (it keeps in-flight writes); the future C-g sweep will handle it.
-- *Verified*: 751 workspace tests (+12 net: io-effect unit + drain + three server integration tests), clippy/fmt/boundary clean, golden corpus untouched at 33 pins. Live smoke 8/8: =:w= returns the prompt in ~3 ms with the write in flight, "wrote" arrives on the wake, the file is byte-exact; =:w= + immediate =:q= in one pipe write still lands the file (the drain guarantees it); async =:e= renders the loaded content; scratch keystroke p50 38 µs.
+** Saving
 
-** 8.5 Save-time conflict detection (item 79 F1, 2026-09-24)
+=stage_save= refuses a buffer that was loaded with encoding errors (=lossy_load=) or that has no path, then records a snapshot of the text and the buffer's version. The job encodes the snapshot off the loop thread and writes it. =commit_save= returns ="wrote {path}"= and clears the modified flag only if the version is unchanged, so a buffer edited during the write stays modified.
 
-#+begin_quote
-Drafted 2026-09-24 against =24460ec= for plan item 79's F1 now-slice: nothing recorded what was on disk when a buffer was read, and nothing checked before a save, so a file another program edited after it was opened was overwritten silently. The watcher-driven /reload/ prompt over the same identity is Phase 11's; this slice is the cheaper part, and it is what prevents the data loss. /The watcher landed 2026-09-29 (Phase 11 PS-4, =docs/workspaces_sessions.org= WS-16..WS-18): a clean buffer reloads in place with its carets kept, a modified one is flagged for this check, and =reload= asks before discarding./
-#+end_quote
+Only one write to a path can be in flight, and saves, =iota.fs= and recovery journals share this rule. A second save is refused with =save_in_flight= instead of queued, because two writes racing to rename could leave the older content on disk. Save paths are compared as written, so two spellings of one file count as two paths.
 
-*** 8.5.1 Decisions
-- F1-1 :: *A =FileIdentity= (mtime, size, and on Unix the device and inode) is stored on the =Buffer= beside =file_path=, and =None= means "no file is expected there".* It is recorded by the load (=load_buffer=, hence every =apply_load=) and by every successful write (=commit_save=, from the identity =write_atomic= returns), and by nothing else. A new-file open (the G5-2 empty buffer) and a scratch buffer record =None=; =Buffer::set_file_path= to a /different/ path drops the identity, since it describes the file the buffer was read from, not the one it is about to be written to. The Lua surface does not expose it.
+A save to another file changes the buffer's path only when the write lands. A save that fails or is declined leaves the buffer on the file it had, and if the buffer was renamed meanwhile, the write counts as a copy. Another spelling of the buffer's own path is not another file; a symlink to the buffer's file is.
 
-  /Rationale:/ The identity is the same class of metadata as =modified= and =lossy_load= ("what we believe about disk") and belongs in the same place. Binding it to the path structurally (rather than checking in each caller) is what lets a save-as follow the same rule as a save: a target the buffer was never read from is expected to be /absent/, so an existing file there is a conflict, the same way vim's =E13= and emacs's "File exists; overwrite?" treat it. Mtime alone has the classic gap (same-size rewrite within one timestamp tick); size and inode close most of it, and the rest is a trade-off every editor makes.
+The =save= command (=C-s=) runs the =buffer-save= hook after a successful write.
 
-- F1-2 :: *The load stats before it reads; the write reads the identity off the temp file before the rename.* =load_buffer= takes the target's =metadata= (following symlinks, the referent being what AL2-8's rename replaces) and /then/ reads the bytes; =write_atomic= takes the temp file's metadata after =sync_all= and before =persist=, since the inode, size and mtime survive the rename unchanged.
+** Opening
 
-  /Rationale:/ The order decides which race is survivable. With a stat after the read, /old/ bytes can be paired with a /new/ identity: a foreign write landing between the two goes undetected, and the next save destroys it. With a stat before the read, the worst case pairs new bytes with an old identity, which causes a spurious prompt and loses nothing. On the write side, a stat after the rename could record a foreign write made in the µs after the rename as ours. The temp file's own metadata cannot describe anyone else's write.
+The read job detects the file's encoding, decodes it and stages the result. =apply_load= replaces the buffer's whole content as one undo node, adopts the path and marks the buffer unmodified. Anything typed while the read ran is replaced with the rest, and undo brings it back. A load into an empty buffer with no history leaves nothing to undo. A missing file loads as an empty buffer with that path (="{path}" [new file]=), and the first save creates it. A directory, FIFO or device is refused without being opened, since opening a FIFO blocks and a device has no end.
 
-  /As amended (2026-12-30):/ that same =metadata= call refuses anything but a regular file, before the open: a FIFO would block the loading thread until a writer appeared, and a device has no end. A directory gets its own message.
+=iota.buffer.reload= refuses a buffer with unsaved changes unless forced, and checks again after the read, because the user may have typed while it ran.
 
-- F1-3 :: *The check runs inside =write_atomic='s blocking closure, on the
-  same =symlink_metadata= AL2-8 already takes, against an =Expected=
-  the caller passes: =Any= (force), =NoFile=, or =File(identity)=.* A
-  target that matches proceeds; one that differs, or one that exists where
-  =NoFile= was expected, fails with =Error::ChangedOnDisk= and nothing is
-  written. A target that has gone /missing/ since it was read is *not* a
-  conflict: recreating a deleted file loses nothing.
+** How a file is written
 
-  /Rationale:/ The window between the check and the rename is the smallest the design can make it: both are in one closure, on one thread, with no await between them. If Lua called a separate "is it changed?" primitive before staging, the write itself would be unguarded. Treating a deleted file as fine follows vim, where =:w= recreates the file and the warning comes on focus. That warning is Phase 11's watcher, which landed as PS-4: a removal is reported when it happens, and saving recreates the file.
+=write_atomic= writes a temporary file beside the target, syncs it, renames it over the target and syncs the directory. On Unix the new file takes over the properties of the one it replaces:
 
-  /As amended (2026-12-30):/ the check runs a second time after the fsync, immediately before the rename, against a fresh read of the target; the encode, write and fsync of a large file take long enough for another program to save in between. A symlink re-pointed in that time is a conflict as well. What remains is the gap between that read and the rename itself.
+- The permission bits, without setuid, setgid and sticky.
+- The owner and group. A process that may not give the file away keeps the group. If it cannot keep the group either, the group permission bits are cleared and a warning is logged, since they would grant access to a different group. The temporary file stays =0o600= until ownership and mode are settled.
+- A symlink is followed: the file it points to is replaced and the link survives. A dangling link or a link loop is refused.
+- A new file gets =0o666= filtered by the umask.
+- A directory, FIFO, socket or device is refused.
+- A file the process cannot open for writing is refused (=read_only=) unless the save is forced or the user agreed to replace it, because a rename needs permission on the directory only. A forced write keeps the read-only mode.
+- ACLs, extended attributes and hard links are not carried over.
 
-- F1-4 :: *The failure crosses the resume boundary with a code.* AL2-2's
-  =Outcome(Err)= grows an optional code: the coroutine resumes =nil,
-  message, code= and the =iota.io.save= shim relays =code= in place of the
-  generic =io_write=; every other job passes no code and nothing changes
-  for it. =changed_on_disk= is the only code the write job sets.
+Elsewhere the write is a temporary file and a rename, and the rename onto a read-only file fails by itself. Private state files are always =0o600=.
 
-  /Rationale:/ The =save= command needs to tell a conflict from an unwritable directory without parsing prose. A third resume value is additive: the shims that ignore it see what they saw before.
+** Changes made by other programs
 
-  /As amended (2026-12-30):/ the write job also sets =read_only= (AL2-8). A file that is both changed and read-only reports =changed_on_disk=, since one =y= answers both and the conflict is the more important question. Both codes come with a fourth resume value, =seen=: the identity of the file the save was refused over, as an opaque string, which =iota.io.save= hands on as =err.seen=.
+A buffer records the identity of its file: modification time, size and, on Unix, device and inode. Loading records it, taking the metadata before the content, so that a write landing in between causes a needless prompt and never a silent overwrite. A successful save records it from the temporary file before the rename, so it cannot describe another program's write. A new or scratch buffer has none, and changing a buffer's path drops it.
 
-- F1-5 :: *=force= is an option on =stage_save=, threaded through =iota.io.save(view, path, { force = true })=. The =save= command prompts on =changed_on_disk= and retries forced on =y=, vim's =:w!= forces without asking, and the LSP's batch saves never prompt.* A forced save passes =Expected::Any=. The prompt is a line prompt (P4-21) reading ="<message>; overwrite? (y/n) "=; any answer but =y=/=yes= cancels with ="save: cancelled"=, the buffer untouched and still modified. Emacs's =C-x C-w= delegates to the =save= command with its answered path, so it prompts the same way (and now fires =buffer-save=, which it skipped). A workspace-edit save that conflicts is a kept failure with the =changed_on_disk= code (RV-B2's rule: every failed buffer stays open), and its message points at the interactive save.
+The write compares the target with what the caller expects: the buffer's recorded file for a save, and no file for a save-as or a new file. It checks before writing and again just before the rename, and counts a symlink pointed elsewhere as a change. A target that has disappeared is not a conflict. A mismatch writes nothing and fails with =changed_on_disk=; a file that is both changed and read-only reports this code. A write by another program between the last check and the rename is not detected.
 
-  /Rationale:/ There is one prompt, in one place, for both packages, and =:w!= is vim's own way of giving the answer. A batch of N files asking N questions would be worse than the summary the batch already prints.
+For =changed_on_disk= and =read_only=, the =save= command asks ="{message}; overwrite? (y/n) "=. An answer that does not start with =y= cancels with =save: cancelled=, and the buffer stays modified. A yes covers only the file the question was about: the save is retried with ={ seen = err.seen }=, and a file changed again since then is asked about again. =opts.force=, which vim's =:w!= sets, overwrites without asking. Emacs =C-x C-w= runs =save= and asks the same question. Language server workspace edits never prompt; a refused file stays open and is reported as a failure.
 
-  /As amended (2026-12-30):/ the =save= command asks the same question for =read_only=, and a workspace edit reports it as a kept failure the same way.
+The file watcher and its reload policy are covered in =docs/workspaces_sessions.org=.
 
-  /As amended (2026-12-30):/ a =y= applies only to the file the question named. The =save= command retries with ={ seen = err.seen }=, which passes =Expected::Agreed(identity)=: that very file may be replaced, read-only or not, and one that changed again while the question was open is a conflict again and is asked about again. =:w!= and =force= remain =Expected::Any=.
+* Global cancel
 
-*** 8.5.2 Surfaces
-#+begin_src lua
-iota.io.save(view, path?, opts?)   -- opts.force skips the disk check;
-                                   -- opts.seen = err.seen agrees to one file
-view:stage_save(path?, opts?)      -- nil, { code = "changed_on_disk" } only via the yield
-buffer:stage_save(opts?)           -- the LSP's detached-buffer save
-#+end_src
+=C-g= runs an ordinary command, =cancel=. Nothing has to be interrupted, because a command that yielded has already left the keystroke path. =cancel= drops the view's half-typed operator, calls =iota.cancel_pending()= and shows =Quit=.
 
-=iota_core::io=: =FileIdentity= (=from_metadata=), =Expected=,
-=write_atomic(target, bytes, expected) -> Result<FileIdentity>=,
-=save_buffer(buffer, force)=, =Error::ChangedOnDisk=. =Buffer= gains
-=disk_identity= / =set_disk_identity=. =LoadedFile= carries =identity=,
-=Staged::Write= carries =expected= in and =landed= out. No wire change.
+=runtime/base= binds =C-g= to =cancel=, and no key is fixed in Rust. The command line, incremental search, the replace prompt, the completion menu, language server code actions and surround's read state bind =C-g= to their own local cancel instead. When a key sequence is half typed, the first =C-g= abandons it and the second runs =cancel=. While a client shows a prompt, the client handles keys: =Esc= or =C-g= declines it, and the command resumes with =nil=.
 
-*** 8.5.3 Tests
-- Core: a load records the identity; a save after a foreign change
-  (different length, so no timestamp-tick dependence) is refused with
-  =ChangedOnDisk=, the foreign bytes intact and =modified= still set; a
-  save records the new identity so the next save passes; =Expected::NoFile=
-  refuses a file that appeared and =Expected::File= recreates one that
-  vanished; =Expected::Any= overwrites; through a symlink the referent's
-  change is what is detected (unix); =set_file_path= to another path drops
-  the identity, to the same path keeps it.
-- Effect path (=command.rs=): =changed_on_disk= surfaces with its own code
-  and the disk untouched; =force= overwrites and refreshes the identity;
-  a new-file open refuses to save over a file that appeared; save-as onto
-  an existing file is refused without force and lands with it; a commit
-  gated out by a mid-write edit still records the identity, so the next
-  save of the newer content is not a false conflict.
-- Commands (=keymap.rs=): =save= prompts with the conflict message and
-  forces on =y=; declining saves nothing and reports the cancel; vim =:w!=
-  never prompts; emacs =C-x C-w= onto an existing file prompts.
-- LSP: /not tested./ The only window in which a gathered file can change is between the gather's read and the same command's write. That is one resumed segment, with the job spawned at its yield, and no test hook sits inside it. The one LSP-side line (relaying the code from the yield) goes through the same job and shim that the effect-path tests cover.
+At the end of the segment that asked, the sweep does the following.
 
-*** 8.5.4 As-built (2026-09-24)
-Landed as designed. Notes:
+1. Drops every parked command and cancels its job.
+2. Discards functions queued by =iota.command.spawn= and queued macro keys.
+3. Forgets command ownership and waiting prompts, so a late reply does nothing.
+4. Clears project search, replace and buffer-word jobs.
+5. Drops staged file reads and results. A write already running finishes. If it was a save to the buffer's own file, the new file's identity is recorded, so the watcher does not take it for another program's change, but the buffer stays modified. A canceled save-as leaves the buffer's path alone.
+6. Cancels unanswered language server requests and closes buffers a workspace edit had loaded.
+7. Closes completion sessions and panels.
 
-- *The check shares AL2-8's metadata read.* =resolve_write_target= now returns a =WriteTarget { destination, mode, current }=, with the =current= identity taken from the same =symlink_metadata= (the referent's, behind a link) that decides the mode; =check_expected= runs on it before the temp file is created. Non-Unix takes one =metadata= call for the same purpose. =write_atomic= returns the identity it read off the temp file after =sync_all=, since rename leaves inode, size and mtime alone.
-- *Save-as is automatically the =NoFile= case.* =Buffer::set_file_path= drops the identity when the path changes, so =stage_save= needs no save-as branch; a re-spelling of the buffer's own file (=./a.txt= for =a.txt=, compared through =resolve_path=) does not rebind and so keeps the identity, the same distinction vim's =E13= makes.
-  /As amended (2026-12-30):/ the path is adopted at the commit (AL2-3), so =stage_save= chooses the expectation itself: =NoFile= for another path, the buffer's identity for its own or a re-spelling of it.
-- *=commit_save= records the landed identity before the version gate*,
-  guarded on the buffer still naming the staged path; a mid-write edit
-  leaves =modified= set but the next save of the newer content is no
-  conflict (pinned).
-- *=JobFailure= carries the code across the resume* (=command.rs=); every other job converts its =String= with =From=, so only the write job's =from_io= sets one. =finish_write= takes =Option<FileIdentity>= in place of the old =had_error= flag, and =None= is the error.
-- *Core =save_buffer= grew =force=* (it has no non-test caller; kept as
-  the documented primitive and the cheapest place to pin the whole
-  record → check → record cycle). =Buffer::from_loaded= is unchanged;
-  the loader sets the identity after constructing.
-- *Windows records mtime and size only.* There is no inode, and =Metadata::modified= is the portable clock. This is untested here beyond compiling every branch; =test-cross= will run the core tests on windows-latest at the next push to main.
-- *emacs =C-x C-w= changed behavior* beyond the prompt: delegating to =save= makes it fire =buffer-save= (LSP =didSave=), which it never did.
-- *Verified*: 1423 workspace tests (+18: 8 core, 1 io-effects, 5 effect-path, 4 command-level), clippy all-targets and fmt clean, no wire change. Live smoke through the debug client against the release binary. In cua, a foreign rewrite between the load and =:w= surfaces the prompt on the wake, =n= leaves the foreign bytes on disk and says "save: cancelled", =y= lands the buffer's content, and a plain =:w= after it asks nothing. In vim, =:w!= writes over the foreign change with no prompt. Both files byte-exact.
+Commands are dropped first so that nothing is waiting when the later steps discard their waiters. A job that completes after the sweep resumes nothing, and whatever it staged is discarded by the next sweep or at shutdown. If any command was canceled, the sender sees =Quit — cancelled N=.
 
-* 9. Slice CG: global cancel (C-g)
+The cancel is global: it drops the parked commands of every client. It does not stop background parses, the search highlight scan or a Lua function that is running. Parses and scans are canceled by whatever makes them pointless.
 
-#+begin_quote
-Drafted 2026-07-28 for the alpha checkpoint's sole blocker (AC-2, plan item 58): the gap left open since AL-1, which every async slice since has deferred while recording what the eventual cancel would have to clean up. The CLAUDE.md contract: "C-g-equivalent drops pending coroutines and flips cancellation tokens for their Rust-side operations."
-#+end_quote
+* Limits
 
-Scouting found the machinery already built and doc-commented as "the C-g sweep", with none of it wired to a trigger. =Dispatcher::cancel= / =cancel_all= (=command.rs:302-321=) drop parked coroutines and cancel their jobs through =Parked.job=; the subsystem sweeps exist as test-only =clear()= functions in =project_search.rs:431=, =replace_jobs.rs:170=, and =io_effects.rs:293=, each carrying a comment deferring to this slice. =resume_one= already discards resumptions for unknown ids (=command.rs:401-434=), so a job completing after its command was canceled is harmless. What this slice adds is the trigger path (key → Lua command → effect → serve-loop handler), the server-side bookkeeping (=command_owners=, =pending_requests=), the orphaned-write eviction AL2-7 called for, and the Lua policy surface. The divergence tracker's standing constraint applies: C-g stays Lua-driven, and no key is hardcoded in Rust.
+- Nothing interrupts Lua that does not yield. A long loop in a command blocks every client.
+- A buffer of at most 64 KiB is parsed on the loop thread when a language is attached.
+- Structural queries (=syntax_node_at=, =syntax_root=, =syntax_captures=) finish the parse on the loop thread. A command that asks for syntax needs the exact tree, so after an edit that reshaped a large parse it waits.
+- Highlight spans are computed on the loop thread as part of each render.
+- =diagnostics-updated= handlers run outside any segment. What they queue, such as a status message or a spawned command, is handled at the end of the next segment.
+- One =C-g= cancels the pending work of every client.
 
-** 9.1 Decisions
-- CG1-1 :: *C-g is an ordinary dispatched command, not an out-of-band
-  interrupt.* The key arrives as a raw input event, resolves through the state
-  keymaps, and dispatches a non-yielding command in the interactive domain. If
-  a keychord is pending on the view, the router's existing continuation-fail
-  reset consumes the key and aborts the chord; a second press then dispatches
-  the command.
+* Tests
 
-  /Rationale:/ Emacs needs out-of-band quit because elisp blocks the input loop. In iota the goal #2 architecture keeps the keystroke path always live, so there is nothing to interrupt and only pending work to drop. The progressive chord behavior (first press aborts the chord, second cancels background work) comes from the existing router semantics with no extra code.
-
-- CG1-2 :: *Global, not owner-scoped: one C-g drops every parked command, any
-  owner.* The owner-scoped alternative (cancel only the acting connection's
-  commands) is rejected for alpha and named as the contingency.
-
-  /Rationale:/ Every sweep registry is ownerless, and staging tokens are held in the canceled commands' own Lua state, where nothing outside can reach them. Owner scoping would therefore mean retrofitting ownership onto four registries for a scenario alpha does not serve: multi-client today is one human mirroring (F-4), and remote multi-user servers are a CLAUDE.md non-goal. =cancel_all= and the =clear()= family were designed as a global pair. If distinct people ever share a server, the contingency is per-registry ownership keyed at stage time.
-
-- CG1-3 :: *The trigger crosses domains as =UiEffect::CancelPending=.*
-  =iota.cancel_pending()= pushes the effect; the segment tail notes it during
-  the effects drain and runs the handler at the end of the tail, after
-  =take_newly_demoted()= lands in =command_owners=.
-
-  /Rationale:/ The =Dispatcher=, =command_owners=, and =pending_requests= are serve-loop fields, kept out of Lua app-data on purpose (AL1-5: =ConnId= is a serve-loop concept). An effect is therefore the only clean way across, and =Quit=/=Shutdown= are the precedent. Running after the ownership drain means the handler sees fully current bookkeeping.
-
-- CG1-4 :: *The sweep order is fixed: dispatcher, then server bookkeeping, then subsystem sweeps.* =Dispatcher::cancel_all()= (drops coroutines, cancels each =Parked.job= token), then =command_owners.clear()= and drop of all command-bound =pending_requests= entries, then =project_search::clear()=, =replace_jobs::clear()=, =io_effects= sweep.
-
-  /Rationale:/ =project_search::clear= drops waiters /unfired/ on the stated assumption that nothing is left to resume, and canceling first makes that true. A completion racing in anyway resolves against a gone id and is discarded (=resume_one='s unknown-id rule). Late prompt replies find no =pending_requests= entry and do nothing, following the =remove_session= precedent.
-
-- CG1-5 :: *Sweeps evict entries that can no longer be used; a late completion leaves a new orphan for the next sweep.* =io_effects::clear= grows the eviction AL2-7 called for: retain a =Staged::Write= only while its path is still in =writes_in_flight=; completed-but-uncommitted write metadata (the 8.4 known leak) is dropped. Reads and replace stashes drop unconditionally; a job that stages back after the sweep leaves one bounded orphan for the next sweep (or shutdown clear).
-
-  /Rationale:/ No per-command keying exists, and building it would gain nothing (CG1-2). One uniform rule replaces special handling per subsystem: evict now, and tolerate the orphans that late completions leave, which are bounded. The sweep does not touch in-flight writes: their bytes moved into a job that completes regardless (AL2-5's data-loss guarantee).
-
-  /As amended (2026-12-30):/ the sweep records the landed identity of a save to the buffer's own path before dropping it, but never adopts the path of a swept save-as: the command that would have taken it was canceled, and the file written is a copy.
-
-- CG1-6 :: *Prompts: a server-side cancel drops the request entry; a client-side C-g during a modal prompt is a /decline/, not a cancel.* There is no prompt-retract wire message.
-
-  /Rationale:/ The protocol is frozen (G5-6) and this slice makes no wire changes, so the golden corpus must not move. The decline path already exists and resumes the command as =nil= (§8 / =declined_prompt_resumes_nil=). A client that presents a modal prompt is responsible for its own way to dismiss it.
-
-- CG1-7 :: *Not canceled: view scan jobs, background parses, highlight state.* The sweep touches only registries tied to commands.
-
-  /Rationale:/ A scan is superseded by the next keystroke and canceled by =search.lua= when the search is left (S-12: typing is the cancel signal). A parse is canceled by whatever makes it pointless (§7.1). Neither is a user command, and coupling C-g to subsystems that supersede their own work adds obligations with no user-visible effect.
-
-- CG1-8 :: *Lua surface: the =iota.cancel_pending()= primitive plus a core =cancel= command; keys are package policy.* Core UI states (commandline, search) gain =C-g= beside their existing hardwired =<esc>= local cancels; =runtime/base= binds global =C-g= to =cancel=. The command runs the pending-operator reset (=iota.op.cancel=), =iota.cancel_pending()= and =iota.status("Quit")=. The server appends a count status ("Quit — cancelled N") to the acting connection only when N > 0, overriding the echo.
-
-  /Rationale:/ This follows the mechanism/policy split (the S-11 precedent) and the D-series neutrality constraint: the engine ships a primitive, and packages choose the keys. Binding =C-g= beside =<esc>= in core states follows the existing =<esc>= precedent and does not extend Rust. The vim package's =C-g= conflict (vim shows file info) was a Phase 10 decision: vim keeps =C-g= as the global cancel (base's binding, unshadowed); the file-info echo is not bound (KS-6, 2026-09-10).
-
-** 9.2 Data flow
-#+begin_example
-C-g (raw key event — wire unchanged)
-  InputRouter: chord pending on this view?
-    yes → continuation fails, chord aborts        ── existing reset; key consumed
-    no  → state keymaps resolve:
-      commandline/search states → local C-g = existing local cancel (Lua)
-      otherwise → base global C-g → command "cancel"
-
-command "cancel"                                   [input segment, non-yielding]
-  iota.op.cancel(ctx)                              ── pending operator state
-  iota.cancel_pending()  → UiEffects: CancelPending
-  iota.status("Quit")
-
-segment tail                                       [main thread]
-  drain effects → Status "Quit" routed to owner; CancelPending noted
-  take_newly_demoted() → command_owners            ── bookkeeping current
-  CancelPending handler:
-    n = parked count
-    Dispatcher::cancel_all()      ── drop coroutines; Scheduler::cancel(Parked.job)
-    command_owners.clear()
-    pending_requests: drop command entries         ── late replies no-op
-    project_search::clear()       ── waiters dropped unfired (built for this order)
-    replace_jobs::clear()         ── orphaned gather stashes
-    io_effects sweep              ── reads, stashes, orphaned writes; in-flight kept
-    n > 0 → Status "Quit — cancelled n" to owner
-#+end_example
-
-** 9.3 Tests
-- *Dispatcher:* extend the existing =cancel_all= unit: post-cancel resumption discarded; =Parked.job= token observed canceled by the job.
-- *Sleep-park:* dispatched =iota.async.sleep= + status; C-g; wake. No status ever arrives, =command_owners= is empty and nothing leaks (the =owner_disconnect= harness pattern).
-- *Prompt-park:* the =prompt_round_trip= pattern, with C-g between request and reply; the late reply does nothing (no resume, no panic).
-- *Project search:* walk a large fixture, C-g mid-stream; walker job canceled, waiter dropped unfired, results buffer stops filling; a fresh search afterwards works.
-- *IO orphans:* stage, let the write land, then C-g before commit: metadata evicted, file intact, =modified= stays true. With C-g mid-write, the write still lands (AL2-5), the entry is orphaned again, and the next sweep evicts it.
-- *Replace:* C-g while parked on a gather; stash swept; a fresh
-  =replace_all= afterwards gathers from a clean slate.
-- *Chord:* C-g with a chord pending aborts the chord only; the second
-  C-g cancels (router-level pin).
-- *No-op:* C-g with nothing pending shows "Quit", with no count status and no error.
-- *Global semantics pinned:* two clients, A's command parked; B's C-g drops it (CG1-2; this is intended, and the test documents the decision).
-- *Regression:* golden corpus untouched at 33 pins (zero wire change);
-  =:bench= scratch p50 unchanged.
-
-** 9.4 Not in this slice
-- Interrupting a /running/ Lua segment (mlua hooks): segments are short
-  by design; nothing observed needs it.
-- Owner-scoped cancel (the CG1-2 contingency).
-- A prompt-retract protocol message (post-freeze consideration, if ever).
-- Any change to scan/parse cancellation (CG1-7: superseding work already handles it).
-
-** 9.5 As-built (2026-07-29, slice CG-2)
-Landed as designed, with no deviations from the §9.1 table. One notation correction: the key token is =C-g= (the router's canonical ctrl form, the =C-s=/=C-z= precedent), not the =<c-g>= this section's draft wrote. Wiring: =UiEffect::CancelPending= + =iota.cancel_pending()= (=ui.rs=); an =EffectOutcome.cancel_pending= flag noted in the effects drain; the sweep is =Server::run_cancel_sweep=, called at the very end of =after_segment= in the CG1-4 order, with command-bound =pending_requests= entries dropped via =retain= (fire-and-forget clipboard acks keep theirs). =io_effects::clear= grew the CG1-5 eviction: a =Staged::Write= survives only while its path is still in =writes_in_flight=. The core =cancel= command is in =runtime/core/command.lua=; its operator reset is guarded (=iota.op.cancel= re-enters =normal=, which the neutral base does not define).
-
-/Addendum (2026-08-25, CS-5):/ the sweep gained a completion step: =completion::clear= closes every session, last in the CG1-4 order. =cancel_all= kills parked gather trampolines and =clear_spawns= drops queued ones, so a surviving session would wait forever for installs (an =allow_empty= one invisibly, holding its mark and the keymap predicate). A batch that races past the sweep is dropped by the S-12 generation check, per CG1-5's re-orphan rule. See =docs/completion.org= §12 for the details.
-
-§9.3 outcomes: all landed. The CG1-1 chord pin held with zero router changes: a mid-chord =C-g= is consumed as the failed continuation, and the second press cancels. The project-search and replace parts were already covered by unit tests from their AL slices (=clear_drops_a_live_search_without_firing_its_waiter=, =clear_sweeps_entries_and_a_late_stash_is_dropped=); the sweep tests cover the wiring above them. Golden corpus untouched at 33 pins. Live smoke: =:cmd nap= followed by =:bench 1 C-g= reports "Quit — cancelled 1", with no late "woke"; the cancel round trip measured 382 µs and scratch p50 37–44 µs across three 500-key runs (the ~38 µs baseline, unchanged).
+Unit tests sit beside the code: the dispatcher in =command.rs=, staged IO in =io_effects.rs=, background parsing in =syntax_jobs.rs=, and the atomic write and conflict rules in =crates/iota-core/io.rs=. Server tests in =crates/iota-server/lib.rs= cover resumption without further input, delivery of effects to the owning client, disconnects and the cancel sweep.

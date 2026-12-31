@@ -1,13 +1,13 @@
 #+TITLE: Contributing to iota
 
-iota is at 1.0. The wire protocol is frozen, and the documented Lua API only gains things (the full promise is at the top of =CHANGELOG.org=). Most subsystems still have design work planned. For contributions that means:
+iota is at 1.0. The wire protocol is frozen, and the documented Lua API only gains things (the full promise is at the top of =CHANGELOG.org=). For contributions that means:
 
 - *Bug reports and issues are very welcome*, especially from daily use. The most useful ones include the =--debug= client's output or a failing test.
 - *PRs for bugs and known issues are welcome.* Keep them small, tested, and in the style of the surrounding code.
-- *Start feature work with an issue* before writing a PR. Most subsystems have a design document with a decision table, and a feature that goes against those decisions will be declined even when the code is good. =ARCHITECTURE.org= gives the overview; the decisions are in =DESIGN.org= and =docs/=.
+- *Start feature work with an issue* before writing a PR. Most subsystems have a design document that says how it works and which constraints it keeps, and a feature that goes against them will be declined even when the code is good. =ARCHITECTURE.org= gives the overview; the design is in =DESIGN.org= and =docs/=.
 
 * Getting started
-You need stable Rust (edition 2024) and nothing else; the grammars are compiled in. With Nix, =nix develop= provides the toolchain.
+You need stable Rust (edition 2024) and a C compiler, for Lua and the tree-sitter grammars, which are compiled in. With Nix, =nix develop= provides the toolchain.
 
 #+begin_example
 cargo build --workspace          # build everything
@@ -18,7 +18,7 @@ cargo test --workspace           # the full suite
 
 The debug client is the fastest way to reproduce and demonstrate server-side behavior: =:cmd <name>= runs any editor command, =:key <chars>= sends keys, and =:bench N <key>= measures round-trip latency.
 
-=IOTA_STATS=1= logs the startup phases, the time to first render and the resident set size. =cargo test -p iota-server --release measure_startup -- --ignored --nocapture= times a headless server. The measured numbers, and the budgets a release has to meet, are in the as-built notes of =docs/documentation_and_polish.org=.
+=IOTA_STATS=1= logs the startup phases, the time to first render and the resident set size. =cargo test -p iota-server --release measure_startup -- --ignored --nocapture= times a headless server. Reference numbers, and the budgets a release has to meet, are in =docs/releasing.org=.
 
 * Checks before a change lands
 Every change has to pass all three of these, in this order:
@@ -29,17 +29,17 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all
 #+end_example
 
-CI also checks:
+CI runs on pushes and pull requests to =main= and =dev=. It also checks:
 
 - the *protocol boundary*: no client crate may depend on =iota-core=, checked against the resolved dependency graph;
 - *license metadata* on every workspace package;
-- *client-crate portability*: =cargo check --target= for macOS and Windows on every push. The dev-shell toolchain has both targets, so you can run the same check locally;
+- *client-crate portability*: =cargo check --target= for macOS and Windows. The dev-shell toolchain has both targets, so you can run the same check locally;
 - the full test suite on Linux (the macOS and Windows runs gate =main=);
 - a cold =nix build= of the flake's package.
 
 * Project rules
 - *The workspace lints are strict and not negotiable.* Library code may not use =unwrap=, =expect= or =panic!=. Log through structured logging, not =println!=. Use =parking_lot= instead of =std::sync= locks, channels instead of async locks, =camino= paths instead of =std::path=, and =fs_err= instead of bare =std::fs=. Do not hold any lock across an =.await=. Clippy denies all of it; the full list is in =Cargo.toml= and =clippy.toml=.
-- *The wire protocol is frozen.* A golden-message corpus pins the encoded bytes of every message. If your change moves a pin, you are changing the protocol, and at this stage you should almost certainly find another way. There is no separate wire reference for authors of third-party clients: use the corpus (=crates/iota-protocol/tests/golden.rs=) and =iota-protocol='s rustdoc, with =docs/protocol.org= for the design behind them.
+- *The wire protocol is frozen.* A golden-message corpus pins the encoded bytes of every message. If your change moves a pin, you are changing the protocol, and you should almost certainly find another way. There is no separate wire reference for authors of third-party clients: use the corpus (=crates/iota-protocol/tests/golden.rs=) and =iota-protocol='s rustdoc, with =docs/protocol.org= for the design behind them.
 - *The manual's tables are generated.* The key, settings and hook tables under =docs/manual/= sit between =# begin generated: <name>= and =# end generated= lines. Tests in =crates/iota-lua/manual.rs= render them from the runtime's registries, so a changed binding, setting or hook declaration fails the matching test with a diff. =IOTA_UPDATE_MANUAL=1 cargo test -p iota-lua manual= rewrites the blocks in place; edit the prose around them by hand. A new state or mode needs its two marker lines added where its table should go (the test prints them). Every shipped binding must have a =desc=, either its own or its command's, and a test in the same module names any that lacks one.
 - *The Lua API reference is checked against the runtime.* =docs/manual/lua_api.org= lists every public function under =iota.*= and every method of the handle types. =api_inventory_matches_reference=, in the same module, walks the runtime and scans the =impl UserData= blocks. If you add a function without an entry, or rename one and leave the old entry, the test fails and names the difference. An entry is a =- ~name(args)~ ::= item, so nothing else in that file may start a list item with a tilde.
 - *Names beginning with two underscores are internal.* The reference never lists them and the test skips them. Shipped packages may call them, because they are released with the editor; user code that calls them is unsupported. If a package needs something that user code should have too, give it a public name and an entry.
@@ -47,10 +47,12 @@ CI also checks:
 - *The manual's prose is checked too.* More tests in =crates/iota-lua/manual.rs= read the pages under =docs/manual/= and the root documents (this file, =README.org=, =ARCHITECTURE.org=, =KNOWN-ISSUES.org=, =CHANGELOG.org=). Every =file:= link and every repository path set in =code= must resolve. Every environment variable and command-line flag the pages name must exist in the binary. Every hyphenated name set in =code= must be a command, state, mode, setting or hook that the runtime registers, so renaming a command fails the test until the guides are updated. =surround.rs= compiles the =extending= page's Lua blocks and runs its binding recipes. The manual and the root documents are the only user-facing documentation, and a test checks that none of them points at the repository's agent-only orientation file.
 - *Async work follows the two-domain model* (=ARCHITECTURE.org=, =DESIGN.org= §4). Code on the keystroke path may not block, background results are handed over as snapshots, and background work checks a cancellation token.
 - *Editor behavior belongs in Lua.* If something can be policy in =runtime/=, do not hardcode it in Rust. The engine provides neutral mechanisms and the packages make the choices. The Lua conventions are snake_case, module tables with explicit exports, and errors by cause: programmer errors raise, environmental failures return =nil, err= (=DESIGN.org= §9).
-- *Run scripted GUI smoke tests on a private Xvfb display* (=Xvfb :99=, with =DISPLAY=:99= for the GUI, xdotool and the screenshots), never on your live session, where synthetic input races your own typing. Headless runs are also less flaky, because there is no window manager and nothing competes for focus; the real GPU presents to Xvfb without trouble. The recipe, and the two exceptions that still need a real compositor, are in =docs/gui.org= §6.
+- *Run scripted GUI smoke tests on a private Xvfb display* (=Xvfb :99=, with =DISPLAY=:99= for the GUI, xdotool and the screenshots), never on your live session, where synthetic input races your own typing. Headless runs are also less flaky, because there is no window manager and nothing competes for focus; the real GPU presents to Xvfb without trouble. The recipe, and the two exceptions that still need a real compositor, are in =docs/gui.org=, under Headless smoke tests.
 
 * How changes land
-Substantial work starts by extending the design doc of the subsystem it touches with a short section and a decision table. The work then lands as a slice: the design, the implementation with tests, and an as-built note recording what changed along the way. Test behavior that is defined in Lua at the Lua level. Record deliberate differences between code and design in =docs/divergences.org=. For an example of a complete slice section, read =docs/tui.org= §W-1 or =docs/async-loop.org= §9.
+Agree on the design of substantial work in an issue before you write the code. A change then comes with its tests and with the documents it makes out of date. Test behavior that is defined in Lua at the Lua level.
+
+The documents describe the software as it is. When a change alters how a subsystem works, rewrite the passage in =DESIGN.org= or =docs/= that describes it, so that a new reader gets the current behavior and the reason for it. Plans, alternatives and the history of a change belong in the issue, the pull request and the commit message. Changes that a user would notice also get an entry in =CHANGELOG.org=.
 
 * Conduct
 The project follows the [[file:CODE_OF_CONDUCT.org][Contributor Covenant]].

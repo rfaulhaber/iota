@@ -242,4 +242,4 @@ The package provides emacs's editing model on iota's engine: one modeless state,
   Emacs, so =<esc> x= is =M-x=; =<esc>= alone does nothing.
 - *Replace asks per match.* =M-%= is =replace-interactive=: =y= replaces, =n= skips, =!= replaces the rest, =q= stops; the recursive-edit and the other =query-replace= answers are not supported.
 - *Undo is a tree.* =C-/=, =C-_= and =C-x u= undo, =C-M-_= redoes; there is no undo-in-region, and no undoing an undo by moving point first. Emacs's linear undo is not the model.
-- *Not supported.* =C-l= (recenter), =M-t= (transpose-words), =C-x C-o=, =C-x C-b= (the buffer list; =C-x b= switches with completion), tab bars, multiple frames, and more than one keyboard macro at a time (=<f3>= and =<f4>=, or =C-x (=, =C-x )= and =C-x e=).
+- *Not supported.* =C-l= (recenter), =M-t= (transpose-words), =C-x C-o=, tab bars, multiple frames, and more than one keyboard macro at a time (=<f3>= and =<f4>=, or =C-x (=, =C-x )= and =C-x e=).

@@ -1,536 +1,278 @@
-#+TITLE: Tree-sitter Integration — Design
+#+TITLE: Tree-sitter integration
 #+STARTUP: overview
 
-#+begin_quote
-Expands the =DESIGN.org= §12 sketch into an implementable design. Written
-2026-07-06, ahead of Slice TS-1 (a Phase 6 pull-forward, like D-3 was for
-rendering). Where this document and =DESIGN.org= §12 disagree, this one wins;
-§12 stays as the summary.
-#+end_quote
+iota keeps a tree-sitter syntax tree for each buffer that has a language attached, and uses it for highlighting, structural motions and text objects, and indentation. Parsing and query execution are in =crates/iota-treesitter= and =crates/iota-lua= (=syntax.rs=, =syntax_jobs.rs=, =highlight.rs=, =node.rs=); the policy built on them is Lua in =runtime/core/syntax.lua=.
 
-* 1. Goals and constraints
-Tree-sitter is a first-class citizen (CLAUDE.md goal 4): the syntax tree is
-the primary model for understanding code structure. The design below follows from these constraints:
-
-- *Rust does parsing and queries; Lua decides policy.* Query /compilation and execution/ are Rust; Lua supplies query sources and consumes capture results in bulk, with no per-node boundary crossings on hot paths.
-- *The tree must never disagree with the text.* Stale highlights for a
-  frame are acceptable; a tree that answers structural questions about text
-  that no longer exists is not (DESIGN §12).
-- *One mutation path.* Damage tracking (D-3) established the pattern: every consumer that reacts to edits derives its work from the buffer's single mutation path (=Buffer::apply= and undo/redo replay share it). The syntax layer must use that same path, so there is no second bookkeeping path that could drift.
-- *Paradigm-neutral.* Structural /navigation and text objects/ built on
-  the tree are package policy; the tree, queries, and span tables are
-  neutral engine/toolbox layers (keymap-state-mode.org §13.1).
-
-* 2. Ownership and data model
+* Structure
 #+begin_example
-iota-core          Buffer accumulates SyntaxEdit records (like Damage);
-                   knows nothing about tree-sitter.
-iota-treesitter    Language registry (compiled-in grammars) + Syntax:
-                   parser, current tree, and the buffer version it reflects.
-                   Depends on iota-core (Buffer text access, SyntaxEdit);
-                   nothing depends on it except iota-lua.
-iota-lua           SyntaxStore app-data: BufferId → Syntax. The Lua surface
-                   (buffer:set_language / :language / :syntax_node_at).
-runtime/core       Introspection commands (describe-node, set-language) —
-                   neutral tools, not policy.
+iota-core        Buffer records SyntaxEdits beside render damage, and knows
+                 nothing about tree-sitter.
+iota-treesitter  Grammar registry, and Syntax: parser, tree, injected layers,
+                 and the buffer version the tree's offsets refer to.
+iota-lua         Syntax state per buffer, background parse jobs, the highlight
+                 cache, node handles, and the Lua surface.
+runtime/core     Capture groups, theme, object kinds, indentation, commands.
 #+end_example
 
-The tree is kept /outside/ the buffer: =iota-core= stays grammar-free, the protocol never sees a tree, and for a buffer without an attached language the only cost is the (bounded) edit log.
+The tree is kept outside the buffer. =iota-core= has no grammars, the protocol never carries a tree, and a buffer with no language attached costs only the bounded edit log. =iota-lua= is the only crate that depends on =iota-treesitter=.
 
-*Grammars are compiled in* (v1: =rust= and =lua=, the two languages iota itself is written in, so dogfooding exercises both). A dynamic grammar loader (=.so=/=.wasm=) is out of scope until after 1.0; adding a compiled-in language is a registry entry plus a Cargo dependency.
+These rules hold throughout:
 
-* 3. The edit stream: =SyntaxEdit=
-Tree-sitter's =Tree::edit= needs byte offsets /and/ =(row, byte-col)= points for the edit's start, old end, and new end. Points are only cheaply computable *at mutation time*: the start point must be resolved against the store as it was when that individual change applied. So the buffer records a =SyntaxEdit= per change on the single mutation path, in the same place damage is recorded, and the syntax layer drains them:
+- Rust parses and runs queries; Lua decides what the results mean. Results cross the boundary in bulk, and no hot path makes one crossing per node.
+- Anything that acts on structure sees a tree that matches the text. Highlighting alone may draw from an older structure for a while.
+- The syntax layer learns of changes from the buffer's single mutation path, the one damage tracking uses, so there is no second record of edits that could drift.
+- The tree, the queries and the span tables are neutral between editing paradigms. Motions and text objects built on them belong to keybinding packages.
 
-- =start= is resolved against the pre-change store (=TextStore::row_col=, byte columns — the same space tree-sitter uses). A tree-sitter row ends at LF alone, while a buffer line also ends at a lone CR, so a row is a line number only in a text without lone CRs (=rows_are_lines=).
-- Both /end/ points are derived from the change's own text (=Edit= carries the inserted or deleted text): advance the start point over the text's newlines. No store queries after the fact and no second traversal are needed.
+* Languages
+Grammars are compiled in. =iota_treesitter::language= is the registry.
 
-=Buffer::take_syntax_edits()= drains the accumulated log in application order. The log is *bounded*: past a cap (=SYNTAX_EDIT_CAP=) it stops recording and marks itself overflowed; a drain that reports overflow tells the consumer to reparse from scratch instead of replaying edits. This keeps buffers with no syntax consumer at O(cap) memory, and makes "ten thousand edits accumulated while detached" a full reparse rather than ten thousand =Tree::edit= calls.
+| Grammar           | Attached to files                        | Indents query | Injects                                        |
+|-------------------+------------------------------------------+---------------+------------------------------------------------|
+| =rust=            | =.rs=                                    | yes           | nothing                                        |
+| =lua=             | =.lua=, or a =#!= line that contains lua | yes           | nothing                                        |
+| =markdown=        | =.md=, =.markdown=                       | no            | code fences, inline markup, =+++= front matter |
+| =markdown_inline= | none (used by injection)                 | no            | html and latex, which have no grammar          |
+| =toml=            | =.toml=                                  | no            | nothing                                        |
+| =json=            | =.json=                                  | no            | nothing                                        |
 
-Undo/redo replay flows through the same path, so the tree tracks history
-traversal with no special-casing.
+Each has a highlights query. =markdown= is the block grammar of =tree-sitter-md= and =markdown_inline= is its inline grammar, which is only useful as an injected layer.
 
-* 4. Sync model: lazy, synchronous, version-stamped (v1)
-=Syntax= carries the buffer version its tree reflects. Any syntax query first calls =sync(buffer)=: drain the edit log, apply =Tree::edit= for each record (or discard the tree on overflow), and reparse incrementally with the old tree as the seed, reading text through the store's chunk iterator (zero-copy; the =TextStore= trait grows =chunk_at_byte=, which a CRDT backend can also satisfy). After =sync= the tree version equals the buffer version, so consumers never see a stale tree.
+The language modes in =runtime/base/modes.lua= attach a language to a file (see =docs/hooks-modes-settings.org=): entering one calls ~buffer:set_language(name)~ and leaving it calls ~buffer:set_language(nil)~. The command =set-language= does the same by hand.
 
-*This pull-forward includes a simplification:* v1 parses synchronously on the interactive path. Incremental reparses after keystroke edits are sub-millisecond; the cost that can blow the budget is the /first/ parse (attach) of a large file. The DESIGN §12 background path (parse against a snapshot in the background domain, hand the tree across on a version-stamped channel, render from the last good tree) is the Phase 4/5 design once the server loop is async. The API is already built for it: trees are version-stamped, the edit log drains incrementally, and no consumer assumes the tree is current except through =sync=. Moving =sync= off-thread changes its call site, not its callers.
+The bundled queries match the grammar versions pinned in =Cargo.lock=. The crate's tests compile them and check the capture names the Lua policy relies on, so a grammar upgrade that breaks a query fails the tests. Adding a language means a Cargo dependency, arms in the registry functions, capture groups for any new names, and usually a language mode.
 
-*Amended 2026-12-30:* that last step is taken. An incremental reparse is usually sub-millisecond, but an unclosed quote or bracket sends tree-sitter into error recovery over the rest of the buffer, for tens of milliseconds in a 150 KB file and seconds in a 300 KB lua table. A consumer now chooses between three ways to bring the tree up to the buffer, all of which splice the edit log in first so that offsets always match the text:
+* The edit stream
+Tree-sitter's =Tree::edit= needs byte offsets and =(row, byte column)= points for the start, old end and new end of each edit. The points can only be computed cheaply at the moment of the change, so the buffer records a =SyntaxEdit= for every change as it applies it. The start point is resolved against the text before the change, and both end points are derived from the inserted or deleted text. Undo and redo go through the same path, so the tree follows history with no special handling.
 
-- =sync= parses to completion. Every structural consumer uses it (node queries, retained nodes, =syntax_captures=, and through them motions, text objects, selection growth and indentation), because acting on an approximate tree would edit the wrong text. In a buffer that is slow to parse those commands wait for the parse, as they always have.
-- =sync_within= gives up after a time budget and leaves the tree /inexact/: the previous structure at the new offsets.
-- =defer= does not parse at all.
+~Buffer::take_syntax_edits~ drains the log in application order. The log has one consumer per buffer. It holds at most 512 records (=SYNTAX_EDIT_CAP=). Past that it discards them and reports an overflow, and the consumer parses from nothing. This bounds the memory of a buffer that nothing is draining, and turns a huge batch into one full parse.
 
-Only highlighting uses the last two (§6.6). =fork= copies the state and a text snapshot into a =Reparse= that finishes the parse on another thread, and =adopt= replays the edits typed meanwhile onto its result. A fork starts from the edited old tree instead of from nothing: the two give the same tree (checked over the bundled files and the random-edit tests), and the seeded parse is usually faster, often by several times.
+A tree-sitter row ends at LF alone, while a buffer line also ends at a lone CR. In a text with a lone CR, rows are not line numbers, so every reparse reports that all lines changed.
 
-Highlighting (TS-3) adds the one consumer for which a stale but fast result is better than a current one that blocks, so that is where the last-good-tree render rule applies.
+* Keeping the tree current
+A =Syntax= records the buffer version its offsets refer to. Every access first splices the edit log into the tree, so offsets always match the text. There are then three ways to proceed:
 
-*As-built (2026-07-10, Slice AL-1; =docs/async-loop.org= AL1-6/7):* the expensive case moved to the background the way this section anticipated. An attach on a buffer over =SYNC_PARSE_MAX= (64 KiB; the rust grammar measures ~4–5 MB/s, so this is ~15 ms inline, the tolerable ceiling for an explicit command) snapshots the store (=TextStore::clone_box=), parses on the scheduler (=Syntax::from_snapshot=, injection layers included), and installs on the main thread via a generation-stamped =catch_up= over the edit log accumulated since the snapshot; a =catch_up= overflow respawns from a fresh snapshot. While pending, the buffer reads as detached: queries return their detached results and highlighting renders unstyled (the =line_spans= version guard, unchanged, is the "last good tree" rule in its degenerate no-tree form). Under-threshold attaches stay inline as this section describes, and the Lua query methods still sync on access, so a command that asks for syntax waits for the tree.
+- ~sync~ :: Parse to completion. Every structural consumer uses this (node queries, node handles, ~syntax_captures~, and through them motions, text objects and indentation), because acting on an approximate tree would edit the wrong text. In a buffer that is slow to parse, those operations wait.
+- ~sync_within~ :: Give up after a time budget and leave the tree inexact: the previous structure at the new offsets.
+- ~defer~ :: Splice and do not parse.
 
-* 5. Lua surface
-Per the boundary conventions (DESIGN §9): opaque handles, bulk results,
-byte offsets.
+Only rendering, and the install of a background parse, use the last two. Parsing and query predicates read the buffer chunk by chunk (~chunk_at_byte~), so the text is never copied into one string.
 
-*TS-1:*
+** Attaching
+~set_language~ checks the grammar name first and raises on an unknown one. A buffer of up to 64 KiB (=SYNC_PARSE_MAX=) is then parsed before the call returns. The rust grammar parses about 4 to 5 MB/s, so a file at the limit takes about 15 ms, which is tolerable for an explicit command.
 
-- =buffer:set_language(name)= — attach a grammar and parse; raises on an
-  unknown language (programmer error). =buffer:set_language(nil)= detaches.
-- =buffer:language()= → language name or =nil=.
-- =buffer:syntax_node_at(from[, to])= → ={ kind, from, to, named }= for the smallest named node covering the byte range, or =nil= when no language is attached (feature-testable state, not an error). Plain table, computed fresh per call: *no retained node handles in TS-1*, so there is nothing to go stale when the tree is replaced. =ancestors = true= in an options table returns the node plus its named ancestor chain (innermost first), in one crossing as a bulk result.
+A larger buffer is parsed in the background when =SyntaxJobs= is installed, which the server does at startup. The call takes a snapshot of the text, starts a job on the runtime's blocking pool (where a parse of several seconds cannot starve the async workers) and returns. Until the tree arrives:
 
-Language /detection/ (extension → language) is policy and belongs to the mode/hook layer (Phase 3); until then attachment is explicit. The core library ships two neutral introspection commands, =set-language <name>= and =describe-node= (status-line report of the node chain at the caret, after emacs =treesit-inspect= and vim =:InspectTree=), so any client can exercise the tree through =ExecuteCommand= without bindings.
+- ~buffer:language()~ returns the requested name;
+- syntax queries answer as they do for a buffer with no language;
+- the text is drawn unstyled.
 
-*TS-2 (queries):*
+The finished tree is installed on the main thread after the edits made in the meantime are replayed onto it. If there were more than the log holds, the parse starts again from a new snapshot. A detach or a second attach supersedes a parse in flight. A parse that fails is logged and leaves the buffer without a language.
 
-- =buffer:syntax_captures(source[, { from =, to = }])= → bulk list of
-  ={ capture, kind, from, to }= tables in start-byte order — every capture
-  whose node intersects the byte range (whole tree when omitted). One
-  crossing per call; compilation is cached per (language, source) VM-wide,
-  so passing the same source string repeatedly costs one compile. Text
-  predicates (=#eq?= / =#match?= / =#any-of?=) are evaluated against buffer
-  text through the chunk iterator. =nil= when no language is attached
-  (feature-testable); a malformed query source raises (programmer error).
-- =iota.syntax.highlights_query(lang)= → the bundled highlights query source for a compiled-in language, =nil= when the language is unknown or ships none. Bundled queries are part of the grammar registry, so a grammar/query version mismatch stays a build error (§10).
-- =iota.syntax.capture_groups= / =iota.syntax.group_for(name)= — the
-  capture-name → highlight-group mapping, /policy in Lua/: the bundled
-  grammars don't share a capture vocabulary (tree-sitter-rust uses upstream
-  names like =function.method=; tree-sitter-lua uses nvim-style names like
-  =method.call=, =conditional=, =repeat=), so normalization is a user-
-  overridable table, resolved exact-name-first with dotted-segment fallback
-  (=keyword.return= → =keyword=). =group_for= returns =nil= for unmapped
-  captures; the consumer decides the fallback.
-- =describe-captures= — neutral introspection command reporting the
-  captures covering the caret with their resolved groups (the query layer's
-  sibling of =describe-node=).
+Without =SyntaxJobs= (headless embeddings), every attach parses inline.
 
-*Later slices:* retained node/cursor userdata for navigation (TS-4) must carry the tree version and raise =E_STALE=-style on use after the buffer advanced, the same rule as for raw offsets across yields (D-1).
+** Slow reparses
+An incremental reparse after ordinary typing takes 2 ms or less, even in files of 150 to 200 KiB. An unclosed quote or bracket is different: tree-sitter goes into error recovery over the rest of the buffer, which takes tens of milliseconds in a 150 KB file and seconds in a 300 KiB Lua table. So a render gives its reparse 4 ms (=REPARSE_BUDGET=), or 16 ms after a log overflow, when there is no older tree to draw from (=FULL_PARSE_BUDGET=). Past the budget it draws from the inexact tree, which colors everything but the edited text correctly, and a background job finishes the parse.
 
-* 6. Highlighting (TS-3)
-TS-3 makes the tree visible: per-line span tables recomputed from damage, styled spans over the existing protocol render types, and an ANSI render in the debug client. The protocol needed *no new wire types*: =StyledSpan=, =StyleId=, and =StyleTableUpdate= have carried every line since the D-3 render slice (with a one-entry default palette), and TS-3 populates them.
-
-** 6.1 Decisions
-- HL-1 :: Span cache is kept engine-side (=iota-lua= highlight store): =BufferId= → line → spans, stamped with the buffer version.
-
-  /Rationale:/ The render path must not cross into Lua per keystroke; the cache is next to the =SyntaxStore= it syncs against.
-
-- HL-2 :: Invalidation = render damage ∪ tree-sitter =changed_ranges= ∪
-  attach/detach full repaint.
-
-  /Rationale:/ Edit damage alone under-invalidates: =/*= typed on one line
-  recolors every line below it. =changed_ranges= is computed during each
-  incremental reparse and accumulated in =Syntax= across syncs (any consumer
-  may sync; the highlighter drains at render).
-
-- HL-3 :: Policy resolves at attach, in bulk: Rust hands the compiled query's capture names to =iota.syntax.styles_for(names)=; Lua maps each capture to a group (=group_for=) and then to a theme spec (=iota.syntax.theme=); Rust parses the specs and interns the styles. That is one crossing, on a cold path.
-
-  /Rationale:/ This keeps capture vocabulary and colors user-overridable Lua data while the per-keystroke path stays pure Rust. Theme edits take effect on re-attach (v1 limitation).
-
-- HL-4 :: Styles are interned in a VM-wide registry: ids start from 1 (=StyleId(0)= stays the client default), and the server drains new entries and pushes them as a =StyleTableUpdate= /before/ the render message that references them.
-
-  /Rationale:/ Palette-driven rendering (DESIGN §6.3): spans carry indices,
-  never inline colors.
-
-- HL-5 :: The renderer merges highlight damage into buffer damage
-  (=Damage::merge=) when building a delta.
-
-  /Rationale:/ Lines whose /highlighting/ changed without a text edit must
-  still be resent, or clients render stale colors forever.
-
-- HL-6 :: Paint rule: captures painted in result order (start-byte order),
-  later paint wins within a line.
-
-  /Rationale:/ Children are visited after parents at the same position, so the innermost/most-specific capture ends up on top. This is nvim-style and good enough for v1; revisit if a grammar's query order works against it.
-
-  /As built:/ all of a line's captures are painted in one sweep over their boundaries (=paint_all=), O(n log n) in the captures. The overlays, diagnostics and selections painted on top go through the same sweep. A randomized test checks it against the rule as stated, applied one paint at a time.
-
-- HL-7 :: Debug client renders spans as truecolor SGR sequences, emitted only
-  for non-default styles.
-
-  /Rationale:/ This gives visible highlighting without spending any effort on polish, and piped output stays clean for unstyled text.
-
-** 6.2 Data flow
-#+begin_example
-edit → Buffer: damage + SyntaxEdit log            (single mutation path)
-render →
-  take_damage
-  highlight refresh: Syntax::sync (drains edit log, accumulates
-    changed_ranges) → invalidate cached lines → highlight damage
-  merged damage picks the delta's lines (clamped to viewport)
-  line_spans: one query run over the missing lines' covering byte
-    range; captures clamped per line; runs coalesced → cache
-  server slices line text at span boundaries → StyledSpans
-  new interned styles → StyleTableUpdate (sent first)
-#+end_example
-
-The cache holds spans only for lines a render has visited; a snapshot (scroll, resize) computes and caches its viewport on demand. Cache size is bounded by visited lines; eviction is deferred until profiling says otherwise. =attach=/=detach= set a full-repaint flag so the next render resends the whole viewport styled (or unstyled), because attaching a language is not a buffer edit and produces no damage of its own.
-
-** 6.3 Theme (policy, =runtime/core/syntax.lua=)
-=iota.syntax.theme= maps each highlight group to a spec:
-={ fg = "#rrggbb", bg = "#rrggbb", bold = true, italic = true, underline = true }=.
-A malformed spec raises at attach (programmer error). The default theme
-covers the groups the capture map produces; users override entries the same
-way they override =capture_groups=.
-
-** 6.4 As-built notes (TS-3, landed 2026-07-06)
-- No protocol wire changes were needed; the golden corpus gained pins for a colored =StyleTableUpdate= and a three-span highlighted line (57 bytes encoded; the palette indirection keeps highlighted deltas well inside the DESIGN §6.3 budget).
-- =Syntax::sync= accumulates =changed_ranges= rows across syncs (capped at 256 ranges, collapsing to "all changed"); =Syntax::take_changed_lines= drains them. A text holding a lone CR always reports "all changed", since its rows are not its line numbers. Accumulated rows stay mergeable with later render damage because line-shifting edits are structural and carry open-tail damage.
-- Missing policy degrades cleanly: with no =iota.syntax.styles_for= (core Lua not loaded) or an unthemed group, captures resolve to nothing and get default styling, with no errors. A language with no bundled highlights query attaches with no highlighter at all.
-- A gap that comes from the grammar: query patterns don't match inside =ERROR= nodes, so an /unterminated/ =/*= renders mostly unstyled until closed. The invalidation path still resends the affected lines (verified live), and the colors appear when the comment is terminated.
-- =iota-server= render functions now take =&Lua= and scope their =Editor= borrows per phase, since highlight state is in app-data entries beside the =Editor=.
-
-** 6.5 Background highlighting: measured and declined (2026-07-10)
-=DESIGN.org= §12 prescribed highlighting as "a background-domain task producing per-line span tables." With the async loop landed (AL-1) the move was finally possible, so it was measured first. The measurement says no (following the G5-4 contingency precedent):
-
-On a 200 KiB rust buffer (release, =measure_highlight_phases=, a permanent =#[ignore]=d harness in =highlight.rs=): per keystroke, the *incremental reparse costs 409 µs*, invalidation ~0, and the *span queries 31 µs*; a full 40-line viewport recompute after total invalidation (attach install, =changed_all=) is *289 µs*, once per event, ~7 µs/line. The §12 sentence targeted the wrong phase. The span work it would move is under 5 % of the keystroke budget. The cost that scales with buffer size is the reparse, which cannot leave the render path without stale-text flicker on every keystroke, and at 409 µs it fits the ≤1 ms budget with headroom (measured end-to-end: 666 µs p50). Backgrounding the spans would /add/ latency (job + doorbell + an unstyled-then-styled double render per keystroke) to save microseconds.
-
-Decision: keystroke highlighting stays interactive. If the reparse ever blows the budget on huge buffers, the contingency is to defer =changed_ranges= accumulation off the hot frame (edit damage alone renders the immediate frame; the cross-line invalidation catches up a frame late), and not to move the span queries. Re-measure via the harness when injections (TS-7) multiply the per-line query work, and at larger viewport heights (~7 µs/line puts a 200-line repaint at ~1.4 ms; that cost is paid per event and not per keystroke, but it is worth watching).
-
-** 6.6 Bounded worst cases (2026-12-30)
-§6.5 measured ordinary text. Two kinds of input were unbounded: a line with very many captures, and an edit whose reparse is slow. Each now has a limit on the main thread.
-
-*Long lines.* Syntax highlighting stops =STYLED_LINE_MAX= (32 KiB) into a line and the rest renders in the default style. The whole line is resent whenever anything on it changes, so its styled runs cost query, encode, decode and draw time on every keystroke. Search matches, diagnostics and selections are not cut off.
-
-*Slow reparses.* A render gives its incremental reparse 4 ms (=REPARSE_BUDGET=), or 16 ms when the edit log overflowed and it has to start from nothing. Past that it draws from the inexact tree, which colors everything but the edited text correctly, and =syntax_jobs= finishes the parse in the background. The rules:
-
-- One job per buffer. Typing on while it runs starts nothing; when it lands, its tree is adopted with the later edits spliced in, and the render that follows parses those edits inline or in one more job.
-- A job whose text has been edited may run for 250 ms (=STALE_PARSE_GRACE=) and is then abandoned for one on the current text. That matters after an unclosed quote is closed: the slow parse is pointless and would hold up the fast one.
+- There is at most one job per buffer. Typing while it runs starts nothing. When it finishes, its tree is adopted with the later edits spliced in, and the next render parses those edits inline or in one more job. If more than 512 edits arrived, the result is discarded and a new job starts.
+- A job whose text has since been edited is abandoned for one on the current text once it has run for 250 ms (=STALE_PARSE_GRACE=). Continued typing still gets a fresh tree now and then, and a slow parse made pointless by a closing quote does not delay the useful one.
 - Once a buffer exceeds its budget, renders stop trying and defer at once, until a background parse finishes within the budget.
-- After an overflow no tree describes the text, so it renders unstyled until the job lands.
-- A finished parse can restyle lines nobody edited, at a version every window has already drawn. =highlight::epoch= moves when that happens (and on attach and detach), and a window whose last render has another epoch gets a snapshot.
-- Without =SyntaxJobs= (headless embeddings) nothing would finish a deferred parse, so renders sync to completion.
+- A background job starts from a copy of the edited old tree. This gives the same tree as a parse from nothing and is usually much faster.
+- After a log overflow no tree describes the text, so until a parse finishes it is drawn unstyled.
+- Freeing a replaced tree can take milliseconds, so it happens off the main thread.
 
-The time limit needs one trick. Tree-sitter polls its progress callback every hundred operations, and a single operation can lex an unclosed string to the end of the buffer, so the callback alone overran a 4 ms deadline to 11 ms. After the deadline the read callback reports the end of the text, which brings the next poll at once: 4.0–4.9 ms measured.
+Tree-sitter calls its progress callback only every hundred operations, and one operation can lex to the end of the buffer (inside an unclosed string), so the callback alone overruns a deadline badly. Once the deadline has passed, the read callback therefore reports the end of the text, which makes the remaining operations cheap and brings on the next progress call at once. The result of such a parse is thrown away.
 
-Measured in release with =measure_highlight_worst= (an =#[ignore]=d harness in =iota-server=), in milliseconds. /Key/ is the edit, its render and the wire encoding, all on the main thread; /later/ is the slowest render that installed a background tree; /settled/ is the time from the key until the tree matched the text. The =vim/init.lua= rows are the slowest of four positions. Before, everything happened in the key, except that a large attach parsed in the background.
+* Lua surface
+Offsets are byte offsets.
 
-| Input                                        | Before: longest freeze |  Key | Later | Settled |
-|----------------------------------------------+------------------------+------+-------+---------|
-| one-line JSON, 100 KiB: open                 |                    288 |  0.1 |   7.8 |      30 |
-| one-line JSON, 100 KiB: a digit              |                    289 |  7.5 |     - |     7.5 |
-| one-line JSON, 400 KiB: open                 |                  4,391 |  0.1 |   6.6 |      91 |
-| one-line JSON, 400 KiB: a digit              |                  4,321 | 12.7 |     - |      13 |
-| one-line JSON, 1 MiB: open                   |                 29,310 |  2.2 |   7.2 |     227 |
-| one-line JSON, 1 MiB: a digit                |                 28,575 |  6.6 |   6.8 |      26 |
-| =vim/init.lua= (147 KB): a letter            |                    3.1 |  2.9 |     - |     2.9 |
-| =vim/init.lua=: an unclosed ~"~              |                     27 |  4.6 |   0.4 |      36 |
-| =vim/init.lua=: an unclosed ~(~              |                    5.4 |  4.1 |   0.1 |     9.4 |
-| 300 KiB lua table: an unclosed ~"~           |                  6,521 |  4.1 |   1.6 |   6,719 |
-| 300 KiB lua table: the next letter           |                  6,675 | 0.05 |   0.2 |   7,040 |
-| 300 KiB lua table: both deleted              |                     74 | 0.05 |   9.1 |      77 |
-| 300 KiB lua table: an unclosed ~(~           |                    7.7 |  4.2 |   0.1 |      11 |
-| 10,000 search matches on one line: a render  |                     72 |  1.6 |     - |     1.6 |
+- ~buffer:set_language(name)~ :: Attach a grammar. =nil= detaches. An unknown name raises.
+- ~buffer:language()~ :: The language name, or =nil=.
+- ~buffer:syntax_node_at(from[, to[, opts]])~ :: The smallest named node covering the range, as ~{ kind, from, to, named }~. =to= defaults to =from=. With ~{ ancestors = true }~ it returns a list of that node and its named ancestors, innermost first. =nil= when no language is attached.
+- ~buffer:syntax_captures(source[, opts])~ :: Run a query and return every capture as ~{ capture, kind, from, to }~, in start-byte order. ~opts~ is ~{ from = , to = }~ and keeps the captures that intersect that range. The predicates =#eq?=, =#match?= and =#any-of?= are evaluated against the buffer's text. =nil= when no language is attached; a malformed query raises.
+- ~buffer:syntax_node(from[, to])~ :: A node handle for the smallest named node covering the range, or =nil=.
+- ~buffer:syntax_root()~ :: A handle for the root node, or =nil=.
+- ~iota.syntax.highlights_query(lang)~ :: The bundled highlights query source, or =nil= for an unknown language.
+- ~iota.syntax.indents_query(lang)~ :: The bundled indents query source, or =nil= when the language has none.
 
-* 7. Retained node handles and structural objects (TS-4)
-TS-4 gives Lua a /retained/ handle onto one tree node (the navigation surface TS-1 left out on purpose) and builds the first structural editing policy on top of it: =]f=-style motions and function text objects in the vim package.
-package.
+A query is compiled once per (language, source) pair and cached for the whole Lua state, so passing the same source string again is cheap.
 
-** 7.1 Decisions
-- N-1 :: A handle is =(buffer, tree epoch, buffer version, root-descent path)=, from which the node is derived again on each use. It never holds a =tree_sitter::Node= (borrow-tied to the tree) or a cloned tree (which would answer questions about text that no longer exists). The path is the raw child-index route from the root; version match guarantees the same tree object, so re-resolution is exact.
+In a command that has yielded, ~syntax_node_at~, ~syntax_captures~ and ~syntax_node~ raise =E_STALE= when the buffer has changed in the meantime, as other reads that take offsets do (=DESIGN.org= §4). ~syntax_root~ takes no offset and does not.
 
-  /Rationale:/ The tree is replaced on every reparse, so anything a handle retains must be checkable and cannot be left dangling. This is the same rule as for raw offsets across yields (D-1).
+** Node handles
+A handle does not hold a tree-sitter node or a copy of the tree. It holds the buffer, the tree's epoch, the buffer version and the path of child indices from the root, and finds the node again on each use. The tree is replaced on every reparse, so anything a handle keeps must be checkable.
 
-- N-2 :: Every method checks epoch + version first and raises =E_STALE= on mismatch. Handles are created only from a just-synced tree, so at creation the handle version equals the buffer version. There is no revalidation: a stale handle is re-fetched via =buffer:syntax_node=, never patched.
+Every method checks the epoch and the version first and raises =E_STALE= if either differs. A stale handle is never patched up: fetch a new one with ~buffer:syntax_node~. The version alone is not enough, because detaching and attaching again does not edit the buffer; the epoch is a fresh id for each attach. Handles are only created from a fully parsed tree, so their methods never parse.
 
-  /Rationale:/ If the text moved, the node's identity is gone. The =E_STALE= prefix matches the D-1 guard so policy code handles both alike.
+- ~node:kind()~ :: The grammar's kind name.
+- ~node:range()~ :: Two values, the start and end offsets.
+- ~node:parent()~ :: The nearest named ancestor, or =nil= at the root.
+- ~node:child(i)~ :: The =i=-th named child, counting from 1, or =nil=.
+- ~node:child_count()~ :: The number of named children.
+- ~node:children()~ :: All named children in one call.
+- ~node:next_sibling()~, ~node:prev_sibling()~ :: The nearest named sibling, or =nil=.
+- ~node:field(name)~ :: The first child in that grammar field, or =nil=. It may be an unnamed node, since for structural editing the field matters more.
 
-- N-3 :: The /epoch/ is a VM-unique id minted per =Syntax= (per attach). Version alone cannot catch a detach followed by a re-attach: attaching is not a buffer edit, so the version does not move while the tree is rebuilt from scratch.
+Each handle step crosses the boundary once, so a search over a whole tree uses a query instead.
 
-  /Rationale:/ A handle from the previous attach must not resolve its path
-  against an unrelated tree that happens to share a version stamp.
+* Highlighting
+The protocol has no syntax-specific messages: highlighted lines travel as styled spans that name entries in a style table.
 
-- N-4 :: Handle navigation is named-node-only (=parent=, =child(i)=, =child_count=, =children=, =next_sibling=/=prev_sibling=) plus =field(name)= for grammar field access (which may return an unnamed node, because for text objects the field matters more than whether the node is named).
+#+begin_example
+edit    Buffer: render damage and a SyntaxEdit record
+render  take the damage
+        highlight::refresh: sync the tree within its budget, drop cached
+          spans for damaged and restructured lines, return the extra damage
+        highlight::line_spans: query the lines not cached, paint, cache
+        server: cut line text into StyledSpans, send new styles first,
+          then the frame
+#+end_example
 
-  /Rationale:/ This matches =syntax_node_at='s named-only vocabulary; anonymous punctuation is noise for structural editing. Fields are how policy finds a function's =body= without hardcoding child positions.
-
-- N-5 :: Search uses queries and navigation uses handles: next/prev-object motions run a generated kind query (=[(function_item)] @object=) through the TS-2 bulk-captures path; handles serve local moves only (ancestor climb, field access, sibling steps).
-
-  /Rationale:/ A DFS over handles crosses the boundary once per node, which §1 forbids on hot paths. Queries are compiled once (TS-2 cache) and return in bulk.
-
-- N-6 :: Object /vocabulary/ is policy data in Lua:
-  =iota.syntax.objects[lang][name] = { kinds, body }=. The neutral core ships
-  the table plus =object_at= / =next_object= / =prev_object= / =object_region=
-  helpers; the vim package binds =]f= =[f= =af= =if= over them. An "inner"
-  region is the =body= field's named-children span (falling back to the body,
-  then the whole node).
-
-  /Rationale:/ Node kinds are grammar vocabulary, like capture names (TS-2), so they are normalized in an overridable table rather than in Rust. Any paradigm package (emacs, kakoune, helix) reuses the same helpers.
-
-** 7.2 Lua surface
-- =buffer:syntax_node(from[, to])= → node handle for the smallest named node
-  covering the byte range (syncs first), =nil= when no language is attached.
-- =buffer:syntax_root()= → the root node's handle.
-- Handle methods: =kind()=, =range()= → =from, to=, =parent()=, =child(i)=
-  (1-based, named), =child_count()=, =children()= (bulk), =next_sibling()=,
-  =prev_sibling()=, =field(name)=. Navigation returns new handles stamped
-  with the same epoch/version; =nil= past the ends. Any call after the
-  buffer advances (or the language is detached/re-attached) raises =E_STALE=.
-- =iota.syntax.objects= / =object_at(buf, at, name)= /
-  =next_object(buf, from, name)= / =prev_object(buf, from, name)= /
-  =object_region(buf, at, name, inner)= — the neutral structural toolbox.
-
-Handles work with the demotion rules with no extra code: a handle captured before a yield carries its version, so a foreign edit while parked makes the /handle/ raise =E_STALE=, and no separate guard integration is needed.
-
-** 7.3 As-built notes (TS-4, landed 2026-07-06)
-- Handle methods never sync: a matching version /proves/ the tree current
-  (handles are minted only from a just-synced tree), so navigation is
-  read-only and needs no =&mut Buffer=. Path resolution is O(depth) child
-  walks; no =tree_sitter= type crosses out of =iota-treesitter=.
-- =buffer:syntax_node= consults the D-1 stale guard (positional arguments); =buffer:syntax_root= is positionless and does not, like =buffer:text()=. Its handle still goes stale with the version like any other.
-- The object query is rebuilt per call (the sorted kinds give a stable string) rather than memoized on the spec table, so mutating =spec.kinds= in place cannot leave a stale query in use; the engine's per-(language, source) compile cache absorbs the cost.
-- =object_region(…, inner)= degrades from the body's children span to the body and then to the whole node; both bundled grammars expose a =body= field on their function kinds.
-- Injections did not land here and remain deferred (§10).
-
-* 8. Indentation (TS-5)
-TS-5 gives the tree its third consumer: computing what a line's leading whitespace /should/ be. The original TS-5 line item also named language modes (detection and attach); that half needs the Phase 3 hook layer and stays deferred (§10), so attachment remains explicit via =set-language=.
-
-** 8.1 Decisions
-- IN-1 :: Indent /computation/ is Lua policy over the TS-2 bulk-query path. The only engine addition is bundled indent query sources: =indents_query(lang)= in the registry, =iota.syntax.indents_query(lang)= in Lua, mirroring =highlights_query=.
-
-  /Rationale:/ Indent vocabulary, width, and unit are per-language, user-overridable data, handled as =capture_groups= and =objects= are. The computation itself is one point-ranged query per line (the captures are the anchor's ancestor chain, O(depth)), and nothing runs on a per-keystroke Rust path, so there is no engine cache to build.
-
-- IN-2 :: Capture vocabulary, v1: =@indent.begin= (this node opens an indented region), =@indent.branch= (a line /starting/ with this token sits one level shallower: closing delimiters, =else=, =elseif=, =end=, =until=), =@indent.ignore= (no opinion inside this node: strings). The names follow nvim-treesitter; =@indent.dedent= / =@indent.align= / =@indent.auto= / =@indent.zero= are deferred until a grammar needs them.
-
-  /Rationale:/ This is the smallest set that indents both bundled languages correctly, including =} else {= lines, match arms, closure bodies, and Lua's keyword-delimited blocks. =@indent.ignore= exists because auto-indent inside a string /changes the string's contents/, so the only correct behavior is to leave it alone.
-
-- IN-3 :: The algorithm counts, it does not simulate: =level(line)= = the number of *distinct start lines* among =@indent.begin= nodes that contain the line's /anchor/ (first non-blank byte; end of content when blank) and start on an earlier line, minus one when an =@indent.branch= token starts exactly at the anchor. An =@indent.ignore= node spanning the anchor from an earlier line yields =nil=: leave the line alone.
-
-  /Rationale:/ Counting containment against the current tree makes every line's indent independent of its neighbors' (possibly wrong) whitespace, so reindenting one line never requires fixing the line above first. Collapsing begins per start line indents `foo(
-
-- IN-4 :: Indents queries are hand-written and bundled in the crate
-  (=crates/iota-treesitter/queries/<lang>/indents.scm=, =include_str!=): the
-  grammar crates ship highlights queries but no indents queries.
-
-  /Rationale:/ Going through the registry keeps grammar/query drift a build-time failure, as with the other bundled queries (§10); crate tests compile both against their pinned grammars and pin known capture offsets.
-
-- IN-5 :: Indent /material/ is policy data: =iota.syntax.indent_units[lang]=, default four spaces. Reindenting replaces the whole leading whitespace run with =unit:rep(level)=, with no tab-width arithmetic and no preservation of mixed tabs/spaces.
-
-  /Rationale:/ The settings hierarchy that should hold this (DESIGN §2, =indent_width=) has no engine yet. A flat policy table is overridden the same way =theme= is, and moving it under settings later moves data without changing the API. Whole-run replacement makes the result deterministic regardless of what was there.
-
-- IN-6 :: Neutral commands: =indent-line= (reindent every cursor's line) and =newline-and-indent= (insert =\n=, then reindent each resulting line); the base =<cr>= binding routes through the latter, degrading to a plain newline whenever anything in the chain is =nil= (no language, no indents query, no opinion). Mark bias takes care of caret placement: cursors carry =Bias::After=, so inserting the indent at line start pushes a line-start caret to first non-blank, with no explicit cursor adjustment.
-
-  /Rationale:/ Auto-indent on =<cr>= is paradigm-neutral (vim, emacs, and
-  every GUI editor do it); packages get the same behavior from the same
-  helpers. Reindenting /after/ the newline lands (rather than computing indent
-  into the inserted text) means the branch rule sees the token actually at
-  line start: =<cr>= between ={= and =}= leaves the =}= line correctly
-  dedented.
+** Invalidation
+Edit damage alone is not enough, because typing =/*= on one line recolors the lines below it. The lines to redraw are the union of the edit damage, the lines whose structure changed in the root tree or in an injected region, and, after an attach or detach, the whole viewport.
 
-- IN-7 :: Unbalanced trees, the case that arises while typing, get two recoveries. (a) Both queries capture =(ERROR) @indent.begin=: an unclosed construct parses as one flat =ERROR= node (no =block= exists to count), and the =ERROR= spanning the anchor from an earlier line contributes the one level that makes statements typed inside it indent. (b) A /blank/ line whose anchor no capture reaches (the fresh line =<cr>= just opened, where the =ERROR= ends at the last token, before the anchor) re-counts at the last content byte of the nearest non-blank line above, under the same begin/branch/ignore rules.
+Changed ranges accumulate until a render takes them, since any consumer may have parsed in the meantime. Past 256 ranges they collapse to "everything changed", and a range of more than 256 lines invalidates from its first line to the end of the buffer. The renderer merges these lines into the buffer damage, or clients would keep stale colors on lines nobody edited.
 
-  /Rationale:/ The most important auto-indent case is =<cr>= right after an unclosed ={=, and pure containment counting yields 0 there, because tree-sitter's recovery gives the fresh line no containing node at all. Probing where the previous line /ends/ is the structural version of vim's =autoindent=-plus-opener heuristic: an opener's begin-node starts on that earlier line (+1), a bare closer branch-dedents, a string still ignores. Neither recovery has any effect in balanced files, where =ERROR= doesn't exist and the primary count returns captures.
+A finished background parse, an attach or a detach restyles lines without moving the buffer version. ~highlight::epoch~ counts these, and a window whose last render has another epoch gets a full snapshot.
 
-** 8.2 Lua surface
-- =iota.syntax.indents_query(lang)= → bundled indents query source, =nil=
-  when the language is unknown or ships none (feature-testable).
-- =iota.syntax.indent_units[lang]= — policy table, one indent level's text;
-  =iota.syntax.indent_unit(lang)= resolves with the four-space default.
-- =iota.syntax.indent_at(buf, line)= → indent level (integer ≥ 0), or =nil=
-  when the engine has no opinion (no language, no query, or the anchor sits
-  inside =@indent.ignore=).
-- =iota.syntax.reindent_line(buf, line)= → rewrites the line's leading
-  whitespace to =indent_unit(lang):rep(level)=; returns whether it edited.
-  Line numbers are stable under reindentation (no newlines are added or
-  removed), so multi-cursor reindent is "dedupe lines, reindent each" in
-  any order.
-- Commands: =indent-line=, =newline-and-indent=, and =describe-indent= (status-line report of the caret line's computed level, the indent layer's counterpart to =describe-node= / =describe-captures=).
+Spans are cached per buffer line and stamped with the buffer version; on a version mismatch a line is drawn in the default style. Only lines a render has visited are computed.
 
-** 8.3 As-built notes (TS-5, landed 2026-07-06)
-- IN-7 was added mid-slice: the first live smoke showed the main typing flow (=<cr>= after an unclosed ={=) not indenting, because tree-sitter-rust recovers =fn main() {= as a flat =(ERROR)= with no =block=, and the ERROR ends before the fresh line's anchor. =(ERROR) @indent.begin= plus the blank-line probe (both verified against real recovery spans) fixed the typing flow without touching the balanced-tree algorithm.
-- =indent_at= runs at most two point-ranged queries per line (primary
-  anchor, then the blank-line probe); each returns only the ancestor chain
-  plus the token at the probe, so reindenting a whole buffer is O(lines ×
-  depth) captures.
-- Caret placement needed no code: cursor marks carry =Bias::After=, so
-  deleting =[line_start, first_content)= leaves a line-start caret in place
-  and inserting the replacement indent at the same offset pushes it to
-  first non-blank.
-- The vim package's insert-state =<cr>= wrapper calls the base binding as a
-  function, so the base =<cr>= stays a function wrapping
-  =iota.syntax.newline_and_indent= rather than a =run = "command"= string.
-  Dot-repeat records the plain ="\n"=; a replayed insert session re-inserts
-  the literal text without recomputing indentation (v1 fidelity gap).
-- =iota.syntax.indent_units= defaults: rust four spaces (rustfmt), lua two (this repo's own runtime files), both user-overridable like =theme=.
-
-Known v1 limits, accepted: continuation indent (chained method calls, multi-line binary expressions, non-block match arms) is not modeled, so such lines get their enclosing block's level; =@indent.ignore= covers strings only, so block-comment interiors reindent to the enclosing block level; inside unbalanced code the =ERROR= recovery (IN-7) contributes a single level, not the true nesting depth. The depth corrects itself once the construct closes, as with TS-3's highlight gap.
-
-* 9. Slice plan
-- *TS-1* ✓ :: =SyntaxEdit= log on the mutation path + =chunk_at_byte=; =iota-
-  treesitter= crate (registry: rust, lua; =Syntax=: attach/sync/node_at);
-  =SyntaxStore= + buffer Lua surface; core introspection commands; debug-
-  client =:cmd=.
-
-  /Verification:/ Incremental-vs-fresh equivalence under random edit batches
-  (property test); point-arithmetic unit tests (multi-line, multibyte);
-  undo/redo tree consistency; overflow → reparse; Lua-level node_at
-  integration tests; live =describe-node= smoke.
+** Painting
+Captures are painted in start-byte order and the later paint wins, so a node's children cover the node. The capture =@none= clears whatever is under it. Injected layers paint after the root. All of a line's paints are merged in one sweep over their boundaries (~paint_all~), O(n log n) however many there are. Diagnostics, search overlays, decorations and the selection are painted over the syntax colors by the same function.
 
-- *TS-2* ✓ :: Query compilation/execution; bulk captures to Lua; capture-name
-  → group mapping table (policy in Lua).
+Syntax highlighting stops 32 KiB into a line (=STYLED_LINE_MAX=), and the rest is drawn in the default style. A whole line is resent whenever anything on it changes, so its styled runs cost query, encoding, decoding and drawing time on every keystroke. Only generated or minified text has such lines. Other paint is not cut off.
 
-  /Verification:/ Highlights query over both grammars; capture offsets
-  verified against known sources; text-predicate filtering; failed compile
-  keeps syntax state; live =describe-captures= smoke.
+** Styles
+Grammars disagree on capture names (=function.method= in one, =method.call= in another), so the mapping to colors is data in Lua:
 
-- *TS-3* ✓ :: Per-line span tables versioned by buffer version; damage-driven
-  recompute; protocol styled-span extension; debug client ANSI render.
+- ~iota.syntax.capture_groups~ maps capture names to highlight groups.
+- ~iota.syntax.group_for(capture)~ tries the exact name, then drops trailing =.segment= parts, and returns =nil= when nothing matches.
+- ~iota.syntax.theme~ maps groups to style specs.
+- ~iota.syntax.styles_for(captures)~ resolves a list of capture names to specs, leaving out those with no group or theme entry.
+- ~iota.syntax.style_for_group(group)~ returns one spec by group name, or =nil=.
 
-  /Verification:/ Span table matches damage; golden-message additions; visible
-  highlighting.
+A spec has any of =fg=, =bg= and =underline_color= (="#rrggbb"=), =bold=, =italic=, =strikethrough=, =dim= and =reverse= (booleans), and =underline=, which is =true= or one of ="line"=, ="curl"=, ="dotted"=, ="dashed"= and ="double"=. =reverse= swaps foreground and background, and =dim= draws the text halfway to its background. A malformed color or unknown underline kind raises. Users and packages override entries by assigning into the tables. The same theme holds the groups for search matches, the selection, diagnostics, diff marks, completion and panels, which are looked up by name.
 
-- *TS-4* ✓ :: Retained node handles (epoch+version-checked, §7); neutral
-  structural-object toolbox; vim =]f=/=[f= motions + =af=/=if= text objects.
+The engine calls ~styles_for~ once when a language is attached, with all the names in its highlights query, and once for each injected language the first time it appears. It parses and interns the styles, so no render crosses into Lua to color a capture. A change to syntax colors therefore takes effect at the next attach. A capture with no style is drawn in the default style, as is everything when core Lua is not loaded.
 
-  /Verification:/ E_STALE on stale/detached/re-attached handle use;
-  motion/text-object integration tests through the key pipeline; live =]f= +
-  =dif= smoke.
+Spans carry style ids and never colors. Id 0 is the client's default. Interned ids start at 1, and each connection is sent the entries it has not seen in a =StyleTableUpdate= before the first message that uses them. The debug client prints non-default styles as truecolor SGR sequences and leaves other text bare.
 
-- *TS-5* ✓ :: Indent engine (§8): bundled indents queries; Lua
-  =indent_at=/=reindent_line=; =indent-line= / =newline-and-indent= /
-  =describe-indent=; base =<cr>= auto-indent.
+** Cost
+On a 200 KiB rust file in a release build, the incremental reparse after a keystroke takes about 0.4 ms and the highlight queries about 30 µs; restyling a whole 40-line viewport takes about 0.3 ms. The queries are cheap enough to run during the render, where moving them to another thread would add a second render per keystroke. A 200 KiB markdown file with code fences takes about 2 ms per keystroke to parse, most of it in the markdown block grammar, whose reparse grows with the size of the file.
 
-  /Verification:/ Indent tests per language through the key pipeline; =<cr>=
-  auto-indent + no-language fallback; unbalanced-tree typing flow; live smoke.
+The table gives worst-case inputs in a release build, in milliseconds. "Key" is the edit, its render and the wire encoding, all on the main thread. "Current" is the time from the key until the tree matched the text. The ignored test ~measure_highlight_worst~ in =crates/iota-server/lib.rs= produces these numbers.
 
-- *TS-6* :: Grammar growth: markdown (block), toml, json. Registry + highlights + capture-map/theme coverage; the grammarless markdown mode gains its grammar; toml/json language modes.
+| Input                                  | Key | Current |
+|----------------------------------------+-----+---------|
+| one-line JSON, 100 KiB: typing a digit | 7.5 |     7.5 |
+| one-line JSON, 1 MiB: opening          | 2.2 |     227 |
+| one-line JSON, 1 MiB: typing a digit   | 6.6 |      26 |
+| 147 KB Lua source: an unclosed ~"~     | 4.6 |      36 |
+| 300 KiB Lua table: an unclosed ~"~     | 4.1 |   6,719 |
+| 10,000 search matches on one line      | 1.6 |       - |
 
-  /Verification:/ Registry/query-compile tests iterate every bundled language;
-  per-grammar capture→group smoke; detection tests; live smoke on this repo's
-  own =Cargo.toml=/=README.org=.
+* Injections
+A tree can inject other languages into parts of its text. Markdown does this for fenced code (in the fence's language), for paragraph interiors (=markdown_inline=) and for =+++= front matter (TOML). The root grammar's injections query says where, in the usual tree-sitter vocabulary: the language is the =injection.language= property, or the lowercased text of the =@injection.language= capture (a fence's info string), and the content is =@injection.content=. A language with no grammar is skipped without an error, and its region keeps the root tree's styling, which for the inside of a fence is the default style.
 
-- *TS-7* :: Injections (§11): the layer forest inside =Syntax=: injection-query discovery, =set_included_ranges= layers, sync fan-out, per-layer style resolution, =line_spans= merge; markdown inline grammar + fenced code + toml front-matter.
+Only =markdown= and =markdown_inline= have injections queries, which is what bounds the depth. Regions in those two languages are searched again, so a markdown fence inside a markdown file gets its own fences and inline markup.
 
-  /Verification:/ Fence/emphasis/front-matter span tests at exact offsets;
-  edit-driven range updates; unknown-language degradation; layer-version
-  property under random edits; the §6.5 harness re-measured on markdown; live
-  smoke on a fenced README.
+=Syntax= holds one layer per injected language, and a layer holds one region per injected range, each with a small tree parsed for that range alone (~set_included_ranges~). Offsets are buffer offsets. A tree per region is required: one tree over all of a language's ranges reparses the whole document on every keystroke, because tree-sitter cannot reuse a tree whose included ranges have moved. One region parses in tens of microseconds.
 
-** 9.1 TS-6 design: grammar growth (2026-07-10)
-- TS6-1 :: Grammars added: *markdown* (=tree-sitter-md= 0.5, *block grammar only*), *toml* (=tree-sitter-toml-ng= 0.7), *json* (=tree-sitter-json= 0.24). Python and others wait until there is demand.
+After an edit the work is proportional to the change and not to the document:
 
-  /Rationale:/ The choice follows dogfooding: this repo is .rs/.lua/.md/.toml. =tree-sitter-md= splits block/inline by design. The inline grammar /is/ an injection layer and waits for TS-7, so markdown highlights headings, fences, lists, and block structure now, and code-fence interiors get highlighting when injections land. json is a near-trivial grammar that exercises the registry's smallest case. All three resolve against tree-sitter 0.25 (verified by dry-run).
+- A batch of edits is first composed into a =Splice= of disjoint, ascending stretches, each with its position before and after the whole batch. Each logged edit is expressed in the text the previous one left, so offsets from before the batch cannot be compared with them directly. Regions, windows and changed ranges are all carried across the splice.
+- A region remembers its extent, the text its injection match depends on. For a fence that includes the info string, so renaming the language drops the old layer although the content did not change.
+- Only windows are examined: the edited text and the root tree's changed ranges, widened until no region is cut by an edge, and widened again to take in anything found there that reaches further. Inside a window, the query decides. A region it does not find is removed, one it finds unchanged keeps its tree, and the rest are parsed. Regions outside are only moved.
+- The new set of regions replaces the old one only after every parse has succeeded, so an interrupted pass changes nothing.
 
-- TS6-2 :: The registry stays a match statement (5 entries).
+An attach and a parse after a log overflow search the whole tree. Layers are parsed wherever the root is, so a background parse brings them with it and a render's budget covers both.
 
-  /Rationale:/ A table or macro becomes worthwhile at around ten languages; revisit then, with dynamic loading (§10).
+Highlighting is the only consumer of layers. Node queries, handles, ~syntax_captures~, motions, text objects and indentation read the root tree.
 
-- TS6-3 :: Capture coverage is curated per grammar: each bundled highlights query's actual capture names are enumerated (a test does this, so coverage is checked rather than guessed), and =runtime/core/syntax.lua='s =capture_groups= + =theme= gain the missing groups (markdown's =markup.*=/=punctuation.special= vocabulary in particular). =group_for='s dotted-segment fallback remains the safety net; an unthemed capture still degrades to default styling and never errors (TS-3 rule).
+* Structural objects
+Node kinds are grammar vocabulary, so the mapping from an object such as "function" to kinds is a table:
 
-  /Rationale:/ The two shipped grammars already exposed vocabulary drift (upstream vs nvim naming); three more grammars triple it. Enumerating and covering the names is better than finding gaps one unstyled token at a time.
+#+begin_src lua
+iota.syntax.objects = {
+  rust = {
+    ["function"] = { kinds = { function_item = true }, body = "body" },
+  },
+  lua = {
+    ["function"] = {
+      kinds = { function_declaration = true, function_definition = true },
+      body = "body",
+    },
+  },
+}
+#+end_src
 
-- TS6-4 :: The E-3 *markdown mode gains its grammar*: enter/exit become =set_language("markdown")=/=(nil)= like every =language_mode=, and its settings + =<tab>= keybinding payload stay, so it remains the bundled example of a multi-feature mode. =toml=/=json= become plain =language_mode= entries (=.toml=; =.json=).
+=body= names the grammar field that an inner region selects. Configurations add languages and objects by assigning into the table. The helpers work for any package:
 
-  /Rationale:/ The mode was written grammarless because no grammar existed ("markdown waits"), and that wait now ends. Keeping its extra payload preserves the framework demonstration the E-slices built it for.
+- ~iota.syntax.object_at(buf, at, name)~ :: The handle of the innermost such object around =at=, or =nil=.
+- ~iota.syntax.next_object(buf, from, name)~ :: The start of the first such object after =from=, or =nil=.
+- ~iota.syntax.prev_object(buf, from, name)~ :: The start of the nearest such object before =from=, or =nil=.
+- ~iota.syntax.object_region(buf, at, name, inner)~ :: The object's region as ~{ from, to }~. With =inner= it is the span of the body's named children, falling back to the body and then to the whole object.
 
-- TS6-5 :: No indents queries for the new three (the =Option= registry already models that); markdown/json indentation goes through the no-language fallback.
+~object_at~ climbs ancestors with handles. The next and previous searches build a query from the kinds (=[(kind_a) (kind_b)] @object=) and run it in one call. The query string is rebuilt each time with the kinds sorted, so changing a =kinds= table takes effect and the compile cache still works.
 
-  /Rationale:/ Indents queries are hand-written (IN-4) and none of these languages has block-indent conventions worth the authoring cost today; a toml/json =indents.scm= is a welcome follow-up if editing them ever becomes annoying.
-
-*As-built (TS-6, 2026-07-10).* Landed as designed. The curation facts are recorded so a grammar upgrade has a baseline:
+The vim package binds =]f= and =[f= to the next and previous function start, and =af= and =if= to the function and its body. With no language attached the motions do not move, and outside any function the text objects are empty.
 
-- Registry symbols: =tree_sitter_md::LANGUAGE= + =HIGHLIGHT_QUERY_BLOCK= (note the crate's non-standard singular-=HIGHLIGHT= =_BLOCK= name; the inline grammar and its query stay unused until TS-7); =tree_sitter_toml_ng=/=tree_sitter_json= follow the usual =LANGUAGE=/=HIGHLIGHTS_QUERY= shape.
-- Enumerated captures (pinned by the coverage-guard test so a crate upgrade that renames captures makes it fail): markdown-block =text.title/.literal/.uri/.reference=, =punctuation.special/.delimiter=, =string.escape=, =none=; toml =type property string boolean comment number string.special operator punctuation.*=; json =string.special.key string number constant.builtin escape comment=.
-- New groups + theme: =heading= (bold red), =link= (cyan underline), =raw= (green); =string.special.key → property= intentionally overrides the dotted fallback so JSON keys look distinct from string values. Markdown's =@none= (fence interiors) is left unmapped on purpose: it is TS-7's injection surface.
-- Footprint: ~1 MB aggregate debug-rlib growth, dominated by markdown;
-  json near-trivial as intended.
-- Live smoke over the async read path (AL2-4): this repo's =Cargo.toml= renders 21 styled lines via detection → mode → toml grammar; =README.org= activates the markdown mode and paints =# iota= as a bold heading with the marker in punctuation gray.
+* Indentation
+Indentation is computed in Lua from an indents query. The queries for =rust= and =lua= are written by hand (=crates/iota-treesitter/queries/<lang>/indents.scm=), since the grammar crates ship none. They use three captures:
 
-* 10. Open decisions / deferred
-- *Language modes / detection* (extension → language, automatic attach):
-  needs the Phase 3 hook layer; until then attachment stays explicit via
-  =set-language=. This is the deferred half of the original TS-5 line item.
-  /(Landed via the E-slices: the mode framework (=runtime/core/mode.lua=)
-  detects by extension/shebang on =buffer-open= and the bundled language
-  modes attach grammars — see =docs/hooks-modes-settings.org=.)/
-- *Injections* (markdown → code fences, etc.): tree-sitter's injection
-  queries imply multiple trees per buffer. Deferred to TS-5+; the
-  =Syntax=-per-buffer model generalizes to a small forest keyed by injection
-  range without changing the buffer-side seam. /(Next up as TS-7 once TS-6
-  ships the markdown grammar whose block/inline split is built for it.)/
-- *Parse cancellation/budget*: irrelevant while sync is synchronous;
-  becomes the progress-callback + cancellation-token pattern (CLAUDE.md
-  handoff rules) when parsing moves to the background domain. /(Landed 2026-12-30, §4 and §6.6.)/
-- *Structural commands in a slow buffer* wait for the whole parse (§4), including the automatic indent on =<cr>=. A budget there needs an answer for what the command does without a tree.
-- *Grammar versioning*: compiled-in grammars pin their versions in
-  =Cargo.lock=; a mismatch between grammar and bundled queries is a build
-  error, not a runtime condition. Revisit with dynamic loading.
-- *=describe-node= output shape* is meant for debugging and is not a stability surface.
+- =@indent.begin= :: This node opens an indented region.
+- =@indent.branch= :: A line that starts with this token sits one level shallower: a closing delimiter, =else=, =elseif=, =end=, =until=.
+- =@indent.ignore= :: Leave lines inside this node alone. It is used for strings, where changing the whitespace would change the string's contents.
 
-* 11. Injections (TS-7)
-Multiple trees per buffer, realized as the "small forest keyed by injection range" that §10 described. The forest is kept *inside* =Syntax=, so the buffer-side seam (=SyntaxStore: BufferId → Syntax=, =sync(buffer)=, =take_changed_lines=) does not change shape. The driver is markdown: fenced code blocks in the fence's language, the =markdown_inline= grammar over paragraph interiors (tree-sitter-md splits block/inline for exactly this), and toml front-matter (=plus_metadata=) using TS-6's grammar.
+** The level of a line
+A line's anchor is its first non-blank byte, or the end of its content when blank. The level is the number of distinct lines on which an =@indent.begin= node containing the anchor starts, counting only earlier lines, minus one when an =@indent.branch= token starts exactly at the anchor, and never below zero. If an =@indent.ignore= node that started on an earlier line contains the anchor, there is no level. A line takes at most two queries, each over a single byte.
 
-** 11.1 Decisions
-- TS7-1 :: *Layers are kept inside =Syntax=*: =layers: Vec<Layer>= where a =Layer= is ={ language, parser, tree, ranges }=. There is one layer per injected *language*, and all its regions share one tree via =Parser::set_included_ranges= (buffer-global offsets). The root tree is unchanged.
+Counting what contains the anchor makes each line's indent independent of its neighbors' whitespace, so a line can be reindented without fixing the lines above first. Counting start lines rather than nodes makes =foo(|| {= indent once although it opens two nodes. The branch rule applies only at the start of a line, so =});= dedents and a closer in the middle of a line does not.
 
-  /Rationale:/ One layer per language is the standard arrangement (all rust fences share a tree); layer count stays O(distinct languages), not O(fences). Keeping the forest inside =Syntax= keeps the §10 seam: consumers still see one handle.
+Code being typed is often unbalanced, which needs two more rules:
 
-- TS7-2 :: *Discovery is the root grammar's injections query, engine-side.* After a root reparse, the query runs over the whole root tree; per match the language resolves from the static =#set! injection.language= value or the =@injection.language= node's text (fence info strings), lowercased, against the registry. *An unknown language means the region is skipped silently* (```brainfuck stays unstyled; html/yaml/latex injections are ignored until such grammars exist).
+- Both queries capture =(ERROR)= as =@indent.begin=. An unclosed construct parses as one flat =ERROR= node with no block inside to count.
+- A blank line that no capture reaches is counted again at the last content byte of the nearest non-blank line above. This is the line =<cr>= has just opened under an unclosed bracket, which tree-sitter's error recovery ends before.
 
-  /Rationale:/ The query vocabulary is tree-sitter's own; resolving info strings dynamically is what makes fences work. Skipping what the registry lacks follows the same degradation rule as unmapped captures (TS-3): absence of support is never an error. A Lua policy hook over which injections activate is future work, outside v1.
+** Rewriting a line
+~iota.syntax.indent_at(buf, line)~ returns the level, or =nil= when there is no language, no indents query or the line is inside an ignored node. ~iota.syntax.reindent_line(buf, line)~ replaces the whole leading run of spaces and tabs with the indent unit repeated that many times, and returns whether it edited. Cursor marks have after bias, so a caret at the start of the line moves to the first non-blank with no extra code.
 
-- TS7-3 :: *The registry bounds the depth*: layers spawn only from languages with a registered injections query, and v1 registers them for =markdown= (block) and =markdown_inline= only. The effective forest is root → {fence languages, inline} → (nothing: rust/lua/toml/json have no injections query).
+~iota.syntax.newline_and_indent(ctx)~ inserts a newline and then reindents each cursor's line, once per line. Reindenting after the insert lets the branch rule see the token that is really at the start of the line, so =<cr>= between ={= and =}= leaves the =}= line dedented. Where there is no level it is a plain newline, so the base =<cr>= binding uses it. That binding's =run= has to stay a function, because the vim package calls it from its own insert-state =<cr>=.
 
-  /Rationale:/ There is no artificial depth counter to maintain, because the registry sets the bound. When rust doc-comment injections are wanted someday, registering rust's query /is/ the opt-in, and this decision gets revisited with an explicit cap.
+** The indent unit
+~iota.syntax.indent_unit(buf)~ is a tab when =indent.use_tabs= is set, else =indent_width= spaces when that is set at any scope, else ~iota.syntax.indent_units[lang]~ (four spaces for rust, two for lua), else four spaces. ~iota.syntax.describe_unit(buf)~ renders it as "4 spaces" or "tab (8 columns)".
 
-- TS7-4 :: *Sync fan-out*: the root drains the edit log once and keeps the batch. If the root reparsed, injections are re-discovered. Per language, a vanished layer is dropped, a new one is created (fresh parse over its ranges), and a surviving one has the kept edit batch spliced into its old tree, gets =set_included_ranges(new_ranges)=, and is reparsed with the old tree as seed. This is the approach nvim has proven; if it misbehaves for some grammar the fallback is a fresh parse, since layers are bounded by injected content rather than buffer size. A reparsed layer adds its whole range set to the changed-lines accumulator (this over-invalidates, but fences are small).
+| Setting           | Type    | Default | Meaning                                           |
+|-------------------+---------+---------+---------------------------------------------------|
+| =indent_width=    | integer | none    | Spaces per level; overrides the language default. |
+| =indent.use_tabs= | boolean | =false= | One tab per level instead of spaces.              |
+| =tab_width=       | integer | 8       | Columns a tab in this buffer is written for.      |
 
-  /Rationale:/ Edits are buffer-global =InputEdit=s, valid against every
-  layer's tree since included ranges are buffer offsets. Draining once and
-  reusing the batch keeps the single-consumer edit log intact.
+All are buffer-scoped. =tab_width= records what the file's author assumes, and =describe-indent= shows it for a buffer that indents with tabs. How wide a tab is drawn is the client's =--tab-width=, and settings do not reach the client, so the two can differ.
 
-- TS7-5 :: *Style resolution stays cold-path Lua, now lazy per language*: the
-  buffer's =Highlighter= grows per-layer-language style maps, resolved through
-  the existing =iota.syntax.styles_for= policy the first time a layer language
-  appears in =refresh= (where =&Lua= is in hand). Layer queries compile
-  through the existing =QueryCache=.
+In the vim package, ~=~ reindents with the same computation, =o= and =O= use the computed level or copy the neighboring line's whitespace when there is none, and =>= and =<= shift by the indent unit. The emacs package binds =<tab>= to =indent-line= and =C-j= to =newline-and-indent=.
 
-  /Rationale:/ The engine cannot call Lua from =sync= (iota-treesitter is Lua-
-  free); =refresh= is the established seam where policy crossings happen.
-  Lazy-per-language keeps attach cost flat for buffers that never inject.
+* Commands
+| Command              | Effect                                                                                 |
+|----------------------+----------------------------------------------------------------------------------------|
+| =set-language=       | Attach the named grammar. It prompts for a missing name, and an empty answer detaches. |
+| =indent-line=        | Reindent every cursor's line.                                                          |
+| =newline-and-indent= | Insert a newline and reindent.                                                         |
+| =describe-node=      | Show the kinds of the nodes around the caret, innermost first.                         |
+| =describe-captures=  | Show the highlight captures at the caret with their groups.                            |
+| =describe-indent=    | Show the computed level of the caret's line and the indent unit.                       |
 
-- TS7-6 :: *=line_spans= merges layers after the root*, per line: root captures first, then each layer whose ranges intersect the line, in discovery order. HL-6's later-paint-wins rule makes layer spans override the root's =@none= fence interiors with no new paint machinery.
+The output of =describe-node= and =describe-captures= is for debugging and may change.
 
-  /Rationale:/ The merge rule already existed; injections only give it more spans, in the right order.
+* Limits
+- Grammars are compiled in. There is no loading of grammars at run time.
+- =set-language= does not complete grammar names.
+- A fence's info string must be a grammar name. Aliases such as =rs= are not recognized.
+- In markdown, HTML and YAML front matter (=---=) have no highlighting, because there is no grammar for them.
+- Inside a code fence, navigation, text objects and indentation see markdown structure and not the fence's language.
+- Commands that use structure, including the indenting newline, wait for a slow parse to finish.
+- An injected region with a syntax error that has moved can be highlighted differently from a fresh parse of the same text, because error recovery inside an included range depends on the range's offset.
+- Indentation does not model continuation lines (chained method calls, multi-line binary expressions, match arms without blocks): they get the enclosing block's level. Block comment interiors are indented to the enclosing block's level. In unbalanced code the =ERROR= node adds one level, not the true nesting depth, until the construct is closed.
+- In the vim package, repeating an insert with =.= inserts the typed text as it was, so a newline in it is not reindented.
 
-- TS7-7 :: *v1 non-goals*: structural navigation / text objects / indentation read the root tree only; layers always parse inline during sync (bounded by injected content; a background-parsed root's install catch-up spawns its layers synchronously, which is noted for re-measurement); the inline grammar is registry-internal (=markdown_inline= has no extension and no mode, and =set-language= can reach it but to no purpose).
-
-  /Rationale:/ Extending navigation into layers takes design work and has a useful payoff (fence-aware text objects), so it deserves its own slice once highlighting has proven the forest.
-
-  /Amended 2026-12-30:/ layers parse wherever the root does. A background attach or reparse brings its layers with it, and a render's budget covers both.
-
-** 11.2 Tests
-Fence e2e (a ```rust fence's =fn= renders the keyword style at exact
-offsets); inline emphasis through the =markdown_inline= layer; toml
-front-matter keys styled via =plus_metadata= → toml; unknown fence
-language stays unstyled with no error; typing inside a fence updates its
-spans (and only its lines invalidate); adding/deleting a fence
-creates/removes coverage; a random-edit property run keeps every layer's
-tree consistent with the buffer (spans never reference out-of-range
-bytes); the §6.5 harness re-measured on a fence-heavy markdown buffer
-(the per-line query work now multiplies by intersecting layers); live
-smoke: this repo's README with a fenced example, fence interior painted.
-
-** 11.3 As-built (TS-7, 2026-07-10)
-Landed, after the §6.5 harness showed within the slice that the design's performance model was wrong by two orders of magnitude. The sequence is recorded here:
-
-- *First implementation (faithful to TS7-1/2/4)*: one tree per injected language over =set_included_ranges=, whole-tree discovery per reparse. Every span test passed, but the harness measured *144 ms per keystroke* on 200 KiB of fenced markdown. The breakdown: the =markdown_inline= layer's seeded reparse over its 1384 included ranges cost 116 ms, whole-tree discovery 24 ms. An experiment settled it: a /pure-shift/ reparse (correctly spliced seed tree, arithmetically shifted ranges, content untouched) cost the same ~103 ms. *Tree-sitter's incremental reuse fails entirely for multi-range single-tree layers*, so keeping one tree per language is intrinsically O(document) per keystroke. A fresh parse of one region measures 29 µs.
-- *TS7-1 amended: per-region trees*. A =Layer= now holds =regions: Vec<Region>= (one small unseeded tree per injected region; a region parses in 29 µs, and seeds can't survive membership changes anyway). The public surface is unchanged (=ranges()= mirrors, =captures= merges per intersecting region in start-byte order).
-- *TS7-2 amended: discovery scoped to the changed window* on the keystroke path (=QueryCursor::set_byte_range= over root changed_ranges ∪ edit spans); whole-tree discovery only at attach/overflow/catch-up.
-- *TS7-4 amended: incremental region maintenance*. Edit-touched regions are dropped and rebuilt from in-window discovery; untouched regions get =Tree::edit= splices plus pure-arithmetic range shifting (no rope queries, which alone cost 800 µs/keystroke). The tests forced some guards: window-discovered ranges supersede overlapping stale kept regions (an out-of-window edit can reshape a fence's extent), boundary duplicates are deduplicated, and untouched in-window regions that are not re-found are retained (so live text is never unstyled). A =#[cfg(test)]= reparse counter pins this behavior: a prose edit reparses zero fence regions.
-- *Result*: reconcile is *326 µs* (under the plain-rust sync p50). The fenced-markdown keystroke sync p50 is *~2 ms*, of which ~1.3 ms is the *root markdown block grammar's own incremental reparse*. That cost arrived with TS-6's grammar and exists without any injections. It is a property of tree-sitter-md's external scanner and scales linearly (≈0.3 ms at a realistic 30 KiB doc, which is in budget; the 200 KiB stress case exceeds it ~2×). If large-markdown editing ever matters, the remedy is the §6.5 deferred-=changed_ranges= contingency. The injections machinery is no longer the part whose cost grows.
-- =@none= gained nvim-style clear-paint semantics (a necessary render fix:
-  the block grammar double-captures fences as =@text.literal= + =@none=,
-  so without clearing, the outer literal leaked onto fence interiors and
-  unknown-language fences rendered green instead of plain).
-- Inline-layer vocabulary curated like TS-6: =text.emphasis → emphasis= (italic), =text.strong → strong= (bold), the rest using existing groups; pinned in the coverage-guard test.
-- Live smoke: heading bold-red with italic emphasis, =raw=/strong inline styles, fence markers gray with the info string styled, and =pub fn= inside a rust fence painted in keyword purple by the fence layer. Root, inline layer, and fence layer all painted on one screen.
-- 772 workspace tests (15 new across the slice); the harness now runs both
-  sources permanently.
-
-*Region maintenance amended (2026-12-30).* Comparing each edit of a batch with each region was wrong for a batch of several edits, whose offsets are each relative to the text the previous one left, and for several batches between two syncs. A stale region then kept its old tree or lost its layer. The rules are now:
-
-- A batch is first composed into a =Splice=: disjoint, ascending stretches with their position both before and after the whole batch. Regions, unsettled windows and changed ranges are all carried across that, so everything =Syntax= holds is always expressed in the coordinates of its =version=. Regions and stretches are both sorted, so the edits × regions scan is gone too.
-- A region remembers its /extent/, the text its injection match depends on. For a fence that includes the info string, so renaming the language drops the old layer although the fence's content did not change.
-- Reconciling looks only at /windows/: edited text plus the root's changed ranges, widened until no region is cut by an edge. Inside a window discovery decides everything; a region it does not find is gone, and one it finds again unchanged keeps its tree.
-- The new forest replaces the old one only after every region has parsed, so an interrupted pass changes nothing.
-
-The random tests apply batches of one to several edits in the reverse order multiple cursors produce, with one or more batches between syncs, and compare every layer with a fresh parse after each sync. A region with a syntax error is compared by extent only: tree-sitter's error recovery inside an included range depends on the range's absolute offset, so a shifted erroneous region may be repaired differently from a fresh one.
+* Tests
+Parsing, queries, injections and node paths are tested in =crates/iota-treesitter/lib.rs=, including randomized tests that compare incremental parses with fresh ones after batches of edits. Highlighting and background jobs are tested in =highlight.rs= and =syntax_jobs.rs=, motions, text objects and indentation through the key pipeline in =crates/iota-lua/keymap.rs=, and wire shapes in =crates/iota-protocol/tests/golden.rs=. Costs are measured by the ignored tests ~measure_highlight_phases~ (=highlight.rs=) and ~measure_highlight_worst~.

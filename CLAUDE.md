@@ -1,40 +1,39 @@
 # CLAUDE.md — Iota Editor
 
-> **Document status: CANONICAL (2026-06).** This document, together with
-> `DESIGN.org` (detailed design), supersedes all earlier project documents.
-> In particular, `iota.txt` and `iota-features.txt` are **obsolete** and must not be used as sources of
-> truth; if they are present in the repository or project folder, delete them.
-> Where this document and `DESIGN.org` disagree, `DESIGN.org` wins on technical
-> detail; this document wins on scope and policy.
+This file is the orientation for coding agents: scope, goals, policies and the reasons for the main technical choices. Where it and `DESIGN.org` disagree, `DESIGN.org` wins on technical detail and this file wins on scope and policy.
+
+**The documents describe the software as it is.** Write no phases, slices, decision numbers, dates, as-built notes or plans into a tracked document or a code comment. When a change alters how something works, rewrite the passage that describes it. Plans and design work in progress stay in untracked notes.
 
 ## Document Map
 
-| Document                            | Role                                                                                                            |
-|-------------------------------------|-----------------------------------------------------------------------------------------------------------------|
-| `CLAUDE.md` (this file)             | Scope, goals, policies, decision log. **Agent-only orientation** (AC-4, 2026-07-29): humans get `ARCHITECTURE.org` + `CONTRIBUTING.org`; nothing public may point here. |
-| `DESIGN.org`                         | Detailed technical design: data model, execution pipeline, protocol, two-domain semantics, Lua API conventions. |
-| `README.org`                         | Public front door: status, differentiators, install, quick start. Positioning policy applies.                  |
-| `ARCHITECTURE.org`                   | Public architecture overview — the human-facing distillation of this file's technical content.                 |
-| `CONTRIBUTING.org`                   | Public contributor guide: build, gauntlet, lint policy, boundary rules, how changes land.                      |
-| `KNOWN-ISSUES.org`                   | Shipped known-issue list (the AC-2 dispositions).                                                              |
-| `CHANGELOG.org`                      | Per-release changes; Lua-surface breaks called out in a Breaking subsection (AC-6; unstable until BETA, reached 2026-09-28). |
-| `docs/multiple-cursor-semantics.org` | Cursors × operators × counts × registers × undo × LSP × **views × clients** + degenerate cases. Drafted 2026-06-30; prerequisite for keymap Slice C. |
-| `docs/reference-extension.md`       | Struck (AC-7, 2026-07-29): repurposed as a real post-alpha surround extension — no standalone design doc.       |
-| `docs/lua-stdlib-design.md`         | Struck (AC-7, 2026-07-29): folded into the Phase 12 Lua API reference. Conventions live in `DESIGN.org` §9.      |
-| `docs/keymap-state-mode.org`         | Design for the §8 keymap/state/mode resolution layer: data model, pipeline, dispatch integration, phased plan.  |
-| `docs/treesitter.org`                | Tree-sitter integration design: edit stream, sync model, Lua surface, slice plan (expands `DESIGN.org` §12).     |
-| `docs/async-loop.org`                | The async server loop: unified wake sources, per-segment effect attribution, background parsing (expands `DESIGN.org` §4–5). |
-| `docs/search.org`                    | Search & replace design: engine, view-scoped overlays, incremental search state, replace, project search, slice plan (expands `DESIGN.org` §14). |
-| `docs/lsp.org`                       | LSP integration design: server lifecycle, document sync, diagnostics as engine paint, request effects, workspace edits, slice plan (expands `DESIGN.org` §13). |
-| `docs/gui.org`                       | GUI client design (post-1.0 scope): feasibility findings, freeze-sensitive protocol obligations (GU-1/GU-2), rendering-stack shortlist, slice plan. Drafted 2026-08-10. |
-| `docs/completion.org`                | Completion framework design: sessions, the anchored-panel protocol addition, candidate engine, sources, both completion sites, slice plan (consumes `docs/lsp.org` §12). Drafted 2026-08-24. |
-| `docs/keybinding_packages.org`       | Phase 10 design: explainable keys (describe-key, desc, browsers), the vim package's completion, the emacs package, parity, macros and jump-list sketches, slice plan, BETA criteria. Drafted 2026-09-10. |
-| `docs/text-units.org`                | The editing unit: grapheme clusters as the default step/delete unit, the `unit` option, package policy, the TUI/GUI column-math fixture. Drafted 2026-09-28. |
-| `docs/workspaces_sessions.org`       | Phase 11 design: plural workspaces (membership, detection, keyed settings), per-root sessions in a state directory, the file watcher and reload policy, the crash-recovery journal, the workspace-edit preview, slice plan PS-1..PS-7. Drafted 2026-09-28; closed 2026-10-12 (PS-7). |
-| `docs/commands.org`                  | The command registry: declared parameters (`params`), the interactive front door, the multi-prompt reader over the command-line state, the `iota.prompt` boundary, slices MXS-1..MXS-2. Drafted 2026-09-29. |
-| `docs/documentation_and_polish.org`  | Phase 12 design (→ 1.0): the registry-derived help system, the generic panel seam and which-key, tabs and horizontal scroll (soft wrap came later, in `docs/display.org`), the manual under `docs/manual/` with generated tables and an API inventory test, measurement, the release machinery and the 1.0 bar; decisions DP-1..DP-32, slices RS-1..RS-12. Drafted 2026-10-12. |
-| `docs/display.org`                   | Display vocabulary before the 1.0 tag: styled text plus hints, the wire at (3, 0), GUI panels, buffer decorations, a place per window, soft wrap and cell grids in both clients, slices DS-1..DS-7. First of the post-1.0 feature designs (toolkit, dired, terminal, git, agents). Drafted 2026-12-30; closed 2026-12-31 (DS-7). |
-| `docs/divergences.org`               | Living tracker of code↔DESIGN divergences (D1–D8) and their resolutions.                                        |
+| Document                             | Covers                                                                                       |
+|--------------------------------------|----------------------------------------------------------------------------------------------|
+| `CLAUDE.md` (this file)              | Agent-only orientation. Humans get `ARCHITECTURE.org` and `CONTRIBUTING.org`; nothing public may point here. |
+| `DESIGN.org`                         | The technical design: data model, execution pipeline, protocol, undo, Lua API conventions. Code comments cite its section numbers, so keep them. |
+| `README.org`                         | Public front door: features, install, quick start. The positioning policy below applies.    |
+| `ARCHITECTURE.org`                   | Public architecture overview.                                                                |
+| `CONTRIBUTING.org`                   | Public contributor guide: build, checks, project rules.                                      |
+| `KNOWN-ISSUES.org`                   | The known gaps in the shipped editor. Remove an entry when it is fixed.                      |
+| `CHANGELOG.org`                      | What users notice, per release; breaks of the Lua API are in a Breaking subsection.          |
+| `docs/manual/`                       | The user manual, with tables generated from the registries.                                  |
+| `docs/async-loop.org`                | The server's event loop, effect attribution, background work, file IO, global cancel.        |
+| `docs/commands.org`                  | The command registry, declared parameters, the argument reader.                              |
+| `docs/completion.org`                | Completion sessions, the candidate engine, sources.                                          |
+| `docs/display.org`                   | What the server may ask a client to draw: hints, panels, wrapping, tabs, horizontal scroll. |
+| `docs/gui.org`                       | The experimental GUI client.                                                                 |
+| `docs/help.org`                      | The help system, which-key, the panel API.                                                   |
+| `docs/hooks-modes-settings.org`      | Hooks, modes, settings, loading the configuration.                                           |
+| `docs/keybinding_packages.org`       | Explainable keys, the vim and emacs packages, parity, macros, the jump list.                 |
+| `docs/keymap-state-mode.org`         | Keymap, state and mode resolution.                                                           |
+| `docs/lsp.org`                       | The LSP client.                                                                              |
+| `docs/multiple-cursor-semantics.org` | Cursors × operators × counts × registers × undo × LSP × views × clients.                     |
+| `docs/protocol.org`                  | Versioning, transports, multi-client sessions, connection lifecycle.                         |
+| `docs/releasing.org`                 | Generating and checking the manual, measurement and budgets, making a release.               |
+| `docs/search.org`                    | Search and replace.                                                                          |
+| `docs/text-units.org`                | Grapheme clusters as the editing unit.                                                       |
+| `docs/treesitter.org`                | Tree-sitter: parsing, highlighting, structural objects, indentation, injections.             |
+| `docs/tui.org`                       | The terminal client and windows.                                                             |
+| `docs/workspaces_sessions.org`       | Workspaces, sessions, external change, crash recovery, the edit preview.                     |
 
 ## What Is Iota?
 
@@ -45,20 +44,9 @@ reimplementation, or successor of any existing editor — it is a new editor
 with its own identity that happens to share a customization philosophy with
 Emacs.
 
-**A note on positioning.** Iota should not be pitched as an "Emacs
-successor." That framing sets an expectation the editor cannot meet for years
-— people hear "successor" and ask about org-mode, tramp, dired, gnus, magit,
-and decades of accumulated elisp. Iota is its own thing. Internal
-documentation can reference Emacs inspiration; public framing should describe
-iota on its own terms.
+**Positioning.** Iota should not be pitched as an "Emacs successor." That framing sets an expectation the editor cannot meet: people hear "successor" and ask about org-mode, tramp, dired, gnus, magit, and decades of accumulated elisp. Internal documentation can reference Emacs inspiration; public framing should describe iota on its own terms.
 
-**A note on the name.** There is an existing, dormant but moderately known
-Rust terminal editor named iota (gchp/iota, ~1.4k GitHub stars) occupying the
-same niche and namespace, and "iota" is additionally a Greek letter, a
-cryptocurrency, and an English idiom — all of which hurt searchability.
-**Resolved 2026-07-28 (AC-1): the name stays** — the collision is small and
-the name is good. Consequence: the bare `iota` name on crates.io is likely
-unavailable, which constrains any future crates.io publication (AC-5).
+**The name.** A dormant Rust terminal editor (gchp/iota) shares it, and "iota" is also a Greek letter and a cryptocurrency, which hurts searchability. The name stays regardless. The bare `iota` name on crates.io is likely unavailable.
 
 ## Project Goals
 
@@ -81,9 +69,9 @@ unavailable, which constrains any future crates.io publication (AC-5).
    about rendering or input. Clients send raw input events; the server
    interprets them through the Lua keybinding layer and responds with state
    changes. This separation is structural, not optional — even the terminal
-   UI is a client communicating over the protocol. A crude **debug client**
-   exists from Phase 1 so the protocol is continuously exercised, not
-   designed in the abstract. See "Protocol Discipline."
+   UI is a client communicating over the protocol. A line-oriented **debug
+   client** keeps the protocol continuously exercised. See "Protocol
+   Discipline."
 
 4. **Structurally aware.** Tree-sitter is a first-class citizen, not a
    bolted-on feature. The syntax tree is the primary model for understanding
@@ -101,16 +89,14 @@ unavailable, which constrains any future crates.io publication (AC-5).
    Keybindings use contextual `when` predicates and explicit fallthrough
    rather than a rigid hierarchy.
 
-## Non-Goals (Aspirational / Post-1.0)
+## Non-Goals for 1.0
 
-- GUI client (validates client/server but not needed for early adopters).
-  It ships in the 1.0 binary as *experimental* (DP-29): present, smoke-tested,
-  outside the 1.x promise; finishing it is post-1.0.
+- A finished GUI client. The one in the binary is *experimental*: present,
+  smoke-tested, outside the 1.x promise.
 - Collaborative editing / CRDTs
 - AI/LLM integration
 - Package management system
-- Transient UI framework (important enabling infrastructure, but
-  post-initial-release)
+- Transient UI framework
 - Magit-like git integration (emerges from transient + process management)
 - Remote (network) clients with latency guarantees — the protocol does not
   forbid them, but interactive latency budgets are only promised for local
@@ -137,7 +123,7 @@ unavailable, which constrains any future crates.io publication (AC-5).
 │  ┌───────────────────────────▼───────────────────────────────┐  │
 │  │                    Rust Core Services                      │  │
 │  │   Buffers (rope) · Undo · Coroutine Scheduler              │  │
-│  │   Tree-sitter · Search · Diff · LSP Client                 │  │
+│  │   Tree-sitter · Search · LSP Client                        │  │
 │  │   Process/IO · File Watching · Encoding                    │  │
 │  └───────────────────────────────────────────────────────────┘  │
 └─────────────────────────────────────────────────────────────────┘
@@ -163,26 +149,25 @@ iota/
 │   ├── iota-protocol/          # Client/server protocol definitions
 │   ├── iota-server/            # Server binary
 │   ├── iota-client/            # Shared client-side transport + state cache
-│   ├── iota-tui/               # Terminal client (Phase 5)
-│   └── iota-debug-client/      # Crude line-oriented client (Phase 1+)
+│   ├── iota-tui/               # Terminal client
+│   ├── iota-gui/               # Experimental GUI client (winit + wgpu)
+│   └── iota-debug-client/      # Line-oriented client: protocol REPL and latency bench
 ├── runtime/
 │   ├── core/                   # Core Lua libraries (always loaded)
-│   ├── base/                   # Default keybindings (minimal, sensible)
+│   ├── base/                   # Neutral keys and bundled modes
+│   ├── cua/                    # The default, modeless package
 │   ├── vim/                    # Vim keybinding package
-│   └── emacs/                  # Emacs keybinding package
-├── docs/
-│   ├── multiple-cursor-semantics.org
-│   ├── lua-stdlib-design.md
-│   ├── reference-extension.md
-│   └── protocol.org
+│   ├── emacs/                  # Emacs keybinding package
+│   └── surround/               # Surround package, the manual's worked example
+├── docs/                       # Design documents, and the user manual in manual/
+├── examples/
 └── tests/
 ```
 
 ## Protocol Discipline
 
-The client/server split is structural, not aspirational. Maintaining it
-cheaply depends on rules that must hold from the first commit, even while
-client and server live in the same process.
+The client/server split is structural. Keeping it cheap depends on rules that
+hold even when client and server run in the same process.
 
 **Rule 1: No `iota-core` type appears in any client-facing API.** Clients see
 only types defined in `iota-protocol`. If the TUI needs buffer content to
@@ -200,29 +185,19 @@ owns all state. The client still sends events and receives notifications. The
 only difference from out-of-process mode is that messages travel through an
 in-memory channel instead of a socket.
 
-**Rule 4: The protocol is exercised from Phase 1.** A deliberately crude
-debug client (line-oriented or minimal raw-mode rendering, no scrolling
-polish, no splits) connects over the in-process transport from the first
-phase. Its purpose is to force the protocol to exist and to make the editor
-*visibly usable* early. It is exempt from polish, but not from Rules 1–3.
-*(Amended 2026-07-09, G5-7: originally "throwaway code" — it is kept
-permanently as the scriptable protocol harness and latency-bench host.)*
+**Rule 4: The debug client stays.** It is line-oriented and exempt from polish,
+but not from Rules 1–3. It is kept as the scriptable protocol harness and the
+host of the latency benchmark.
 
-**Rule 5: The protocol freezes after Phase 5, not Phase 4.** The protocol
-becomes a stability contract only once the first real client (the TUI) has
-been built against it and the design has survived contact with actual
-rendering. Until the end of Phase 5, breaking protocol changes are expected
-and cheap.
+**Rule 5: The protocol is frozen.** The golden corpus pins the encoded bytes of
+every message. Additive changes bump the minor version; a breaking change bumps
+the major version and ships with a migration. See `docs/protocol.org`.
 
-If these rules are maintained during Phases 1–3, extracting the server to its
-own process in Phase 4 is swapping the transport. If they are violated,
-Phase 4 is a partial rewrite. This remains the single most expensive
-architectural mistake available in this project.
+Because of these rules, running the server in its own process only swaps the
+transport. Breaking them is the most expensive architectural mistake available
+in this project.
 
 ## Two-Domain Model: Yield Demotion
-
-The earlier rule "interactive-domain Lua must never yield" was
-unenforceable as stated. The enforced rule is:
 
 **Every command invocation runs in a fresh Lua coroutine. A command that
 completes without yielding ran in the interactive domain. A command that
@@ -278,7 +253,7 @@ Nearly all editor behavior:
 - Command registry
 - Settings hierarchy and resolution
 - Window/split management logic
-- Workspace management (when implemented)
+- Workspace management
 - Syntax highlighting policy (mapping highlight captures to groups/colors;
   query *execution* is Rust)
 - All user configuration
@@ -298,14 +273,8 @@ end
 buffer:replace_all("pattern", "replacement", { regex = true })
 ```
 
-**Query builders:**
-```lua
-local query = iota.query()
-    :regex("fn\\s+(\\w+)")
-    :in_syntax_node("function_definition")
-    :case_insensitive()
-local matches = buffer:find(query)
-```
+**Query builders:** `iota.query()` builds a search spec that `buffer:find` takes
+(`docs/search.org`).
 
 **Rust-backed cursors** for iterating over large datasets without crossing
 the boundary per element.
@@ -313,10 +282,9 @@ the boundary per element.
 ### Boundary Cost Is Real
 
 Every keystroke in an unextended iota pays: input event → Rust → Lua dispatch
-→ Lua keymap resolution → Lua command → Rust primitive. That is fine for a
-single cursor at 60fps. It may not be fine for 50 multi-cursors editing a
-large file. This is a Phase 5 profiling question, with contingencies named
-now so they exist before the problem does:
+→ Lua keymap resolution → Lua command → Rust primitive. This measures far below
+the keystroke budget (`docs/releasing.org` has the numbers), so these
+contingencies stay unbuilt unless a measurement calls for one:
 
 - **Compiled keychord tries.** Keychord-to-command resolution cached in Rust
   after first traversal.
@@ -354,9 +322,7 @@ interactive path, sharing mutable state between domains by reference.
 
 ## Key Design Decisions
 
-Decisions 1–13 carry forward from the 2026-03/04 documents; 14–17 were
-resolved in the 2026-06 review. Full rationale in the decision log below and
-`DESIGN.org`.
+The reasons are in the table at the end and in `DESIGN.org`.
 
 1. **Coroutines for async** (not callbacks, not promises). Linear code,
    natural cancellation, coherent stack traces, idiomatic Lua.
@@ -371,69 +337,41 @@ resolved in the 2026-06 review. Full rationale in the decision log below and
    `when` predicates, explicit fallthrough.
 6. **Modal primitives as first-class concepts**: states, operators, motions,
    text objects, counts, registers. Vim/emacs/kakoune styles all expressible.
-7. **Multiple cursors from day one.** The command model assumes "a list of
-   cursors, usually with one element." Semantics — including undo, edit
-   ordering, LSP policies, operator-count combinatorics, **and the
-   cursors × views × clients axis** — are specified in
-   `docs/multiple-cursor-semantics.org`, which must exist before Phase 1 code
-   that touches cursors.
+7. **Multiple cursors throughout.** The command model assumes "a list of
+   cursors, usually with one element." The semantics — including undo, edit
+   ordering, LSP policies, operator-count combinatorics, and the
+   cursors × views × clients axis — are in
+   `docs/multiple-cursor-semantics.org`.
 8. **Client/server protocol**: clients send raw input events; semantic
    meaning lives on the server. MessagePack-RPC over Unix sockets / named
    pipes (`interprocess`), or an in-memory channel in-process.
-9. **Settings hierarchy**: global → workspace → mode → buffer-local.
-   Workspace plurality was supported by the API from Phase 1 (with an
-   `#[ignore]`d two-workspace test) while the UI exposed one implicit
-   workspace; Phase 11 (2026-09-28..10-12, `docs/workspaces_sessions.org`)
-   made workspaces plural end to end and un-ignored the test unchanged.
+9. **Settings hierarchy**: global → workspace → mode → buffer-local, with any
+   number of workspaces at once.
 10. **Buffer abstraction layer** over `ropey`, permitting a future
     CRDT-backed implementation without rewriting the Lua API.
-11. **Encoding**: UTF-8 internal; detect/transcode on I/O; invalid bytes
-    become U+FFFD with a `lossy_load` flag; saving a lossy-loaded buffer is
-    refused until explicitly acknowledged, overridden, or discarded.
+11. **Encoding**: UTF-8 internal, read and written with or without a BOM;
+    invalid bytes become U+FFFD with a lossy-load flag; saving a lossy-loaded
+    buffer is refused until explicitly acknowledged.
 12. **Error handling**: Lua errors caught at the dispatch boundary; hooks
     error-isolated; coroutine errors caught by the scheduler; a debug flag
     enables full tracebacks. No Lua error crashes the editor.
 13. **Configuration is pure Lua.** `init.lua` is the entry point. No
     TOML/YAML layer.
-14. **Lua 5.4, not LuaJIT.** *(Resolved 2026-06.)* LuaJIT is in maintenance
+14. **Lua 5.4, not LuaJIT.** LuaJIT is in maintenance
     mode and frozen on 5.1 semantics; 5.4 has integers (essential for an API
     full of byte offsets), better scoping, and active maintenance. The
-    performance-critical path is Rust, and the boundary-cost contingencies
-    (decision log) reduce dependence on Lua throughput. `mlua` with the
+    performance-critical path is Rust. `mlua` with the
     `lua54` feature.
-15. **Hybrid protocol: requests + notifications.** *(Resolved 2026-06.)* The
+15. **Hybrid protocol: requests + notifications.** The
     MessagePack-RPC spec already defines request/response (with ids) and
     notifications. Iota uses both: notifications for server-pushed state
-    (buffer updates, cursor updates, mode changes, diagnostics), requests for
+    (buffer updates, cursor updates, mode changes), requests for
     client-initiated queries and server-initiated prompts. No
     correlation-id reimplementation over pure notifications.
 16. **Undo boundary default: per-command with insert coalescing.**
-    *(Resolved 2026-06.)* Consecutive self-insert commands coalesce into one
-    undo node until broken by cursor motion, any non-insert command, or a
+    Consecutive self-insert commands coalesce into one undo node until broken by cursor motion, any non-insert command, or a
     configurable idle pause (default 2s). Configurable via Lua; this is the
     default.
-17. **Walking skeleton before depth.** *(Resolved 2026-06.)* Phase 1 ends
-    with a vertical slice — type into a buffer, see it render through the
-    protocol via the debug client, save the file — not only a headless test
-    suite.
-
-## Reference Extension: Speculative Design Artifact
-
-Before the Lua-facing API is implemented, a speculative extension is written
-in Lua against the API that is *intended* to exist
-(`docs/reference-extension.md`): a surround-style text object plugin
-(vim-surround scope) — adding, changing, deleting surrounding pairs, motion
-and text-object integration, dot-repeat support, user-registrable pair types.
-
-If the reference extension cannot be written cleanly against the API design,
-the API is wrong. Every API change during Phases 1–3 is tested against it
-before merging. It does not need to run; it needs to *compile under review*.
-
-**Timebox (2026-06):** the reference extension, the multiple-cursor semantics
-document, and the Lua stdlib design document are Phase 0 deliverables with a
-combined timebox of four weeks. They are expected to be ~70% right; Phase 1
-code corrects them. Pre-code documentation must not continue to accrete —
-the project's current largest risk is designing instead of building.
 
 ## Code Style
 
@@ -519,7 +457,7 @@ test it in Lua.
 
 **Protocol tests:** client-server communication, state synchronization,
 reconnection, and a golden-message corpus that detects unintended wire-format
-changes after the Phase 5 freeze.
+changes.
 
 **Property-based tests:** buffer operations (random insert/delete never
 corrupts state); undo (N edits + N undos restores original state, including
@@ -533,37 +471,30 @@ depends on `iota-core`, or if any protocol message type contains an
 **Distribution tests:** vim/emacs packages exercised through both binding
 sets to verify parity.
 
-**Forward-compatibility tests:** `#[ignore]`d tests for later-phase features
-from the phase where the underlying API exists (e.g., the two-workspace
-settings test from Phase 1, un-ignored in Phase 11). If one stops compiling,
-the API changed incompatibly with the plan.
-
-## Architecture Decision Log
+## Why Things Are the Way They Are
 
 | Decision | Choice | Rationale |
 |----------|--------|-----------|
 | Core language | Rust | Performance, safety, concurrency |
 | Scripting language | Lua via mlua | Embeddable, fast, first-class coroutines, minimal but coherent |
-| Lua version | **Lua 5.4** (2026-06) | Integers, scoping, active maintenance; LuaJIT frozen on 5.1; perf-critical path is Rust |
+| Lua version | **Lua 5.4** | Integers, scoping, active maintenance; LuaJIT frozen on 5.1; perf-critical path is Rust |
 | Async model for Lua | Coroutines | Linear code, natural cancellation, idiomatic. Callbacks rejected (Elisp experience); promises rejected (structurally callbacks) |
-| Yield policy | **Demotion on first yield** (2026-06) | "Never yield" unenforceable; commands run as coroutines, yielding moves them to background under defined staleness rules |
+| Yield policy | **Demotion on first yield** | "Never yield" unenforceable; commands run as coroutines, yielding moves them to background under defined staleness rules |
 | Text storage | Ropey behind abstraction | O(log n), thread-safe, Unicode. Abstraction allows CRDT backing |
 | Actor model | Rejected for core | Latency, debugging complexity, scripting impedance mismatch |
 | Mode system | Categories + predicates | Avoids major/minor rigidity; priority + `when` + fallthrough |
-| View ownership | Siblings; **cursors live in views** (2026-06) | Borrow-checker ergonomics; resolves multi-client cursor ambiguity; per-client views by default, shared views opt-in |
+| View ownership | Siblings; **cursors live in views** | Borrow-checker ergonomics; resolves multi-client cursor ambiguity; per-client views by default, shared views opt-in |
 | Undo model | Tree-structured | Supports vim and emacs semantics from one primitive |
-| Undo boundary | **Per-command + insert coalescing** (2026-06) | Industry-converged default; configurable via Lua |
+| Undo boundary | **Per-command + insert coalescing** | Industry-converged default; configurable via Lua |
 | IPC serialization | MessagePack-RPC | Compact, fast, Neovim precedent |
-| Protocol shape | **Hybrid: requests + notifications** (2026-06) | MessagePack-RPC already defines both; no correlation-id reinvention |
-| Protocol freeze point | **After Phase 5** (2026-06); **frozen 2026-07-09 at 1.0-beta** (G5-6) | Freezing before the first real client exists guarantees post-freeze breakage; Neovim's UI-protocol history is the cautionary tale |
-| Debug client | **From Phase 1** (2026-06) | Exercises the protocol continuously; provides early dogfooding; walking skeleton over horizontal layering |
+| Protocol shape | **Hybrid: requests + notifications** | MessagePack-RPC already defines both |
+| Debug client | Kept permanently | Exercises the protocol continuously; scriptable; hosts the latency bench |
 | Configuration | Pure Lua | One language for everything |
 | Default keybindings | Minimal base set | Usable out of box; vim/emacs opt-in |
-| Multiple cursors | Phase 1 design, spec'd in docs/ | Retrofitting prohibitively expensive; semantics non-obvious, now including views × clients |
+| Multiple cursors | A cursor list in every view and command | Retrofitting is prohibitively expensive; semantics are non-obvious, including views × clients |
 | Encoding | UTF-8 internal, lossy-load flag | No silent lossy round-trips |
 | Error handling | Catch at dispatch boundary | No Lua error crashes the editor |
-| Protocol discipline | Crate-level enforcement | Clients cannot depend on core; Phase 4 is a transport swap |
-| Boundary cost | Profile Phase 5; contingencies pre-authorized. **Measured 2026-07-09 (G5-4): keystroke p50 ~40µs, ~25× under budget — all contingencies stay unbuilt**; many-cursor remains unprofiled. **2026-07-10 (AL-1): 205 KB syntax-attached buffer p50 666µs — inside budget with ~⅓ headroom; decomposed (treesitter.org §6.5): reparse 409µs, span queries 31µs — background highlighting measured and declined**. **2026-08-24 (L-11/LS-6): LSP checkpoint PASSED — 227 KB buffer with tree-sitter + rust-analyzer sync active p50 783µs; LSP request round trips ~13µs main-thread; diagnostics install one frame at the 5000 cap (which now derives the cap). Two-domain model stands; no revisit before beta (docs/lsp.org §14)**. **2026-08-25 (CP-11/CS-5): completion gates PASSED — popup-open keystroke +0.33ms worst-case at CANDIDATE_CAP (now 4 000, derived from the batch-install frame budget, not the keystroke budget as designed); accept µs-class; composed dogfood `:bench` with a live session p50 ~0.5ms (docs/completion.org §12)** | Compiled tries, inlined hot commands, dual dispatch |
-| Pre-code docs | **Timeboxed to 4 weeks** (2026-06) | Design accretion is the project's current top risk; documents are corrected by code, not perfected before it |
-| Name | **Keep "iota"** (2026-07-28, AC-1) | Collision with dormant gchp/iota and the searchability tax accepted — small collision, good name. Constrains crates.io publication (AC-5) |
-| License | **AGPL-3.0-or-later** (2026-07-28, AC-3) | Extensions should necessarily be open source; no permissive split for `runtime/`. Workspace-inherited metadata, CI-enforced on every package |
+| Protocol discipline | Crate-level enforcement | Clients cannot depend on core, so an out-of-process server is a transport swap |
+| Boundary cost | Lua dispatch on every keystroke; compiled tries, inlined hot commands and dual dispatch stay unbuilt | Measured well under the keystroke budget, with tree-sitter, LSP and completion active |
+| Name | **Keep "iota"** | Collision with dormant gchp/iota and the searchability tax accepted — small collision, good name. |
+| License | **AGPL-3.0-or-later** | Extensions should necessarily be open source; no permissive split for `runtime/`. Workspace-inherited metadata, CI-enforced on every package |

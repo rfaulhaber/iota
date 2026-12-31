@@ -1,371 +1,242 @@
-#+TITLE: LSP Integration — Design
+#+TITLE: Language server support
 #+STARTUP: overview
 
-#+begin_quote
-Expands =DESIGN.org= §13 the way =docs/search.org= expands §14. Drafted 2026-08-06 for the Phase 9 pull-forward (AC-8, plan item 63): LSP is the last feature that could /invalidate/ architecture rather than extend it, so it lands before the completion framework, while change is still cheap. The phase's risk checkpoint is explicit: *does the async architecture deliver imperceptible-latency LSP? If not, revisit the two-domain model before beta.* This document makes that checkpoint measurable. /Answered 2026-08-24 (LS-6, §14): it does. Gates (a)/(b)/(c) all pass with headroom, and the two-domain model stands./
+iota runs language servers as child processes and uses them for diagnostics, hover, signature help, definitions, references, workspace symbols, rename, code actions, formatting and completion. The wire protocol is in =crates/iota-lsp/=, the engine in =crates/iota-lua/lsp.rs= and =crates/iota-lua/diagnostics.rs=, and the public functions and commands in =runtime/core/lsp.lua=.
 
-The target is ~70% quality, per the standing timebox discipline; the slice as-builts correct it. Multi-cursor policies were decided conservatively in =docs/multiple-cursor-semantics.org= §9 and are adopted here unchanged.
-#+end_quote
+* Structure
+The work is split into three layers.
 
-* 1. Scope and shape
-Phase 9's feature list: diagnostics, goto-definition, references, hover, signature help, rename, code actions, formatting, workspace symbols, and a completion /source/. Everything except the completion source ships in this phase; the source waits for Phase 8's completion framework (which now lands /after/ LSP, per AC-8) and gets only its API design here (§12).
+- =iota-lsp= :: =Content-Length= framing, the JSON-RPC message model, the transport trait, =file://= URIs, request correlation, capability storage and the server lifecycle. It depends on =iota-core= (for =TextStore= snapshots) and =lsp-types=, and never on =iota-lua=.
+- =iota-lua= :: The server registry, activation, document sync, request staging, workspace edits, completion conversion and the diagnostic store. It installs the =iota.lsp.__*= bindings.
+- =runtime/core/lsp.lua= :: The public =iota.lsp= functions and the commands. Decisions such as which cursor a request is made for are made here.
 
-What LSP adds architecturally, compared with the existing background subsystems:
+A headless embedding that does not install the engine layer gets =iota.lsp= functions that fail softly and do not raise. None of this appears in =iota-protocol=: the LSP wire is between the editor and the server process only.
 
-- *A long-lived child process per language server*, the first use of the "actors for isolated subsystems" exception (=CLAUDE.md=, decision 3). Syntax and search jobs are one-shot computations; a language server is a stateful peer that pushes unsolicited traffic.
-- *Bidirectional JSON-RPC*: request/response /and/ server-initiated notifications, over stdio with =Content-Length= framing. None of this touches =iota-protocol=; it is a private wire between server process and editor core (§2, L-2).
-- *Document synchronization*: the editor must report every buffer change to the server, within the keystroke path's budget (§5).
-- *Results that outlive their request context*: the server sends diagnostics at any time, possibly against a buffer version that has since advanced (§6).
-
-Everything else is assembled from existing machinery: the doorbell wake (AL1-2), staged-payload effects (AL2-1), generation-stamped installs (AL1-7), the C-g sweep (CG1-4/5), typed hooks (E-1), results buffers (SR-6), and the styled-span render bake (TS-3/SR-2).
-
-* 2. Decisions
-- L-1 :: *One crate, actor-per-server.* =crates/iota-lsp= owns JSON-RPC framing, request-id correlation, capability storage, and server lifecycle. Each running language server is a pair of tokio tasks (stdin writer draining an outbound channel; stdout reader pushing inbound traffic onto a crossbeam channel and ringing the doorbell). The transport is a trait; tests run against an in-memory scripted peer, no child process needed. =iota-lsp= depends on =iota-core= (=TextStore= for snapshots and position conversion) and =lsp-types=, never on =iota-lua=. =iota-lua= wires it in, the same relationship it has with =iota-treesitter=.
-
-  /Rationale:/ The actor exception was written for this ("LSP server processes"). The writer task is what makes sends non-blocking from the main thread. The loop never touches a child's stdin. A reader thread feeding a crossbeam channel is =SocketEnd='s proven pattern (P4-2). With a trait-backed transport, lifecycle logic can be tested headless, without a mock binary on every CI platform.
-
-- L-2 :: *Zero editor-protocol wire changes at LSP-alpha.* =DiagnosticsUpdate= (reserved in DESIGN §6.2 since Phase 1, never built, absent from the frozen 33-pin corpus) stays unbuilt. Diagnostics render as a server-side paint layer through the existing styled-span bake (L-6); hover and signature help render in the message area; references, workspace symbols, and the diagnostics list are results buffers (as project search has, SR-6). The corpus does not change.
-
-  /Rationale:/ The freeze is a public differentiator (AC-6) and the project precedent is strong: TS-3 shipped full highlighting and SR-2 shipped match overlays through spans that already existed. A minor bump is /allowed/ (additive, §6.4) but gains nothing yet: the TUI has no popup, gutter-sign, or virtual-text affordance to feed, so a diagnostics message would deliver data no client can display better than the server already paints. Revisit when a client capability needs client-side diagnostic data (GUI client; TUI popups). =DiagnosticsUpdate= then gets designed against real rendering, which is the G5 lesson.
-
-- L-3 :: *Requests use the yield-effect vocabulary; pushes use the doorbell.* Command-initiated requests yield ={__effect = "lsp", token}=: params are staged in an =LspStaging= app-data map at call time, the request is handed to the writer task, and the response is staged back for the resumed segment to consume as plain Lua tables (bulk, TS-2 style). E_STALE, ownership/attribution (AL1-4/5), and C-g all apply unchanged because a parked LSP command is just a parked command. Server-initiated traffic (diagnostics, progress, log messages) is not tied to a command: it goes through the reader channel and =Wake= to a main-thread install, then a typed hook.
-
-  /Rationale:/ After AL-2 there is exactly one way Lua suspends, and LSP must not add a second. The staging split (tokens, never payloads, AL2-1) matters more here than for file IO, because a =textDocument/references= response can be megabytes of JSON of which Lua wants only twenty rows. The push/pull split follows where each message belongs: a response belongs to a command, a diagnostic belongs to a buffer.
-
-- L-4 :: *Document sync: debounced full-text first; the incremental log is a named, measured contingency.* =didOpen= sends full text at attach. Edits mark the buffer lsp-dirty and arm a flush deadline (=LSP_SYNC_DEBOUNCE=, provisional 150 ms, measured before pinning); the flush snapshots the store (=clone_box=, O(1)), and the writer task serializes off-thread, so the main-thread cost is the dirty-flag write and the rope clone, µs-class. Any LSP request against a dirty buffer flushes first through the same writer queue (send ordering is the sync barrier). The LSP version is the buffer version at flush. It is monotonic, and every /synced/ state maps 1:1 (§13's rule, applied to flushed states; the server never sees keystrokes coalesced between flushes). The contingency, built only if measurement demands it, is an =LspEdit= log on the buffer's single mutation path, following the =SyntaxEdit= precedent (bounded, byte spans + replacement text, overflow means a full-text resync).
-
-  /Rationale:/ Full sync is unconditionally correct and its main-thread cost is provably tiny. The /server-side/ cost (re-transmitting a 200 KB file per flush) has to be measured rather than assumed, following the TS-7/AL-1 lesson of measuring before building the clever version. The debounce also matches how servers work: rust-analyzer debounces analysis internally, so sync granularity below 150 ms gains nothing. Because queue order is the barrier, "flush before request" needs no locks and no async coordination.
-
-- L-5 :: *Position encoding: offer =utf-8=, fall back to UTF-16 conversion confined to =iota-lsp=.* The initialize request offers =["utf-8", "utf-16"]=; servers that accept utf-8 (rust-analyzer does) get byte offsets straight through. For utf-16 servers, conversion runs in =iota-lsp= against the flushed snapshot the position refers to. It never runs against live text, so a conversion can never race an edit.
-
-  /Rationale:/ This sharpens §13's confinement rule: LSP 3.17's =positionEncoding= makes UTF-16 conversion optional for the servers that matter most to this project. Converting against the synced snapshot (which the flush already retains for exactly one round) makes correctness independent of typing during the request.
-
-- L-6 :: *Diagnostics are mark-backed engine state, painted like syntax.* There is a per-buffer =DiagnosticStore= (in =iota-lua= app-data beside =SyntaxStore=). Each diagnostic's range is a before/after-bias mark pair, so ranges remap across edits for free and squiggles never flicker or go stale between publishes. The mapping from severity to style group is Lua policy, resolved once per publish (=iota.lsp.diagnostic_groups= + the existing =styles_for= bulk crossing, as TS-3 does at attach); the render bake paints diagnostics after syntax/injections and before overlays, so search highlights win over squiggles (HL-6 later-paint-wins, extended). A publish replaces the buffer's set wholesale, freeing the old marks and minting new ones. Lua reads them in bulk: =buffer:diagnostics([{from, to}])= returns ={severity, message, code, from, to}= tables, and =buffer:diagnostic_counts()= serves statuslines.
-
-  /Rationale:/ The overlay store (SR-2) is view-scoped and /drops/ on edit. Showing nothing until the re-run is right for search matches (the next keystroke's re-run supersedes them) and wrong for diagnostics (the next publish is hundreds of ms away, so dropping would make squiggles flicker on every keystroke). Marks are how the architecture keeps positions valid across edits (§4.3 names them the foundation for exactly this), and per-batch remap cost is O(affected). Painting engine-side keeps the per-keystroke render path Lua-free (HL policy precedent) and keeps diagnostics buffer-scoped: every view of the buffer shows the same squiggles, mirrors included, with no per-view bookkeeping.
-
-- L-7 :: *Server registry is Lua policy; lifecycle is Rust mechanism.* Packages and user config call =iota.lsp.register{ name, cmd, args?, languages, root_markers?, settings? }= (like the grammar registry, but user-extensible because server binaries are user-installed). Activation uses the existing mode machinery: a language mode's enter hook (or the neutral =buffer-open= tail) calls =iota.lsp.ensure(buffer)=, which resolves =(registered server, workspace root)= and starts or reuses the instance keyed =(server name, root)=. The root is found by walking =root_markers= up from the file's directory, falling back to the workspace root (SR-6's cwd rule). One server per buffer at alpha: the first registered server matching the language wins; §13's capability routing and precedence list are deferred until a second server per language exists. didOpen on attach, didClose on buffer language-detach or =:e= replacement.
-
-  /Rationale:/ Splitting mechanism from policy is the project's usual division (M-1, S-11, CG1-8). Keying by (server, root) gives two workspaces that share a server name separate instances, and the Phase 11 workspace work inherited this (PS-2: the fallback root is the buffer's workspace root). Multi-server routing is deferred to keep the scope down: it is purely additive policy on top of this design, and building it with no real use cases is how APIs go wrong (the reference-extension lesson).
-
-- L-8 :: *Multi-cursor policies: adopted verbatim from MC §9.* Hover,
-  signature help, goto-definition, references act on the *primary* cursor.
-  Rename applies the server's workspace edit as-is, cursor count irrelevant;
-  cursors remap via marks. Formatting ignores cursors. Completion fan-out is
-  Phase 8's problem.
-
-  /Rationale:/ These were decided conservatively in 2026-06 so that this phase would not reopen them, and nothing learned since contradicts them.
-
-- L-9 :: *Workspace edits: gather async, apply sync, all-or-nothing per apply.* Rename (and multi-edit code actions) resolve in three stages: (1) the parked request returns the workspace edit; (2) /gather/: any target files not open in a buffer are loaded through the io-effect path into detached buffers (=create_buffer= + =apply_load=, no view); each load parks, which is fine; (3) /apply/: one non-yielding segment checks every target buffer's version against its last-flushed LSP version. Only if all match does it apply each buffer's edits as one reverse-positional batch via =Editor::transact_buffer= (one undo node per buffer, SR-7's hold-aware seam), then stage saves for the detached buffers and close them on commit. Any version mismatch aborts the whole apply with a message: there is no partial rename and no auto-retry.
-  rename, no auto-retry.
-
-  Completion's eager =additionalTextEdits= are the one kind of edit that does /not/ come through this staging: they are resolved into the completion request's own snapshot coordinates at response time and applied inside the accept's undo hold, before its main edit, under a guard of their own (=docs/completion.org= CP-9). Staging them would mean converting positions against text the main insert had already changed. Resolve-at-accept extras still use the L-9 path, pinned at the flush the resolve send forces.
-
-  /Rationale:/ This is the §4.2 idiom applied to N buffers. Because the apply segment cannot yield, checking versions and then applying is atomic, so all-or-nothing costs nothing extra, and partial renames are the worst LSP user experience there is. Loading unopened files through the same effect path the =edit= command uses needs no new IO machinery, and a buffer without a view already exists in the data model (views are siblings, D5). The apply refuses rather than retries because a rename computed against text the user has since changed should be re-run by the user instead of replayed by the editor (the SR-7 bounded-retry precedent is for /mechanical/ re-gathers; rename is semantic).
-
-  *The save tail's failure branch.* "Closes them on commit" is meant literally: a detached buffer is closed only once =commit_save= confirms the write. A refusal before the yield (=lossy_load=, =no_path=, =save_in_flight=), a failed write, or a commit against a closed buffer /keeps/ the buffer, records ={ path, code, message }= in the apply's =failed= list, and opens a window on it (=iota.window.split=, capped at four per apply; beyond that the buffers are kept and named but not shown). =apply_edit= therefore returns ={ applied, buffers, loaded, saved, failed }=, with =failed= always a table, and takes the acting =ctx= as a second argument so it can reach the client's window tree; a caller without one (the completion tail) still gets the kept buffers and the report. =rename_echo= and the code-action echo name every failed path with its code and never claim an unqualified "renamed"/"applied" while =#failed > 0=; the =lossy_load= message names =acknowledge_lossy_load= as the way out. =lsp-format= never loads, so its =failed= is always empty.
-
-  /Rationale:/ The buffer holds edits the user never typed and cannot retype, because the editor did the work of the rename. Closing it on a refusal threw those edits away silently, and the surrounding echo ("2 of 3 saved") was the only trace. Keeping the buffer only half solves this while a buffer with no view is unreachable (there is no buffer list or switcher, and =:e= reloads into the current view rather than switching), so the fix also needs the window. The cap exists because a workspace-wide rename against a read-only checkout would otherwise open one split per file. C-g inside the save tail keeps LS-5's accepted bounded leak unchanged: the coroutine is dropped mid-loop, the remaining buffers stay open, and the write job (which never cancels) lands or fails on its own.
-
-- L-10 :: *Cancellation and lifecycle follow the existing rules.* C-g: parked LSP commands drop with =cancel_all= like any parked command; =LspStaging= joins the CG1-4 sweep order under the CG1-5 uniform rule (evict staged params/responses; a response landing after the sweep is orphaned again, which is bounded, and the next sweep handles it); a best-effort =$/cancelRequest= goes to the server for in-flight ids. Server crash: a status message is shown and affected buffers detach to server-less (diagnostics cleared, requests fail with =nil, {code="lsp_down"}=). There is no auto-restart at alpha; =:lsp-restart= re-runs =ensure=.
-
-  A server the editor stops, for whatever reason, is stopped by the protocol: the =shutdown= request, its response, the =exit= notification, then the end of its process. One second covers all of it, at most half of that for the response; a process still there afterwards is killed. Quitting the editor does this for every server at once and waits, so a hung server delays the quit by a second and several hung ones by no more, while servers that answer add only the time they take. A restart or an idle stop does it in the background.
-
-  /Rationale:/ Every clause is an existing pattern applied to a new registry, because the design goal is that LSP adds no new lifecycle semantics. Auto-restart loops are a classic footgun (a crashing server restarting forever), and alpha users can type a command.
-
-- L-11 :: *The risk checkpoint is a measured gate with named numbers.* The gate uses a permanent =#[ignore]='d =measure_lsp= harness (following =measure_highlight_phases=/=measure_search=) plus a rust-analyzer dogfood smoke on this repository. Gates: (a) keystroke p50 on a large lsp-attached buffer must hold the §6.5 ≤1 ms server budget (the sync hot-path cost: dirty-flag + deadline arm + rope clone); (b) doorbell-to-painted-diagnostics main-thread cost (the install + mark minting + repaint, excluding server think time) ≤ one frame; (c) hover/goto round-trip main-thread cost µs-class with all latency attributable to the server process. The numbers are recorded in the as-built. A blown budget triggers the two-domain revisit /now/, before beta, which is what the pull-forward is for.
-
-  /Rationale:/ A checkpoint without measurements would rest on impressions. Main-thread cost is separated from server think time because the architecture promises that the /editor/ never blocks. It cannot promise that rust-analyzer is fast, and conflating the two would give a false verdict in either direction.
-
-- L-12 :: *Feature scope and explicit deferrals.* In scope: diagnostics (paint + counts + =]d=/=[d= navigation + list buffer), hover, goto-definition, references, signature help, rename, formatting (buffer-wide), code actions (list → numbered prompt pick), workspace symbols. Out of scope, by name: completion UI (Phase 8; source API shape in §12), semantic tokens (tree-sitter handles highlighting; probably never revisited), inlay hints (they need virtual text, which is a client affordance and therefore a wire change; queued behind the same trigger as L-2's revisit), =workspace/didChangeWatchedFiles= (the =notify= watcher exists since Phase 11, =docs/workspaces_sessions.org= WS-16, but forwarding its events to servers was excluded there; still out), snippets (needs placeholder infrastructure, Phase 8+), =willSaveWaitUntil= (synchronous-blocking by design, which conflicts with goal #2; declined in capabilities). A =buffer-save= typed event lands in LS-2 (closing the E-2 known gap) so there is a place to send =didSave= from.
-
-  /Rationale:/ Scope is the §13 list minus what has no rendering affordance or conflicts with the architecture's promises. Declining =willSaveWaitUntil= is a /values/ decision: an editor that never blocks input does not make a save wait on a language server round trip.
-
-* 3. Architecture and data flow
-#+begin_example
-                        ┌────────────────────────────── iota-lsp ──┐
-  main thread           │  writer task        reader task          │   child
-  (serve loop)          │  (tokio)            (tokio)              │   process
-                        │                                          │
-  flush/request ──queue──▶ frame + serialize ──▶ stdin             │  rust-analyzer,
-                        │                                          │  lua-ls, …
-  Wake ◀──doorbell──────── crossbeam ◀── parse frames ◀── stdout   │
-                        └──────────────────────────────────────────┘
-
-  Wake handler (main thread, per inbound message):
-    response {id}    → LspStaging: stage result; Dispatcher::resolve → doorbell
-                       (the parked command resumes as its own segment, AL1-3)
-    publishDiagnostics → DiagnosticStore install: free old marks, mint new,
-                       resolve severity styles (Lua, bulk), repaint buffer
-                       windows (render_buffer_windows, the AL1-7 shape),
-                       fire `diagnostics-updated` hook
-    $/progress, logs → status/message policy in Lua (iota.lsp hooks), throttled
-#+end_example
-
-A command-initiated request, end to end, with hover as the example:
+Each running server has two tokio tasks. The writer task serializes outbound messages and writes them to the server's stdin, so the main thread never blocks on a pipe. The reader task parses frames from stdout, pushes them onto a channel and wakes the serve loop. The lifecycle state advances only when the main thread drains that channel, so the tasks hold no state and nothing needs a lock.
 
 #+begin_example
-:cmd lsp-hover                      [input segment, owner = conn]
-  iota.lsp.hover(view)
-    primary cursor → mark; buffer dirty? → flush enqueued first (L-4 barrier)
-    params staged; request sent (id ↔ CommandId recorded)
-    yield {__effect = "lsp", token}          ── command parks (D7, unchanged)
+  main thread                  writer task               server process
+  request / flush  ──queue──▶  serialize, frame  ──▶  stdin
+  wake  ◀──channel──  reader task  ◀── parse frames  ◀──  stdout
 
-server replies                       [reader task → doorbell]
-
-resume                               [wake segment, owner = same conn (AL1-5)]
-  result consumed from staging as a Lua table
-  render policy: first line → iota.message (multi-line: message area shows
-  head + "(k more lines — :lsp-hover-doc opens the rest in a split)")
+  on wake:
+    response             stored under its token; the parked command resumes
+    publishDiagnostics   checked, stored, windows repainted
 #+end_example
 
-The E_STALE rules need no LSP-specific help: positions captured before
-the yield are marks (the shim does this, not the user), and a command
-that applies edits after resuming hits the standard staleness guard.
+A malformed frame is discarded and the decoder resynchronizes, so a misbehaving server garbles one message and the session continues. A frame over 128 MiB or a header over 8 KiB counts as malformed. A response that has an id but an unreadable body still resolves its request, as an error, so that the command waiting for it does not hang.
 
-* 4. Lifecycle
-=initialize= is sent by the ensure path with the negotiated capability set (position encoding per L-5; sync kind Full; the declared-off features per L-12). Capabilities the server returns are stored on the instance and consulted by every feature shim. A request the server does not support fails fast as =nil, {code = "unsupported"}= without a wire round trip. =initialized= follows, then =didOpen= for each attached buffer.
+* Servers
+** Registration
+No server is bundled or registered by default. Packages and =init.lua= register them, and the executable has to be on =PATH=.
 
-Instance states: =starting → ready → dead=. Requests against =starting= queue in the writer channel behind =initialize= (ordering is the mechanism again), and requests against =dead= fail as =lsp_down=. The reader task detects EOF/exit, pushes a =ServerExited= event, and the Wake handler runs the L-10 detach. =:lsp-status= lists instances, roots, states, and open-document counts. This observability command comes first because every debugging session starts there.
-
-An instance outlives its last document by five minutes and is then stopped (L-10). Closing one file on the way to the next should not cost a reindex, which takes a large project minutes; past that, an index nobody consults is only memory, often gigabytes of it. A document that attaches in time cancels the countdown, which is a scheduler sleep that rings the doorbell, like the flush deadline. A dead instance goes the same way, so a file opened after that starts the server again.
-
-A buffer whose server could not start waits for it: =:lsp-restart= from any of the waiting buffers tries again for all of them, and when anything else starts that server first (the next file opened in the project), they attach along with it. This holds for a first start and for a restart alike, so a restart that fails, say on a mistyped command, loses no attachment.
-
-* 5. Document sync detail
-Per-buffer sync state is kept beside the store snapshot machinery: ={ attached_instance, last_flushed_version, dirty, deadline }=. The buffer's single mutation path (invariant #3) sets =dirty= and arms the deadline via a scheduler timer job that rings the doorbell (as in syntax_jobs; the serve loop's deadline math is not touched). Flush on: deadline, pre-request barrier, =didSave=, and detach (=didClose= carries nothing but must be ordered after the last change).
-
-The main-thread cost of a full-text flush is =clone_box= + channel send. The serialization (rope → String → JSON) happens on the writer task against the snapshot. =measure_lsp= gate (a) pins the main-thread half. The incremental log is triggered if the /server-side/ half shows up in gate (b)/(c) latencies or in dogfooding (rust-analyzer visibly re-analyzing from scratch on large files).
-
-* 6. Diagnostics detail
-An install replaces the buffer's whole set (LSP semantics: each publish is the complete set). Mark minting is O(n) per publish against n live diagnostics, bounded by =DIAGNOSTIC_CAP= (provisional 5 000 per buffer, following =MATCH_CAP=; beyond it, highest-severity-first wins and the count command says =(clipped)=).
-
-Paint: =line_spans=' merge gains a diagnostics source between injections and overlays. Ranges resolve from marks to offsets at paint time (the marks are current by definition); severity groups (=error= → =diagnostic.error= etc.) resolve through the style registry the same way =search.match= does (SR-2), with theme entries for underline-styled defaults. A publish for an unattached/closed buffer is dropped silently, so nothing accumulates for files that are not open, and closing a buffer drops what it held.
-
-Navigation is neutral core policy over the bulk read. =]d= / =[d= (package bindings) run =lsp-next-diagnostic=, which moves the primary cursor to the next range start and echoes its message. At alpha that echo /is/ how you see the diagnostic under the cursor, and it is deliberately pull-based: no cursor-moved hook exists, and adding one for auto-echo is a decided non-goal this phase, because the message area is one line and unsolicited churn in it is noise. The diagnostics list (=lsp-diagnostics=) is a results buffer in a split, with =file:line:col severity message= rows, =<cr>= to jump and =q= to close. It is the SR-6 mode reused with a different fill.
-
-* 7. Read-only requests
-Hover and signature help use the primary cursor and render in the message area (L-2), with multi-line overflow to an on-demand split /(superseded 2026-10-12: both render on the generic panel at the caret, the overflow folded into a footer; =docs/documentation_and_polish.org= DP-13/DP-14, RS-1)/. For goto-definition, a single target jumps directly (same buffer: caret move + follow-caret clamp; cross-file: the =edit= path then caret placement, which composes with the prompt-and-io parking that =edit= already does), and multiple targets fall through to the references list. References and workspace symbols go to results buffers. All of them tolerate version drift on arrival: a jump target in a buffer that advanced past the request's flushed version clamps and warns rather than raising (the search-jump precedent), and list rows re-resolve lazily on =<cr>= (a jump to a stale row clamps).
-
-* 8. Mutating requests
-Formatting (=lsp-format=) is buffer-scoped: the server's =TextEdit[]= is normalized to one reverse-positional batch, makes one undo node via =transact_buffer=, and is version-guarded like every apply (L-9's single-buffer degenerate case). Range formatting is deferred until selections demand it.
-
-Rename (=lsp-rename=) prompts for the new name (F-5 prompt), parks on the request, then runs the L-9 three-stage apply. The echo reports the scope: =renamed in 3 buffers (1 loaded, saved)=.
-
-Code actions (=lsp-code-action=) are requested at the primary cursor with the current diagnostics as context. Response titles render as a numbered message-area prompt (the F-5 prompt carrying =1) fix import 2) qualify name …=); the picked action's workspace edit applies via L-9, or its command executes via =workspace/executeCommand=. A resolve round trip (=codeAction/resolve=) parks again, as any yield does.
-yield.
-
-* 9. Lua surface (shims in =runtime/core/lsp.lua=)
 #+begin_src lua
-iota.lsp.register{ name, cmd, args?, languages, root_markers?, settings? }
-iota.lsp.ensure(buffer)          -- idempotent; mode/hook tail calls this
-iota.lsp.instances()             -- for :lsp-status
-iota.lsp.hover(view)             -- → {contents} | nil, err        [parks]
-iota.lsp.definition(view)        -- → {locations} | nil, err       [parks]
-iota.lsp.references(view)        -- → {locations} | nil, err       [parks]
-iota.lsp.signature(view)         -- → {label, parameters, active_parameter?, documentation?} | nil, err  [parks]
-iota.lsp.rename(view, name)     -- → {workspace_edit} | nil, err  [parks]
-iota.lsp.format(buffer)          -- → {edits} | nil, err           [parks]
-iota.lsp.code_actions(view)      -- → {actions} | nil, err         [parks]
-iota.lsp.symbols(query)          -- → {symbols} | nil, err         [parks]
-buffer:diagnostics([range])      -- bulk tables, engine-backed
-buffer:diagnostic_counts()       -- {error=, warning=, info=, hint=}
+iota.lsp.register{
+  name = "rust-analyzer",          -- required; registering a name again replaces it
+  cmd = "rust-analyzer",           -- required
+  languages = { "rust" },          -- required, not empty
+  args = {},
+  root_markers = { "Cargo.toml" },
+  settings = nil,                  -- sent as initializationOptions
+}
 #+end_src
 
-Neutral commands (=lsp-hover=, =lsp-definition=, =lsp-references=, =lsp-rename=, =lsp-format=, =lsp-code-action= (and its =pick= state's =-apply=/=-next=/=-prev=/=-cancel=, RS-1), =lsp-diagnostics=, =lsp-next/prev-diagnostic=, =lsp-symbols=, =lsp-status=, =lsp-restart=) live in core/base. Keys are package policy: vim binds =K=, =gd=, =gr=, =]d=/=[d=; cua binds =F2= (rename), =F12= (goto), =S-F12= (references). Errors follow §9 of =DESIGN.org=: environmental failures (=lsp_down=, =unsupported=, =timeout=) return =nil, err= and are reported via =iota.message=; the command layer never raises for them.
+A buffer is served by one server: the first registered one whose =languages= contains the buffer's language. A running instance keeps the spec it was started with until it is restarted.
 
-* 10. Slice plan [6/6]
+** Activation and project roots
+Registering starts nothing. =iota.lsp.ensure(buffer)= attaches a buffer to its server, and core calls it from a =buffer-open= handler that runs after mode activation has set the language. A buffer needs a language, a path and a matching registration. The call is idempotent. When the language, path or root of an attached buffer has changed, it closes the old document and opens the new one. When no server applies, it detaches the buffer and clears its diagnostics.
 
-** DONE LS-1 — crate: framing, transport trait, lifecycle
-CLOSED: [2026-08-06 Thu]
-=iota-lsp= crate: framing codec, transport trait + in-memory test
-peer, request correlation, lifecycle state machine
-(initialize/shutdown/crash), capability storage. No Lua.
+The root is the nearest directory at or above the file that contains one of the =root_markers=. Without a match it is the root of the buffer's workspace, and failing that the file's directory. Instances are keyed by server name and root, so two projects get two instances. Because the nearest marker wins, a Cargo workspace member is rooted at its crate directory; rust-analyzer then finds the Cargo workspace itself.
 
-/Proof:/ Crate tests: handshake, id round trip, malformed-frame recovery,
-EOF → dead, bounded shutdown.
+** Initialization and server messages
+The client offers the position encodings =utf-8= and =utf-16=, full document sync with =didSave=, versioned diagnostics, hover, definition, references, signature help, rename, formatting, code actions, completion, workspace symbols, and workspace edits with =documentChanges=.
 
-/As-built:/ §14.
+Some declarations change what servers send. rust-analyzer offers no code actions to a client that does not declare =codeActionLiteralSupport=, and no import-adding completions unless the client declares =resolveSupport= for =documentation= and =additionalTextEdits=. =snippetSupport= is false so that servers send plain text. =willSaveWaitUntil= is false because a save must not wait for a server round trip.
 
-** DONE LS-2 — registry + ensure + document sync
-CLOSED: [2026-08-06 Thu]
-Registry + ensure + document sync: =iota.lsp.register/ensure=,
-(server, root) instances, didOpen/didChange (debounced full sync)/didClose,
-the flush barrier, =buffer-save= typed event + didSave, =:lsp-status=.
+Requests from the server, including =workspace/configuration= and =workspace/applyEdit=, are answered with =MethodNotFound=. rust-analyzer then uses the =initializationOptions= it was given. Notifications other than =textDocument/publishDiagnostics= are logged at debug level and dropped.
 
-/Proof:/ Integration tests against the scripted peer (sync ordering,
-barrier, version mapping); live smoke: rust-analyzer initializes on this
-repo, =:lsp-status= shows it, sync traffic logged.
+** States
+An instance is =starting=, =ready= or =dead=. A document is opened on the server only once the instance is ready, with the text the buffer holds at that moment, so edits made while the server was starting are included. A request for a document that is not open yet fails with =not_ready=. A server that rejects =initialize=, or answers it with something unreadable, is dead.
 
-/As-built:/ §14.
+=lsp-status= lists every instance with its root, state and number of documents.
 
-** DONE LS-3 — diagnostics
-CLOSED: [2026-08-24 Mon]
-Diagnostics: =DiagnosticStore= (mark-backed), paint source + theme
-groups, counts, =]d=/=[d= + echo, results-buffer list.
+** Stopping, crashes and restart
+An instance that has had no document for five minutes is stopped. The delay is there because closing one file on the way to another should not cost a reindex, which can take minutes, while an index nobody uses can hold gigabytes of memory.
 
-/Proof:/ This is the visible payoff. Tests: publish/replace/remap-across-edits, cap, stale-buffer drop, paint merge order; live smoke: a real diagnostic squiggle in this repo that survives edits above it without flickering.
+The editor stops a server with the protocol: =shutdown=, its response, =exit=, then the end of the process. It has one second in total, at most half of it for the response, and a process still running after that is killed. It waits for the process to exit, since a helper the server started can keep stdout open after the server is gone. A server that never answered =initialize= gets only =exit=. Quitting the editor stops all servers in parallel and waits for them, so hung servers delay the quit by about a second. Dropping an instance kills its process.
 
-/As-built:/ §14.
+When a server exits on its own, its pending requests fail with =lsp_down=, and its buffers lose their diagnostics and stop syncing. It is not restarted automatically, because a server that crashes on start would be restarted forever. A file of the same project opened in the meantime is attached to the dead instance and gets no service either. =lsp-restart= stops the current buffer's server and attaches its buffers to a fresh one. A dead instance stays listed until then, or until it has had no buffer for five minutes.
 
-** DONE LS-4 — effect vocabulary + read-only features
-CLOSED: [2026-08-24 Mon]
-The effect vocabulary + read-only features: ={__effect="lsp"}=
-park/resume, =LspStaging=, hover, goto-definition (incl. cross-file),
-references, signature help.
+A buffer whose server could not be spawned waits for it. =lsp-restart= from any waiting buffer tries again for all of them, and they also attach if something else starts that server, such as opening another file of the project.
 
-/Proof:/ Tests: park/resume through the scripted peer, E_STALE composition,
-owner attribution, C-g mid-request; live smoke: =gd= across files, =K= on
-stdlib.
+* Document sync
+Sync sends the full text. The LSP document version is the buffer version at the time of the flush, so each version the server sees corresponds to exactly one buffer state.
 
-/As-built:/ §14.
+After every input or wake segment, the engine compares each open document's buffer version with the version last sent. A difference marks it dirty and starts a 150 ms timer, and the buffer is flushed when the timer expires. Later edits do not restart the timer. The buffer's mutation path is not involved, and the cost on a keystroke is a few integer comparisons. A flush takes a rope snapshot, which is constant time, and the writer task turns it into JSON off the main thread.
 
-** DONE LS-5 — mutating features
-CLOSED: [2026-08-24 Mon]
-Mutating features: formatting, rename with the L-9 three-stage apply
-(incl. unopened files), code actions with the numbered pick.
+A buffer is also flushed:
 
-/Proof:/ Tests: all-or-nothing version guard, multi-buffer undo nodes,
-detached-buffer load/save round trip, declined pick; live smoke: rename
-across two files in this repo.
+- before any request on it. The request goes through the same writer queue, so queue order guarantees that the server has the current text, with no locking.
+- before a request that can edit files (format, rename, code action), along with every other open document of that instance.
+- before =didSave=, which follows a successful write by the =save= command.
+- before =didClose=, which is sent when the buffer is closed or detached.
 
-/As-built:/ §14.
+A save that gave the buffer a different path runs =ensure= again first, so the server gets =didClose= for the old name and =didOpen= for the new one. Without that, the server's next edit of the old file would be applied to this buffer.
 
-** DONE LS-6 — workspace symbols + =measure_lsp= + checkpoint verdict
-CLOSED: [2026-08-24 Mon]
-Workspace symbols; =measure_lsp= harness; the risk-checkpoint
-verdict recorded here as-built; CG sweep extension (=LspStaging= eviction)
-verified under churn.
+A file the server names is matched to a buffer by its resolved path and not by comparing URIs, because servers escape the same path differently.
 
-/Proof:/ Gates (a)/(b)/(c) numbers in the as-built; the checkpoint sentence
-in the plan flipped from question to answer.
+* Position encoding
+Buffers use byte offsets. A server that accepts =utf-8= exchanges byte columns directly. For any other server, positions are converted to and from UTF-16 units in =crates/iota-lua/lsp.rs=.
 
-/As-built:/ §14.
+A position past the end of a line or of the document is clamped. Where a wrong position could damage text, the conversion is tied to a known buffer state: diagnostics are installed only when the buffer is at the flushed version, workspace edits are applied only when every target passes its version check, and completion keeps the snapshot its request was made against.
 
-** Dependencies
-LS-3 needs only LS-2; LS-4 needs LS-2; LS-5 needs LS-4.
-LS-3 and LS-4 are parallel-safe by the G-3 scoping rules.
+* Diagnostics
+** Storage
+Each diagnostic's range is a pair of marks, so it moves with edits and stays on its text between publishes. The start mark stays with the text after it and the end mark with the text before it, so typing at either edge does not extend the range and typing inside it does. A zero-width diagnostic covers the character at its position. An unknown or missing severity counts as an error.
 
-* 11. Tests beyond the slice table
-- *Attribution:* two clients, A parks on hover, B types, and the hover message reaches A (the LSP case of the AL1-4 rule).
-- *Crash mid-request:* parked command resumes =nil, lsp_down=; store
-  cleared; =:lsp-restart= gets a fresh instance and diagnostics return.
-- *Sync/version property:* arbitrary edit bursts + flushes: every
-  flushed state's text equals the buffer text at its recorded version
-  (the 1:1 mapping, property-tested against the scripted peer's echo).
-- *Regression:* golden corpus untouched at 33 pins (zero wire change is a /tested/ property of the whole phase); scratch =:bench= p50 unchanged; the 205 KB attached-buffer p50 (AL-1's 666 µs datum) re-measured with sync active (the realistic form of gate (a)).
+A publish replaces the buffer's whole set. It is installed only if the document is open, the version it carries (if any) is the last one flushed, and the buffer has not been edited since. A dropped publish leaves the previous set in place, and the next flush brings a fresh one. Publishes for files that are not attached are dropped, and closing a buffer drops its diagnostics.
 
-* 12. The Phase 8 seam (completion source, shape only)
-The completion framework will consume sources as ={ name, trigger_chars?, complete = function(ctx) → candidates }= where =complete= may yield (an LSP source parks on =textDocument/completion=; a buffer-word source returns synchronously). This phase guarantees only that =iota.lsp= can express that function (the request shim, =positionEncoding= handling, and staging all exist after LS-4). Candidate structure, filtering, resolve-on-select, and every UI question are deferred to Phase 8, which designs against this seam.
+A buffer keeps at most 5000 diagnostics, preferring the most severe. The limit comes from the frame budget: the cost of installing is linear in the count, and 5000 take about 12 ms.
 
-* 13. Deferred / declined, consolidated
-Deferred with triggers: incremental sync (L-4, trigger: measurement); =DiagnosticsUpdate= wire message + client-side diagnostic UX (L-2, trigger: a client with the affordance); multi-server capability routing (L-7, trigger: a real second server); inlay hints (behind the L-2 trigger); watched files (trigger: a server that demonstrably needs it); range formatting; auto-echo-on-cursor-rest (trigger: a cursor-idle hook existing for other reasons). Declined on values: =willSaveWaitUntil= (L-12); auto-restart loops (L-10); semantic tokens (tree-sitter handles highlighting; reversing this would need evidence that tree-sitter cannot provide something users need).
+** Painting
+=iota.lsp.diagnostic_groups= maps each severity to a theme group, and the engine reads it once per publish. The defaults are =diagnostic.error=, =diagnostic.warning= and =diagnostic.info= (curly underlines) and =diagnostic.hint= (dotted). A severity missing from the table keeps its default group. A severity whose group has no theme entry is not painted, but is still counted and can be navigated to.
 
-* 14. As-built notes
-*LS-1 (2026-08-06).* As designed: =crates/iota-lsp= with =codec= (Content-Length framing), =message= (JSON-RPC model), =transport= (trait + in-memory peer), =instance= (task pair, correlation, lifecycle, capability storage). 26 crate tests cover the proof list (handshake, out-of-order id round trip, malformed-frame recovery, EOF → dead, bounded shutdown clean/killed) plus doorbell ring and queue-behind-initialize ordering. Findings:
+Diagnostics paint over syntax highlighting and buffer decorations, and under search highlights and the selection. A diagnostic's style replaces the style of the text it covers, so underlined text is drawn in the default color. Every view of a buffer shows the same diagnostics. They have no protocol message of their own, since the server paints them into the lines it sends. A publish changes no text, so windows notice it through a per-buffer counter that the store increments on each install and clear.
 
-- *Two deferrals into LS-2, both cheap:* the =iota-core= dependency (L-1 names it for =TextStore=, but LS-1 consumes nothing from it, and an unused dep is noise) and the child-process transport (lands beside the rust-analyzer live smoke that first exercises it; needs tokio's =process= feature). The tested LS-1 surface is the trait + =ScriptedPeer=, which is /public/ API, not =#[cfg(test)]=; LS-2's integration tests drive the same peer from =iota-lua=.
-- *The lifecycle machine advances only in =pump()=, on the owning thread.* The reader/writer tasks carry bytes and no state, so there is nothing to lock and every transition is single-threaded.
-- *Shutdown waits for the response, then for the process.* =exit= follows the answer to =shutdown=, or half the allowed time without one; then the outbound channel closes (the writer drains and closes the server's stdin). What is waited for next is the process and not the end of its output, since a helper the server started can hold its stdout open. Requests the server makes meanwhile are declined, because it may be waiting on one before it answers. A server that has not answered =initialize= is sent =exit= alone, as the protocol allows it no request yet. =Drop= is the universal escalation: dropping any instance aborts the tasks and kills the process, so a live server cannot leak.
-- *Crash-mid-request is handled in the crate:* EOF fails every pending request with a synthesized =SERVER_DIED= (-32099) error response (token-sorted, deterministic) before =Exited=, so §11's "resumes =nil, lsp_down=" needs no bookkeeping above this layer.
-- *Response parsing is deliberately lenient.* A response that
-  classifies (has an id) but whose body is unreadable — malformed
-  =error= member, or neither =result= nor =error= — still resolves its
-  pending request, as an error. The strict alternative is a parked
-  command that hangs forever on a server bug. Requests and
-  notifications stay strict (drop + warn; framing unaffected).
-- A failed =initialize= (error reply /or/ unreadable result) emits
-  =InitializeFailed= and marks the instance =Dead= while the process
-  may live; the drop path reaps it. No auto-restart, per L-10.
+** Reading and navigating
+~buffer:diagnostics()~ returns ={ from, to, severity, message, code? }= tables sorted by start, with current byte offsets. It takes an optional ={ from =, to = }= range and then returns those that overlap it. ~buffer:diagnostic_counts()~ returns ={ error, warning, info, hint, clipped }=, where =clipped= says that the limit was reached. The =diagnostics-updated= hook (payload =buffer=) fires after each installed publish.
 
-*LS-2 (2026-08-06).* As designed, with one structural correction. The code is =iota-lua/lsp.rs= (registry, ensure, sync ledger), =runtime/core/lsp.lua= (policy wrappers, hooks, commands), and =ChildTransport= and the snapshot-carrying =Outgoing= channel in =iota-lsp=. 11 integration tests against the scripted peer; live smoke on this repository: rust-analyzer ready, =:lsp-status= row, didOpen/didChange logged. Findings:
+=lsp-next-diagnostic= and =lsp-prev-diagnostic= move the primary cursor to the next or previous diagnostic, wrapping around, and show the first line of its message. Moving the cursor onto a diagnostic by other means shows nothing.
 
-- *Dirty is derived, not set by the mutation path.* §5 put the dirty
-  flag on the buffer's single mutation path; as built, =note_edits=
-  runs in the server's =after_segment= — where every edit source ends
-  its segment — and derives dirty from =version ≠ last_flushed=.
-  Invariant #3 stays untouched, the cost is a few u64 compares per
-  segment, and the serve loop's deadline math is untouched too (the
-  deadline is a scheduler sleep job ringing the doorbell). The barrier
-  works off the version compare alone, so a same-segment edit +
-  request still flushes correctly regardless of sweep timing.
-- *didOpen waits for =Ready= and snapshots at send time*: a buffer attached while the server boots opens with whatever text it holds when =initialized= lands, so nothing typed during boot is lost or needs a catch-up flush.
-- *Ensure is also the detach path.* One idempotent resolution covers
-  attach, =:e= replacement (didClose old → didOpen new, same
-  instance), language switches, and buffers that stopped matching;
-  didClose is ordered behind a final flush of pending changes.
-- *The transport factory is where the L-1 trait pays off*: ensure spawns through a factory stored in =LspState=; production is =ChildTransport::spawn= (landed here, per the LS-1 deferral), integration tests swap in the scripted peer. Child stderr is discarded (=Stdio::null=); capture is deferred (trigger: a real debugging need).
-- *Dead instances stay listed* with inert sync entries (every send
-  requires =Ready=), which satisfies no-auto-restart literally: later
-  ensures attach inertly to the dead instance until =:lsp-restart=
-  drops it and re-ensures its buffers against a fresh spawn, or until it
-  has been without a buffer for as long as an idle one is kept (§4).
-- Server-initiated requests are declined with MethodNotFound until a handler exists. rust-analyzer falls back to initializationOptions when =workspace/configuration= fails, and that is exactly the L-7 settings passthrough.
-- The registry is stored Rust-side behind =iota.lsp.register= (still Lua-fed policy); embeddings without =lsp::install= get inert soft-fails from every =iota.lsp.*= wrapper.
-- The =buffer-save= typed event (E-2's gap) is fired by the base save command on a completed write; core/lsp.lua bridges it to flush-then-didSave. A save that finds the buffer's path different from the one it was last attached under (save-as, a scratch buffer's first save) re-runs ensure first, so the server gets didClose for the old name and didOpen for the new one before the didSave.
+=lsp-diagnostics= lists the diagnostics of all attached buffers as =path:line:col: severity: message= rows in the results window, sorted by path and position. =<cr>= jumps and =q= closes. Each client has one results window, shared with project search and the lists below, and it holds whatever filled it last (=docs/search.org=).
 
-*LS-3 (2026-08-24).* As designed: =iota-lua/diagnostics.rs= (store, publish install, paint merge, bulk reads), the publish gate and clears in =iota-lua/lsp.rs=, the render seam in =iota-server/render.rs=, policy/navigation/list in =runtime/core/lsp.lua=, =diagnostic.*= theme groups, vim =]d=/=[d=. Eight store tests, three scripted-peer integration tests, one cross-crate merge-order test; live smoke: rust-analyzer on a scratch crate painted a curl-underline squiggle in error red and a dotted hint under the related span, and both survived a same-line edit without flickering in the very next render, before any republish. Findings:
+* Requests
+A request is made for the primary cursor (see =docs/multiple-cursor-semantics.org=). The command sends it, then parks by yielding ={ __effect = "lsp", token = token }=, so the editor stays responsive. The response is held in Rust under the token and converted to Lua values only when the command resumes, because a response can be megabytes of JSON of which Lua needs a few rows. The usual staleness rules for yielding commands apply.
 
-- *The stale-buffer drop became a version-equality gate.* A publish installs only when its carried version equals the last flushed version /and/ the buffer has not typed ahead of that flush. Current text *is* then the flushed snapshot, so L-5's conversion confinement needs no retained snapshot at all. A dropped publish leaves the previous set painted (its marks kept it current), and the next debounced flush provokes a fresh publish, so staleness is bounded by the debounce plus server think time.
-- *Repainting without damage uses a buffer-scoped epoch*, the overlay-epoch mechanism one level down: =RenderState= compares =diag_epoch= and re-snapshots, so splits and mirrors each notice a publish on their own; =lsp::drain= returns the changed buffers and the server runs the AL1-7 window render over them. Clears from command context (detach, =:lsp-restart=) ring the waker so the next drain repaints.
-- *Mark gravity: start After, end Before.* Typing at either edge of a squiggle neither absorbs the new text nor extends the range; typing inside stretches it. A zero-width diagnostic widens over the character at its position (EOF stays a point).
-- *Severity styles are four =style_for_group= crossings per publish*,
-  named through =iota.lsp.diagnostic_groups= with canonical
-  =diagnostic.*= fallbacks. A missing theme entry leaves that severity
-  unpainted but still counted and navigable.
-- *The flat-span merge replaces, it does not compose*: a squiggle span
-  paints over the syntax span beneath it (default fg + underline), the
-  same semantics search overlays have always had. Underline-over-color
-  compositing would be new paint machinery; declined at alpha.
-- *The list reuses SR-6 wholesale*: =iota.project.results_session= is now exported, rows are =path:line:col: severity: message=, so the existing jump parser and =search-results= mode work unchanged. There is one results window per client, whichever command filled it last.
+A request has no timeout. =C-g= cancels it: the pending entry is removed, the server gets =$/cancelRequest= if it has not answered, and a late response is dropped. The same sweep discards staged edits, closes the buffers loaded for them, and drops code action lists.
 
-*LS-4 (2026-08-24).* As designed: the =lsp= effect arm beside =search_wait= in the dispatcher, the pending-request staging inside =LspState= (=__request= / =__take= / =__position_offset= bindings), a =supports()= capability probe and =uri_to_path= in =iota-lsp=, shims and the four commands (+ =lsp-hover-doc=) in =runtime/core/lsp.lua=, vim =K=/=gd=/=gr=, and the =clear_requests= step appended to the C-g sweep. Seven scripted-peer integration tests, one server-level wake-segment test, normalization/capability/uri unit tests; live smoke: rust-analyzer hover on stdlib =String= (171 lines → headline + overflow split), signature echo, =lsp-definition= landing the caret on =helper= in another file through the io-effect edit path, references listing an open-buffer row (byte-exact, with text) beside an unopened-file passthrough row. Findings:
+A function that fails returns =nil= and ={ code, message }=, and the commands show the message. A =nil= with no error means the server had nothing to offer.
 
-- *Parking works like =search_wait=, without a job.* The effect arm registers a waiter closure; the wake path stages the correlated response into the pending map and fires it. There is no tokio job and no new wake source, and cancellation belongs wholly to the C-g sweep. A waiter registering against an already-staged (or already-evicted) token fires immediately, so a command can never park past its own answer.
-- *Requests require =opened=, not just =Ready=.* §4's
-  queue-behind-initialize would name a document the server has never
-  seen — the LS-2 as-built defers didOpen until =Ready= — so a booting
-  attachment fails fast as =not_ready= instead. The §9 code list
-  gains =not_ready=, =lsp_error=, and =cancelled= beside =lsp_down= /
-  =unsupported=.
-- *The shims split policy from mechanism at the cursor.* Lua passes =(buffer, kind, primary head offset)= (which cursor asks is L-8 policy), and the engine handles encoding: =offset_to_position= for params, the LS-3 converter (now shared from =lsp.rs=) for results.
-- *Location rows resolve against open buffers at take time.* The sync ledger's path→buffer map (paths absolute and normalized, so a server's own escaping of a URI does not matter) gives byte-exact 1-based columns plus line text in one bulk crossing; unopened files pass wire coordinates through (display drift for utf-16 servers accepted, clamped at jump). Rows keep the wire =character= so the cross-file jump re-resolves exactly via =__position_offset= after the load. A same-path check picks caret-move or the io-effect edit (the =:e= model: the jump's load detaches the old document and opens the new one on the same instance).
-- *=restart_for= synthesizes =SERVER_DIED= for its in-flight ids*, because dropping the instance aborts the reader that would have done it, and without the sweep its parked commands would hang until C-g. Crash EOF needs nothing: the LS-1 orphan synthesis resumes them =nil, lsp_down=.
-- *The first wake-segment window creation exposed a client-cache bug*: render-inferred focus (kept for the F-3 mirror attach) clobbered the layout's authoritative focus when a resumed segment re-rendered every owner window. =iota-client= now infers focus only for views outside the announced layout (exactly the mirror case), and a server test pins the wake-segment fill (layout → status → content) end to end. The server was already correct; the protocol did not change.
-- *Hover overflow is one stashed string.* =lsp-hover= echoes the headline plus a line count; =lsp-hover-doc= fills the SR-6 results session with the stashed contents. That is the "on-demand split", with no new machinery. =lsp-signature= exists as a command (§9's list omitted it; a command is its only trigger until Phase 8).
+| Code           | Meaning                                                      |
+|----------------+--------------------------------------------------------------|
+| =unavailable=  | The LSP layer is not installed.                              |
+| =no_server=    | No server is attached to the buffer.                         |
+| =not_ready=    | The server is still starting.                                |
+| =lsp_down=     | The server has exited.                                       |
+| =unsupported=  | The server does not declare the capability. Nothing is sent. |
+| =lsp_error=    | The server returned an error or an unusable response.        |
+| =cancelled=    | The request or staged edit was discarded.                    |
+| =stale=        | A target changed, so an edit was not applied.                |
+| =io_read=      | A file needed for an edit could not be loaded.               |
+| =spawn_failed= | The server could not be started (from =ensure= and restart). |
 
-*LS-5 (2026-08-24).* The L-9 three-stage apply, built as designed: mutating kinds in the same =__request=/=__take= cycle, workspace edits staged in =LspState= (Lua sees a summary, never the edits), a gather driven from =runtime/core/lsp.lua= over new *buffer-level* io primitives (=stage_read= / =apply_load= / =stage_save= / =commit_save= / =close= on =BufferHandle=, which are the view methods minus the acting-view normalize), and an all-or-nothing =__apply_edit= with one =transact_buffer= undo node per buffer. Code actions stash the raw response in Rust and prompt titles; the pick stages an edit, sends =workspace/executeCommand=, or parks again on =codeAction/resolve=. The whole slice adds no new effect kinds. Ten scripted-peer integration tests + workspace-edit/conversion unit tests + capability tests; live smoke: rename across two files (=util.rs= unopened: loaded, edited, saved to disk, closed; echo =renamed in 2 buffers (1 loaded, saved)=), =formatted (1 edit)=, and a numbered pick applying "Replace qualified path with use" (2 edits) from rust-analyzer. Findings:
+** Hover and signature help
+Both show in a panel at the cursor. The panel closes when the buffer changes or the cursor leaves the line, so a response that arrives after either is not shown.
 
-- *The guard anchors to the request-time flushed snapshot, not
-  "last-flushed".* L-9's literal check races the debounce: an edit +
-  flush landing mid-request re-equalizes =version ==
-  last_flushed_version= while the response is stale. =__request= for
-  mutating kinds snapshots every opened buffer's flushed version into
-  the pending entry; stage and apply both compare against that. The
-  same broadening applies to the barrier: a mutating request flushes
-  /every/ opened buffer of the instance (the server computes
-  cross-file edits), not just the requester's.
-- *Open-but-unattached buffers are guarded too.* A target path held by a buffer outside the sync ledger (the server computed from disk) is sound only while unmodified. A modified buffer is refused as =stale= at stage time; a clean one has the edit applied to it (left modified, not saved), anchored at its current version.
-- *=Buffer::apply='s batch overlap rule is wrong for LSP edits*: a replace whose start ties a zero-width insert would be dropped as "overlapping" by the conservative §3.4 rule. The apply runs each TextEdit as its own mini-batch in descending position order inside one =transact_buffer= node, which keeps each edit correct, gives one undo node per buffer, and keeps same-position inserts in spec order. Overlap and inversion are validated for /every/ file before /any/ buffer is touched.
-- *The staging owns the gather buffers.* =__adopt= records each detached load against its staged edit, so every abort path (stage refusal, apply failure, Lua-side io failure via =__discard_edit=, and the C-g sweep) closes them. The one leak window is C-g while parked on a post-apply /save/ (staging already consumed); it is bounded and accepted.
-- *=codeActionLiteralSupport= is required*: rust-analyzer withholds its entire assist catalog from clients that omit it, and the scripted peer could never notice; only the live smoke did. The §4 capability set now declares it plus =workspaceEdit.documentChanges= (both encodings normalize; resource operations refuse the whole edit rather than half-applying). Named gap: server-initiated =workspace/applyEdit= is unhandled, so a command-only action whose effects arrive that way executes but applies nothing.
-- *Prompts reach the debug client one action-tick late*: the server renders before it relays client requests, so a scripted session answers a prompt on the line after a refresh, not after the =:cmd=. Recorded here because the next scripted smoke will otherwise trip over it again.
+Hover text is shown as plain text, without rendering its Markdown. When it is longer than =panel.max_height=, the last row says how many lines are left, and =lsp-hover-doc= opens the whole text in the results window.
 
-*LS-6 (2026-08-24).* Workspace symbols, the permanent =measure_lsp= harness, the churn form of the C-g sweep verification, and the L-11 checkpoint verdict. Two new scripted-peer tests + the =#[ignore]='d harness; clippy 0; corpus untouched at 34 pins. Live dogfood on this repository: rust-analyzer over =crates/iota-server=; =lsp-symbols merge_spans= put two rows in the results buffer in server relevance order (=crates/iota-lua/diagnostics.rs:390:8: merge_spans [function]= first); and the gate (a) composed =:bench= below.
+Signature help shows the label with the active parameter highlighted, and the first line of its documentation.
 
-*The checkpoint (L-11): PASSED.* All numbers are main-thread cost in a release build against the scripted peer (which answers instantly, so no server think time can hide in them); the composed number is the live dogfood. Run: =cargo test -p iota-lua --release measure_lsp -- --ignored --nocapture=.
+** Definition, references and symbols
+=lsp-definition= jumps directly when there is one target. A target in another file switches the window to that file's buffer, opening it if needed. Several definitions, and all references (including the declaration), are listed in the results window as =path:line:col: text=, sorted by path and position. The line text is filled in only for files attached to a server.
 
-- *Gate (a) — keystroke p50 ≤ 1 ms with sync active: PASS.* Harness, 200 KiB attached buffer: arming sweep p50 2 µs, no-op sweep p50 0 µs, flush p50 0 µs. The flush is "free" because the rope snapshot is an O(1) persistent-structure share and rope→JSON serialization happens on the writer task. The zero comes from the design and is not a measurement gap. Composed live form (=:bench 200 x= on the 227 KB =crates/iota-server/lib.rs=, tree-sitter + rust-analyzer sync both active): p50 783 µs, p90 1.5 ms. This is AL-1's 666 µs syntax-only datum re-measured per §11 on a bigger buffer, and it is still inside the budget. §11's other regression gate also holds like-for-like: scratch =:bench= p50 ~357 µs with rust-analyzer registered vs ~358 µs with no LSP config at all (same binary, three runs each), so the machinery costs an unattached keystroke nothing measurable.
-- *Gate (b) — doorbell→painted diagnostics ≤ one frame: PASS.* Install + 40-line viewport paint: 100 diagnostics 452 + 42 µs; 1 000: 3 981 + 54 µs; 5 000: 12 079 + 67 µs. Install is linear in count, so the frame budget is what /sets/ =DIAGNOSTIC_CAP=: 5 000 fits a 16.7 ms frame with ~27% headroom and double would not. The cap is now a derived constant rather than a provisional one.
-- *Gate (c) — request round trip µs-class on the main thread: PASS.* Hover exemplar: send p50 10 µs (dispatch, barrier no-op, position encode on the large rope, params, writer-queue send, park), stage p50 1 µs (the drain that lands the response and fires the waiter), resume p50 2 µs (take + normalize + command tail). That is ~13 µs total. Every remaining millisecond a user ever waits belongs to the server process, which is the claim the architecture makes.
+=lsp-symbols= asks the server of the current buffer for the workspace symbols that match a query. An empty query asks for all of them. Rows read =path:line:col: name [kind] — container= and keep the server's order, which is by relevance.
 
-/Verdict: the two-domain model stands. No revisit before beta./
+A jump clamps a position that is past the end of the line or file. For a UTF-16 server, the column listed for a file that is not attached counts UTF-16 units, so a jump from the list can land off target on a line with non-ASCII text.
 
-Findings:
+* Edits from the server
+Rename and formatting apply the server's edits whatever the number of cursors, and the cursors move with the text. A refused edit is not retried: an edit computed against text that has since changed is for the user to ask for again.
 
-- *=iota.lsp.symbols= takes the view.* §9's =symbols(query)= was unimplementable as written: =workspace/symbol= is instance-scoped and /something/ must pick the instance. As built it is =symbols(view, query)=: the view's buffer routes, the same answer every other shim gives. Empty query is legal and means "everything, server-ranked"; only a canceled prompt (nil) aborts, unlike rename where the empty string also cancels.
-- *Symbol rows carry the symbol, not the line.* The =LocationRow= structure is reused with =text= overridden to =name [kind] — container=. Unlike definitions/references, there is /no path sort/: the server's order is relevance order, and sorting it away would discard information. The SR-6 jump grammar only parses the =path:line:col:= prefix, so the rest of the row is free-form.
-- *The churn test's third case is the instructive one.* An action stash whose command already finished (the user saw the numbered prompt and hit C-g instead of answering) leaves /no parked coroutine/, so only the sweep's staging pass can find it. The test ran six interleaved rounds of parked-request / mid-gather / orphan-stash residue, sweeping each, with each canceled round's response racing in late. It ended with no pending entries, no staging, no leaked buffers and no resumed ghosts.
-- *Root resolution is surprising the first time.* The dogfood's =:lsp-status= shows the instance rooted at =crates/iota-server=, because L-7's marker walk stops at the /nearest/ =Cargo.toml= (the crate manifest) rather than the workspace root. rust-analyzer expands to the containing cargo workspace on its own, so symbols still span the repo. The behavior is correct; it is recorded here because it reads like a bug in the status line.
+** Formatting
+=lsp-format= formats the whole buffer and makes one undo step. It sends the length of the buffer's indent unit as =tabSize= and always sets =insertSpaces=. In a buffer set to use tabs, the server is therefore asked for spaces with a width of 1.
 
-*RR-2 (2026-09-10).* A malformed =TextEdit= (missing range or =newText=, a line/character that isn't a non-negative integer, or an edit-list container that is present but not an array; =null= and an absent key still mean "no edits") now refuses the whole batch it belongs to. This is the same L-9 policy resource operations already got. Rename and code-action workspace edits, formatting, and completion's eager and resolved =additionalTextEdits= all normalize through =normalize_text_edits=, which returns a =Result= instead of dropping the bad entry, so one unreadable edit reads as one user-visible refusal rather than a silently half-applied change. Navigation (=position_to_offset_in=) keeps clamping: that path does not trust an LSP response to be internally consistent.
+** Rename and code actions
+=lsp-rename= asks for the new name and applies the workspace edit the server returns, then reports how far it reached, for example "renamed in 3 buffers (1 loaded, saved)".
+
+=lsp-code-action= asks for the actions at the cursor, passing the diagnostics there as context, and lists their titles in a panel. The view enters the =pick= state:
+
+- =C-n= or =<down>= and =C-p= or =<up>= select, and =<cr>= or a click applies.
+- =1= to =9= apply that entry directly.
+- =<esc>= or =C-g= cancels. Other keys and pastes are ignored.
+
+The keys run =lsp-code-action-next=, =lsp-code-action-prev=, =lsp-code-action-apply= (which takes an entry number as an optional argument) and =lsp-code-action-cancel=. =pick= is a state because the packages bind these keys in their state keymaps, which outrank mode keymaps.
+
+An action may carry an edit, carry a command to run with =workspace/executeCommand=, or need =codeAction/resolve= first. When it has both an edit and a command, only the edit is applied. A command whose effect comes back as =workspace/applyEdit= changes nothing, because iota refuses that request.
+
+** Confirmation
+Before applying a rename or code action, the editor may list the files in an "Edit preview" results window (=<path>  <n> edits  open|load=) and ask a question such as "Apply 4 edits in 2 files? (y/n)". The =lsp.confirm_edits= setting decides when:
+
+- =multi= (default) :: When the edit reaches more than one file, or a file that is not open.
+- =always= :: Every time.
+- =never= :: Never.
+
+After the apply, each row shows =edited=, =saved=, =kept: <reason>= or =not applied=, and =<cr>= opens the file. If a file that was to be loaded is opened while the question is waiting, the edit is refused as =stale=. Formatting and completion imports do not ask.
+
+** Applying a workspace edit
+An edit is applied to all of its files or to none. The server's edits stay in Rust, and Lua gets a summary of the files.
+
+1. When the response arrives, it is checked. A malformed text edit (a missing range or =newText=, a position that is not a non-negative integer, an edit list that is not an array), a resource operation (create, rename or delete a file) or a URI that is not a file refuses the whole edit, so that no fragment of it is applied.
+2. Each target gets a guard. An attached buffer must still be at the version flushed when the request was made. A comparison with the last flushed version would not do, because an edit and its flush during the request would pass it. An open buffer that is not attached must be unmodified.
+3. Files with no buffer are loaded into buffers without a view, through the same IO path as opening a file.
+4. In one step that does not yield, every guard is checked again, including that each loaded file is still the one that was on disk when the edit was staged, and every file's edits are validated as ordered and not overlapping. Only then is anything changed. Each buffer gets one undo step.
+5. Loaded buffers are saved and then closed. Buffers that were already open are left modified and unsaved.
+
+Each text edit is applied as its own batch, from the end of the file backwards, because a batch that holds both a replacement and an insert at its start drops one of them as overlapping.
+
+A loaded buffer is closed only after its write is confirmed, since it holds changes the user never typed and could not redo. If the save is refused or fails, the buffer is kept and the message names every such path with its code. The first four also get a window, and the rest can be reached with =list-buffers=. For =lossy_load= the reason in the file's preview row and in =failed= says that ~buffer:acknowledge_lossy_load()~ overrides it. =C-g= during these saves leaves the remaining buffers open, and a write already started finishes or fails on its own.
+
+* Completion
+=runtime/core/lsp.lua= registers the =lsp= completion source, which is active for a buffer whose server declares completion. The server's trigger characters become the source's. See =docs/completion.org= for sessions, filtering and accept.
+
+The =additionalTextEdits= of an item, typically an added import, can arrive with the list or through =completionItem/resolve= at accept. Edits that arrive with the list are converted against the text the request was made with, moved past anything typed since, and applied before the main edit in the same undo step. They are refused if the text changed in any other way or if they overlap the completed word. Edits from a resolve are computed after the insert, so they are applied like a workspace edit, without asking. A tolerant stripper reduces snippet syntax to plain text for servers that send it anyway.
+
+* Lua surface and commands
+#+begin_src lua
+iota.lsp.register(spec)
+iota.lsp.ensure(buffer)          -- server name; nil if none applies; nil, err on spawn failure
+iota.lsp.instances()             -- { { name, root, state, buffers }, ... }
+
+-- These send a request and yield.
+iota.lsp.hover(view)             -- { contents }
+iota.lsp.signature(view)         -- { label, parameters = { { start, stop } }, active_parameter?, documentation? }
+iota.lsp.definition(view)        -- { locations = { { path, line, col, character, text } }, utf16 }
+iota.lsp.references(view)        -- as definition
+iota.lsp.symbols(view, query)    -- as definition; text is the symbol
+iota.lsp.rename(view, name)      -- edit summary: { edit, files = { { path, open, edits } } }
+iota.lsp.format(buffer)          -- edit summary
+iota.lsp.code_actions(view)      -- { pick, titles }
+
+iota.lsp.apply_edit(summary, ctx) -- { applied, buffers, loaded, saved, failed } or nil, err; yields
+#+end_src
+
+=apply_edit= does not ask for confirmation; the commands do that before calling it. =failed= is a list of ={ path, code, message }=. Without a =ctx= that has a client, kept buffers get no window.
+
+| Command                                      | vim key    |
+|----------------------------------------------+------------|
+| =lsp-hover=                                  | =K=        |
+| =lsp-hover-doc=                              |            |
+| =lsp-signature=                              |            |
+| =lsp-definition=                             | =gd=       |
+| =lsp-references=                             | =gr=       |
+| =lsp-symbols=                                |            |
+| =lsp-diagnostics=                            |            |
+| =lsp-next-diagnostic=, =lsp-prev-diagnostic= | =]d=, =[d= |
+| =lsp-rename=                                 |            |
+| =lsp-format=                                 |            |
+| =lsp-code-action=                            |            |
+| =lsp-status=, =lsp-restart=                  |            |
+
+The other packages bind none of these, apart from the keys of the =pick= state.
+
+* Limits
+- One server per buffer, with no routing of capabilities between servers.
+- Sync is always full text.
+- No range formatting, semantic tokens or inlay hints.
+- =workspace/didChangeWatchedFiles= is not sent.
+- Progress and log messages from the server are not shown, a crash shows no message in the editor, and the server's stderr is discarded.
+- =workspace/applyEdit= and =workspace/configuration= are not handled.
+
+* Tests and performance
+=iota-lsp= has unit tests for framing, transport and lifecycle. The engine is tested in =crates/iota-lua/lsp.rs= and =diagnostics.rs= against =ScriptedPeer=, an in-memory server that is part of the crate's public API, so no mock binary is needed.
+
+A request costs about 13 µs on the main thread, so the delay a user sees is the server's. The ignored =measure_lsp= test measures sync, publish install and request costs: ~cargo test -p iota-lua --release measure_lsp -- --ignored --nocapture~.

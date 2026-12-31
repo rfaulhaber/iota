@@ -2,7 +2,7 @@
 
 A text editor with a Rust core and a Lua runtime.
 
-Nearly all of the editor's behavior is written in Lua: cursor movement, keybindings, modes, operators and window management. Your =init.lua= uses the same API the editor itself is built from. The Rust core provides rope buffers, a tree-structured undo, tree-sitter, and an async runtime that keeps background work from blocking a keystroke. The editor is split into a client and a server that talk over a frozen protocol, and the terminal UI is the first client of that protocol.
+Nearly all of the editor's behavior is written in Lua: cursor movement, keybindings, modes, operators and window management. Your =init.lua= uses the same API the editor itself is built from. The Rust core provides rope buffers, a tree-structured undo, tree-sitter, and an async runtime that keeps background work from blocking a keystroke. The editor is split into a client and a server that talk over a frozen protocol, and the terminal UI is a client of that protocol like any other.
 
 #+BEGIN_QUOTE
 ⚠️ *Warning:* This is an experiment with both text editing and vibe coding, and is not intended to be suitable for production. Do
@@ -10,9 +10,9 @@ not take this project too seriously! Use at your own risk!
 #+END_QUOTE
 
 #+begin_quote
-*1.0.* Editing, syntax highlighting, structural navigation, search and replace, splits, LSP and completion, the vim, emacs and default keymaps, explainable keys and help, macros, a buffer switcher and jump list, workspaces and sessions, crash recovery, a user manual. Known gaps are listed in [[file:KNOWN-ISSUES.org][=KNOWN-ISSUES.org=]].
+Known gaps are listed in [[file:KNOWN-ISSUES.org][=KNOWN-ISSUES.org=]].
 
-What 1.x promises: the wire protocol stays frozen; the Lua API documented as stable in the manual changes only additively; the command-line flags, the environment variables and the config and state directory layouts stay put; a 1.x iota reads any 1.x session or journal file; and the shipped packages' default bindings change only with a [[file:CHANGELOG.org][=CHANGELOG.org=]] entry. The full statement heads the changelog.
+What 1.x promises: the wire protocol stays frozen; the Lua API documented as stable in the manual changes only additively; the command-line flags, the environment variables and the config and state directory layouts stay put; a 1.x iota reads any session or journal file that an earlier 1.x wrote; and the shipped packages' default bindings change only with a [[file:CHANGELOG.org][=CHANGELOG.org=]] entry. The full statement heads the changelog.
 #+end_quote
 
 * What's different
@@ -23,9 +23,10 @@ What 1.x promises: the wire protocol stays frozen; the Lua API documented as sta
 - *A choice of editing models.* States, operators, motions, text objects, counts and registers are engine primitives that favor no particular editor. The default keymap is modeless, in the style of desktop editors. =require("vim")= loads modal editing, and =require("emacs")= loads the emacs model (movement, kill ring, mark and region, =C-x= prefixes, =M-x=). The same primitives are meant to express kakoune and helix styles.
 - *Built-in help.* =<f1>= opens a help index built from what is loaded; =help <word>= searches commands, settings, keys, modes and hooks; =describe-key= says what a key does right now and why; and pausing after a prefix key shows what can follow. The manual's key tables are generated from the same data.
 
-* What works today, what doesn't
+* Features
 | Editing, multiple cursors, tree undo                 | ✅             |
 | Syntax highlighting + injections, indentation        | ✅             |
+| Structural navigation and selection                  | ✅             |
 | Incremental search, project search, replace          | ✅             |
 | Splits/windows, mouse, clipboard, bracketed paste    | ✅             |
 | Tabs at a client-chosen width, horizontal scroll     | ✅             |
@@ -53,7 +54,7 @@ Linux and macOS are supported and in daily use. Windows builds and passes the fu
 - *Release archives* for Linux (x86_64, aarch64), macOS (x86_64, Apple
   silicon) and Windows (x86_64) are attached to each tagged release,
   with a =SHA256SUMS=.
-- *Cargo*, with stable Rust — the grammars are compiled in:
+- *Cargo*, with stable Rust and a C compiler (Lua and the grammars are compiled in):
   #+begin_example
   cargo install --git https://github.com/rfaulhaber/iota iota
   #+end_example
@@ -65,7 +66,7 @@ On Linux the GUI can be started from an application launcher. Installing the fla
 
 * Quick start
 #+begin_example
-iota                 # scratch buffer, the default keymap
+iota                 # the project's last session, or a scratch buffer
 iota src/main.rs     # open a file
 iota --debug         # line-oriented debug client / protocol REPL
 #+end_example
@@ -88,8 +89,8 @@ Every breaking change to the Lua API is listed under /Breaking/ in the changelog
 * Documentation
 | [[file:docs/manual/][=docs/manual/=]]                     | The user manual: getting started, configuration, keys, extending, the Lua API |
 | [[file:ARCHITECTURE.org][=ARCHITECTURE.org=]]             | Overview: client/server, two-domain async, Rust/Lua boundary, the crates |
-| [[file:DESIGN.org][=DESIGN.org=]]                         | Authoritative technical design                                       |
-| [[file:docs/][=docs/=]]                                 | Design notes per subsystem (keymaps, tree-sitter, search, LSP, completion, …) |
+| [[file:DESIGN.org][=DESIGN.org=]]                         | The technical design                                                 |
+| [[file:docs/][=docs/=]]                                 | One document per subsystem (keymaps, tree-sitter, search, LSP, completion, …) |
 | [[file:CONTRIBUTING.org][=CONTRIBUTING.org=]]             | Building, testing, and how changes land                              |
 
 * License

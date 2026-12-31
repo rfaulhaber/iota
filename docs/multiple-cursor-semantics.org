@@ -1,254 +1,126 @@
-#+TITLE: Multiple-Cursor Semantics — Design
+#+TITLE: Multiple cursors
 #+STARTUP: overview
 
-#+begin_quote
-*Status: design draft (opened 2026-06-30).* The authoritative, exhaustive treatment promised by =DESIGN.org= §3.4 and decision #7: cursors × operators × counts × registers × undo × LSP × *views × clients*, plus the degenerate cases. Grounded in the code that exists today: the cursor/mark model (=crates/iota-core/cursor.rs=), batch edit normalization (=Buffer::apply=), undo with acting-view cursor snapshots (D6), and the keymap resolution layer (=docs/keymap-state-mode.org=, Slices A/B). Where this doc and =DESIGN.org= disagree on detail, =DESIGN.org= wins on scope; this doc wins on multi-cursor specifics until folded back. Prerequisite for keymap *Slice C* (operators/motions/text objects), which evaluates resolved operations *per cursor*.
+A view holds a list of cursors, and editing works on all of them as one step. The cursor set is in =crates/iota-core/view.rs= and =cursor.rs=, batched edits are in =crates/iota-core/buffer.rs=, and the per-cursor operator step is in =runtime/core/operator.lua=.
 
-Per the Phase 0 timebox: ~70% right, corrected by Slice C code. Sections
-tagged /(speculative)/ name a decision the implementation will likely revise.
-#+end_quote
+* The cursor set
 
-* 1. The model: "a list of cursors, usually with one element"
-The command model never special-cases a single cursor. A [=View=] owns a
-*non-empty, ordered list* of [=Cursor=]s with one designated *primary*
-(=crates/iota-core/view.rs=). A single-caret editor is the =len == 1= case of
-the same code path; multi-cursor is not a mode.
+Every view has at least one cursor, and one of them is the primary. One cursor and many go through the same code, so there is no multiple-cursor mode.
 
-A cursor is =(anchor: Mark, head: Mark, kind)= where =kind ∈ {CharWise, LineWise, BlockWise}= and =head == anchor= means no selection (an [[file:cursor.rs][ordinary caret]]). Both ends are *marks*, so every cursor remaps across every applied edit — including edits driven by /other/ views of the same buffer — without the command doing anything (DESIGN §3.1, §4.3). This is the single most important property in this document: *multi-cursor correctness is mostly a consequence of cursors being marks*, rather than of bookkeeping written for each operation.
+A cursor is an anchor, a head and a kind. When anchor and head are equal it is a caret, and otherwise they bound a half-open selection. Both are buffer marks, so every cursor follows every edit, including edits made through another view, without any command doing anything. The marks have right gravity: text inserted at a caret pushes the caret along instead of leaving a selection behind it.
 
-Marks use right gravity (=Bias::After=) so that inserting at a collapsed cursor
-pushes the caret along rather than splitting it into a spurious selection
-(cursor.rs =Cursor::new=).
+The kind is =char=, =line= or =block=. No operation treats them differently, and the bundled packages make only =char= cursors.
 
-* 2. Cursor-set invariants
-These hold between commands (a command may transiently break them and must
-restore them, via =View::normalize=, before returning):
+** Invariants
 
-1. *Non-empty.* A view always has ≥1 cursor. =remove_cursor=/=collapse=
-   refuse to drop the last one (=Error::LastCursor=).
-2. *Ordered by caret.* Cursors are kept sorted by head offset (display order)
-   so render, undo snapshots, and reverse-positional edit ordering are
-   deterministic.
-3. *Valid primary.* The primary index always points at a live cursor; it is
-   preserved by identity across =normalize= (the cursor at/after the previous
-   primary's caret).
-4. *Disjoint.* No two cursors coincide. After any command that moves or adds
-   cursors, =View::normalize= sorts and *merges* cursors with identical
-   =(anchor, head)=, freeing the merged-away marks.
+Between commands:
 
-*Decision — merge rule (MC-1).* v1 merges only /exactly coincident/ cursors (same anchor and same head), matching =View::normalize= today. Overlapping but non-identical /selections/ are left distinct in v1; merging them into their union is a later refinement /(speculative)/, because it interacts with operator semantics (§4) and is easy to get subtly wrong (which kind/primary wins).
+- A view has at least one cursor. Removing the last one is an error.
+- Cursors are sorted by head offset.
+- No two cursors have the same anchor and head. =View::normalize= sorts the set, merges such pairs and frees their marks.
+- The primary is one of the cursors. After sorting, it is the first cursor at or after the old primary's caret.
 
-* 3. Two axes: resolution is per-view, evaluation is per-cursor
-This section covers where the keymap layer (=docs/keymap-state-mode.org=) and this doc meet.
+Selections that overlap without being identical stay separate.
 
-- *Resolution is per view.* One active state, one pending token sequence, one
-  count, one register selection per view (the =InputRouter= keys all of this by
-  =ViewId=). The user types =3dw= /once/; it resolves /once/.
-- *Evaluation is per cursor.* The resolved operation — a motion, an operator
-  - motion, a self-insert — is applied to *every* cursor in the view.
+* Resolving once, acting at each cursor
 
-So =3dw= with 5 cursors is *one* resolution (operator =d=, motion =w=, count 3) evaluated five times (each cursor deletes 3 words). Counts apply per cursor
-(DESIGN §3.4); they are not divided among cursors.
+Keys are resolved once per view: there is one state, one pending sequence, one count and one register, however many cursors there are. The motion or operator that results is then evaluated at every cursor. =3dw= with five cursors deletes three words at each of them, since a count applies to each cursor and is not shared out. Operator-pending is a state of the view, so two views can be in the middle of different operators.
 
-The dispatch context (={ view, buffer, count, register, state, key }=) is view-scoped. A command that wants multi-cursor behavior iterates the view's cursors itself, via the Lua cursor API; a command that ignores them operates on the primary. As of *Slice C-3a*, =view:insert=/=delete_backward=/ =delete_forward= evaluate *per cursor* (gather one edit per caret, apply as one batch — §4.1, §5.2), so self-insert and basic deletes fan out to every caret; operators already did (Slice C). A single cursor is just the =len==1= case.
+A command that yields and is then canceled with =C-g= is not resumed, so edits it had gathered are never applied.
 
-* 4. Operators × cursors
-Per DESIGN §8.2, the Slice C primitives are:
+In vim, a motion that fails at the primary cursor cancels the operator. A cursor other than the primary where it fails is skipped.
 
-- *Motion*: =(cursor, count) -> region=. Pure, no edits. Evaluated per cursor.
-- *Operator*: =(region, ctx) -> edits/effects=. Evaluated per cursor.
-- *Text object*: =inner=/=around= region constructors. Per cursor.
+* One batch per command
 
-** 4.1 The per-cursor gather, single batch apply
-The execution order (the multi-cursor form of "gather async, apply sync", §4.2, and the only safe ordering given =Buffer::apply=):
+A command computes all its edits against the text as it was before any of them, then applies them in one call. Applying them cursor by cursor would move the offsets that the later cursors were computed from.
 
-#+begin_example
-1. Snapshot the view's cursor set (resolved offsets) — the logical "before".
-2. For each cursor c (in any order):
-     region_c = motion(c, count)         -- or textobject(c)
-     edits_c  = operator(region_c, ctx)  -- EditOp intentions, no application yet
-3. Concatenate all edits into one batch.
-4. Buffer::apply(batch)  -- ONE call: reverse-positional sort, overlap drop,
-                            one version bump, one undo node (§6).
-5. Reposition each cursor from the AppliedEdits (§5), then View::normalize.
-#+end_example
+=Buffer::apply= takes the batch:
 
-Motions/operators compute against the *same before-snapshot*, not against a buffer being mutated cursor-by-cursor. If each cursor applied its edit immediately, cursor /k+1/'s offsets would be invalidated by cursor /k/'s edit. Gathering first and applying once is what makes per-cursor evaluation well-defined. (Marks would also remap, but gather-then-apply keeps the /motion/ inputs stable, which marks alone do not guarantee.)
+- It checks every edit first. If one is out of bounds, inverted or inside a character, nothing is applied.
+- It applies edits from the highest start offset down, so the lower offsets stay valid. Edits with the same start are taken in the order given.
+- An edit that reaches past the start of one already applied is dropped, with a warning in the log. So of two overlapping edits, the one that begins lower in the buffer is lost. Edits that only touch do not overlap. An insert inside a range being deleted therefore drops the delete.
+- The whole batch is one version of the buffer and one undo step.
 
-** 4.2 Count composition
-=3d2w= = operator count 3 × motion count 2 = 6 words, per cursor (DESIGN §8.2).
-The operator-pending state carries the operator count across the transition;
-the motion count multiplies in. Carried in =ctx.count=; see keymap §9.
+** What the operator step adds
 
-** 4.3 Operator-pending is a state, not a flag
-Entering an operator arms the =operator-pending= state (a real per-view state,
-keymap §4), which accepts a motion or text object as its next resolution, builds
-the region per cursor, and invokes the operator per cursor. Because it is a
-view-scoped state, two views can be independently mid-operator. =<esc>= cancels
-it (back to =normal=) with no edit.
+=iota.op.run= handles two cases before the batch reaches the engine.
 
-* 5. Edit normalization, overlap, and post-edit cursor position
-** 5.1 Normalization (grounded in =Buffer::apply=)
-Every edit is applied by =Buffer::apply(ops)=, which already implements DESIGN §3.4:
+- Cursors whose regions are the same, such as two carets in one word, count once. Otherwise an operator that inserts would insert once per cursor at the same place.
+- If the batch contains only deletes, overlapping ones are merged, so everything any cursor covers is removed. A batch that also inserts is passed on unchanged and the drop rule applies.
 
-- *Reverse-positional order.* Ops are sorted highest-start-first (stable, so
-  same-offset ties keep input/cursor order). Applying high→low keeps lower
-  offsets valid throughout.
-- *Overlap drop (conservative).* An op whose span =end= exceeds the lowest
-  start applied so far is *dropped* with a =log::warn=, recorded in
-  =AppliedEdits.dropped=. "Overlap" = spans intersect; *adjacent (touching)
-  edits do not overlap* (=end == start= is fine).
-- *One batch → one version bump → one undo node.*
+A command that builds its own edits gets only the drop rule, so it should avoid overlaps itself. vim's =x=, for example, ends each cursor's run at the next cursor, and emacs's kill commands merge spans that overlap or touch.
 
-*Decision — keep the conservative drop for v1 (MC-2).* When two cursors' operator regions overlap (e.g. two carets inside the same word both run =diw=), the lower-positioned edit is dropped and that cursor becomes a no-op for this command. This is safe and predictable. /Speculative/ refinement: coalesce overlapping same-kind deletes into their union and drop the redundant cursor (kakoune-style), instead of dropping the edit. It is deferred because it changes cursor /count/, which complicates undo's before/after snapshots.
+** Where the cursors end up
 
-** 5.2 Where each cursor lands after its edit (MC-3)
-Marks remap mechanically, but "mechanically correct" is not always "what the
-user means," so operators set their driving cursor explicitly:
+- Typed text leaves each caret after its own insert.
+- A delete leaves each cursor at the start of its deleted range.
+- =iota.op.run= puts each cursor at the start of its region, or of its first line for whole lines. An operator that wants another place returns it from its =rest= function.
+- Cursors that land on the same spot are merged, so a command can reduce the number of cursors.
 
-- *Insert / self-insert*: caret moves to the end of inserted text (right gravity). Collapsed.
-- *Delete (operator or =x=)*: caret collapses to the *start* of the deleted region. With right gravity both marks at the deletion start survive the delete and coincide, leaving a collapsed caret at the edit site. The command sets this explicitly rather than relying on gravity alone, so behavior is independent of mark bias.
-- *Change (=c=)*: delete then enter =insert=; caret at the deletion start.
-- *Replace / case ops*: caret stays at region start (or per the operator's
-  vim convention).
+A cursor of another view that sits inside a deleted range moves to the start of it. An operator over an empty region changes nothing at that cursor.
 
-After repositioning, =View::normalize= merges any cursors that collapsed onto the same offset (e.g. two adjacent =x=es). The cursor /count can shrink/ across a command; this is expected and must be reflected in the undo "after" snapshot (§6).
+* Lua interface
 
-* 6. Undo interaction
-The undo design already handles multiple cursors correctly (D6, DESIGN §7):
+A command that should act at every cursor loops over =view:cursors()=.
 
-- A node stores the edit batch (with inverses), the *acting =ViewId=*, and the
-  acting view's *full cursor set* (the whole =(anchor, head, kind)= list)
-  /before/ and /after/ — =CursorSnapshot=, not just the primary.
-- A multi-cursor command is *one* batch → *one* node. Undo restores the
-  entire cursor set (all N cursors, the primary index, each kind) on the acting
-  view; other views' cursors remap through the inverse edits via marks.
-- Because the after-snapshot is captured /after/ repositioning + =normalize=,
-  undo/redo round-trips a command that *changed the cursor count* (e.g.
-  collapsed 3 cursors to 1): redo reproduces the collapse, undo restores all 3.
+Reading and choosing cursors:
 
-*Coalescing with multi-cursor (MC-4).* The default boundary is per-command with self-insert coalescing (decision #16). One self-insert keystroke across N cursors is already one batch → one node; /consecutive/ self-insert keystrokes coalesce into that node until broken by motion / non-insert / idle. Operators run as boundary transactions (DESIGN §7), committing the pending group before and after, so a multi-cursor operator is never half-merged with neighboring inserts; =.= repeat wraps its replay in an explicit undo group.
+- =view:cursors()= :: every cursor in order, as ={ anchor, head, kind, primary }=. =view:cursor_count()= counts them.
+- =view:add_cursor(offset)= :: adds a caret.
+- =view:set_selections(list, primary)= :: replaces the whole set. The list needs at least one entry and =primary= is a 1-based index. If any offset is invalid it raises and changes nothing.
+- =view:extend(heads)= :: moves each head, one offset per cursor, and leaves the anchors.
+- =view:collapse_selections()= :: turns every selection into a caret at its head.
+- =view:collapse_cursors()= :: keeps only the primary.
+- =view:set_primary(i)= :: makes cursor =i= the primary.
 
-*Invariant (test).* N edit-commands then N undos restore the text /and/ the
-acting view's full cursor set, including count changes — the property test
-extends the existing single-cursor invariant #4.
+Editing and moving:
 
-* 7. Registers with multiple cursors
-Registers are *server-global* (DESIGN §3.3), shared across views and clients. Multi-cursor yank/paste needs per-cursor structure on top of that.
+- =view:insert(text, opts)= inserts at every head. It does not replace selections.
+- =view:delete_backward= and =view:delete_forward= delete at every caret.
+- =view:apply_operator(edits, carets)= moves cursor =i= to =carets[i]= and applies the edits as one batch.
+- =view:move(direction)= and =view:delete_line()= act on the primary cursor only.
 
-*Decision — multi-slot registers (MC-5)* /(implemented Slice C-2:
-=iota-lua/register.rs= + =runtime/vim=; named-register selection landed
-Slice D-4, 2026-07-05)/:
+=runtime/core/cursors.lua= has tools that packages can bind: =iota.cursors.add_below= and =add_above= (a new caret on the next or previous line at the same byte column), =select_all_matches(ctx, needle, opts)=, =block_selections(buf, a, b)= (one selection per row of a rectangle) and =keep_primary=.
 
-- *Yank with N cursors* stores N slots (a =Vec<String>=, in cursor display
-  order) under the register, plus the joined text as a fallback.
-- *Paste with N cursors* pastes slot /i/ into cursor /i/ when the slot count
-  matches; if counts differ, paste the joined text at every cursor (the safe
-  fallback).
-- *Paste with 1 cursor* from a multi-slot register pastes the slots joined by
-  newline (so a multi-cursor yank is recoverable as a block).
-- The *system clipboard* register is mediated by the focused client (the
-  server may be headless): a clipboard read/write is a server→client protocol
-  request (DESIGN §3.3, §6). Multi-slot structure is iota-internal; the
-  clipboard sees the joined text.
+No bundled package has a key that adds a cursor. Several cursors come from the =search-select-all= command, from vim's visual block, and from Lua.
 
-=ctx.register= carries the active register selection (the ="a=-style prefix),
-accumulated by the keymap layer like a count (keymap §6 as-built, Slice D-4;
-states opt in with =register = "prefix"=).
+* Undo
 
-* 8. Views × clients
-Multi-cursor is a property of a *view*, not a buffer or a client.
+An undo step stores its edits, the view that made it and that view's whole cursor set before and after. Undo therefore restores the number of cursors, the primary and every selection, including after a command that changed how many there were. Redo restores the set from after. The set is restored on the view that made the change, even when another view runs the undo, and if that view is closed only the text is undone. Cursors in other views follow the edits through their marks. =buffer:replace_all= records no cursor set.
 
-- Two *independent views* of one buffer have independent cursor sets. A
-  multi-cursor edit through view A remaps view B's cursors via marks, but does
-  *not* give B multiple cursors.
-- *Shared views (mirroring)* — two clients attached to the same =ViewId=
-  (DESIGN §3.2) — share the /one/ cursor set, including its multiplicity.
-  Multi-cursor input from either client dispatches against the same view and
-  both clients render the same N carets.
-- The acting-view rule for undo (§6) keeps this consistent: the cursor set is restored on the view that owns it, regardless of which client (or which other view) invoked undo.
+One command with many cursors is one step. Consecutive typed characters join into one step until the cursor moves, another command edits, another view edits or the idle time passes. Moving cursors adds no undo step.
 
-Rendering: every cursor is a =CursorMarker= in the =ViewSnapshot=/=ViewDelta=
-with a =primary= flag (already in the protocol). A client with no concept of
-multiple carets still renders the primary correctly.
+* Registers
 
-* 9. LSP policies (Phase 9 sketch, decided conservatively now)
-With multiple cursors, "apply to all cursors" is often wrong for LSP. Defaults /(speculative, revisited in the LSP phase)/:
+A register holds one string per cursor, in cursor order, and a flag for whole lines. Registers belong to the server, so all views and clients share them.
 
-- *Completion*: requested at the *primary* cursor. On accept, the /same/
-  completion text is inserted at all cursors (best-effort literal insert, one
-  batch). Snippet/placeholder completions apply at the primary only when they
-  carry multiple tab stops.
+- A copy with several cursors stores one string for each. In vim, cursors that share a region give one string between them, except in a block.
+- A paste with as many cursors as there are strings gives string =i= to cursor =i=.
+- Otherwise every cursor gets all the strings. vim and cua join them with newlines if they are whole lines and with nothing if not. emacs always joins them with newlines.
 
-  *Projection rule (CS-6).* The primary's replacement covers a span that may reach either side of the caret: =[anchor − extend_left, head + extend_right)=, where the counts come from the candidate (a server =textEdit= range, a path source's dot basename). Each side projects onto a secondary cursor /by text and independently/: the left span =[head_i − (extend_left + #prefix), head_i)= is replaced only where its bytes equal the primary's replaced string, the right span =[head_i, head_i + extend_right)= is deleted only where its bytes equal the primary's right-span bytes, and a cursor matching neither simply takes the literal insert at its own head. Both tests are in-bounds and UTF-8-boundary safe: a span running off the buffer or splitting a scalar is "no match", never an error, because one unservable cursor must not abandon the accept. A cursor that matches one side and not the other gets that side only, which is what "the same edit where the same text is there" means.
+The system clipboard holds one string, the register's strings joined with newlines. A paste from it gives every cursor the same text. vim does this for ="+=. cua does it whenever the client can read the clipboard, so there a copy from several cursors does not paste back one string per cursor. emacs keeps the separate strings while the clipboard still holds what it copied.
 
-  Server edits attached to a completion — =additionalTextEdits=, eager or
-  resolved — are single-buffer document edits and apply *once*, never per
-  cursor (the rename rule below, not this one).
-- *Hover / signature help / go-to-definition*: *primary only*, since these are inherently single-location.
-- *Rename*: a workspace edit computed by the server; applied as-is regardless
-  of cursor count (cursors are irrelevant to its scope). Cursors remap via
-  marks like any edit.
-- *Code action / formatting*: operate on the selection(s) or buffer, not the
-  caret count; applied as one batch.
-- *Diagnostics*: unrelated to cursors; rendered independently.
+* Views and clients
 
-Principle: *single-location LSP features use the primary; document/workspace
-edits ignore cursor count; only literal completion fans out to all cursors*,
-and even then behind the §10 threshold.
+Cursors belong to a view, not to a buffer or a client. Two views of one buffer have separate sets, and an edit through one moves the other's cursors without adding any. Clients that mirror one view share its set, and input from either acts on all of it. Each client is sent every cursor, marked primary or not, so a client that can draw only one caret draws the primary.
 
-* 10. Degenerate cases and limits
-- *Coincident cursors* after a motion → merged by =normalize= (MC-1).
-- *Cursor inside a deleted region* (a non-acting view's caret within another
-  cursor's delete) → marks collapse it to the deletion start; never points
-  outside the buffer (mark-remap invariant).
-- *Empty buffer / offset 0 / EOF*: motions clamp; an operator over an empty
-  region is a no-op for that cursor (its edit is dropped as a no-op by
-  =EditOp::is_noop=).
-- *Overlapping operator regions*: lower edit dropped (MC-2); that cursor is a
-  no-op this command but survives (it just didn't edit).
-- *Count overflow*: count accumulation saturates (=saturating_mul/add= in the
-  =InputRouter=), so a pathological =99999999999w= clamps rather than wrapping.
-- *Edit-count threshold (MC-6).* A command whose batch would exceed a
-  configurable threshold (default /(speculative)/ 10 000 edits, i.e. cursor
-  count × per-cursor edits) *prompts* before executing — a server→client
-  =Prompt= request (DESIGN §3.4, §6). Declined → no-op, pending cleared. This
-  guards "select all, multi-cursor, paste a megabyte."
-- *Cancellation*: a demoted multi-cursor command (one that yields, e.g. an LSP-backed operator) is canceled by =C-g= like any coroutine: it is simply not resumed, and its gathered-but-unapplied edits never reach =apply= (§4.2).
+* Language server, completion and search
 
-* 11. Open decisions / deferred
-- *MC-1 union-merge* of overlapping selections (vs identical-only).
-- *MC-2 coalesce-vs-drop* for overlapping operator regions (kakoune union).
-- *MC-5 register slot model* — exact join/fallback rules; named vs numbered.
-- *MC-6 threshold* value and whether it counts edits, cursors, or bytes.
-- *Cursor creation/structural motions* — partly landed in *Slice C-3a*
-  (=runtime/core/cursors.lua=: =add_below=/=add_above=, =select_all_matches=,
-  =keep_primary=) over the selection API (=view:set_selections=/=:extend=/
-  =:collapse_selections=). Still open: =cursor per line in selection=, and a Rust
-  regex-search primitive (=select_all_matches= is a pure-Lua plain-text scan for
-  now).
-- *BlockWise* (rectangular) editing semantics — resolved *Slice D-5, 2026-07-06* (keymap §9.3): a block is /decomposed into one char-wise selection per row/, and those selections are the view's cursors. This is the case multiple cursors exist for, so operators, slotwise registers, undo, and rendering all work unchanged. =kind = BlockWise= stays reserved but no cursor carries it; the visual-block state machine is vim-package policy over a neutral =block_selections= decomposer.
-- *=.= repeat* — landed in *Slice C-3b* (vim package): a =replay(ctx)=
-  closure replayed per /current/ cursor (so =.= fans out to every caret). Insert
-  text is *accumulated as typed* during the session (position-independent, so a
-  sibling cursor's edit never corrupts it) and replayed at all cursors. Open:
-  repeating /visual/ operations, and a count that changes the cursor count
-  mid-replay.
+Features about one place use the primary cursor. Hover, signature help, definition, references, rename and code actions all ask at the primary caret. A code action is requested for that position, not for the selections. The edits of a rename or a code action are applied as the server computed them, whatever the number of cursors. =lsp-format= formats the whole buffer. Jumping to a definition or a diagnostic leaves one cursor.
 
-* 12. Test checklist (maps to invariants)
-Property tests (extend the existing =iota-core= suite):
+Completion is requested at the primary caret. Accepting a candidate inserts the same text at every cursor in one undo step. The replacement for the primary can reach on both sides of its caret, over the typed prefix and whatever else the candidate replaces. At each other cursor, each side is replaced only if the text there equals what the primary replaced, and otherwise that side is left alone. A span that runs off the buffer or splits a character does not match, so one cursor that cannot take the replacement does not stop the others. Edits that the server attaches to a candidate apply once. Snippets are inserted as plain text, and a snippet that marks a final caret position (=$0=) puts every caret there.
 
-- Cursor-set never points outside the buffer after arbitrary edit batches.
-- N multi-cursor edit-commands then N undos restore text *and* the full
-  acting cursor set (count, primary, kinds) — the §6 invariant.
-- =normalize= is idempotent and preserves primary identity.
+Search moves only the primary cursor and leaves the others where they are. =search-select-all= replaces the set with a selection of each match.
 
-Unit / Lua-level (land with Slice C):
+Reindenting, including the reindent after =<cr>=, works on every cursor's line, once per line.
 
-- =3dw= × 5 cursors deletes 3 words at each (count per cursor, §3).
-- Overlapping =diw= from two carets in one word: one edits, one no-ops, both
-  survive (MC-2).
-- Multi-cursor delete then =normalize= merges coincident carets and shrinks the
-  set; undo restores the pre-merge set (§5.2, §6).
-- Operator-pending is per-view: view A mid-=d= while view B inserts (keymap §4).
-- Yank N → paste N (slotwise) and paste 1 (joined) (MC-5).
+* Limits
+
+- =view:move= moves only the primary cursor. The arrow keys, =<home>= and =<end>= use it in base, cua and vim, so they leave the other cursors behind. vim's =h=, =j=, =k= and =l= and emacs's motions move every cursor.
+- Deleting or typing over overlapping selections in cua drops the delete of the one that begins earlier.
+- emacs =M-y= is written for one cursor. With several, it does not remove the earlier yank at every cursor.
+- There is no cap on the number of edits a command makes and no confirmation for a large one.
+
+* Tests
+
+The cursor set, the batch rules and undo have unit tests in =crates/iota-core=. Behavior through Lua and the packages is tested in =crates/iota-lua/keymap.rs=.

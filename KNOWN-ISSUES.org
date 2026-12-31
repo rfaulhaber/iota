@@ -1,83 +1,73 @@
-#+TITLE: Known Issues — 1.0
+#+TITLE: Known issues
 
-These are the known gaps in iota 1.0. You could notice any of them in daily use, but none corrupts a file or overwrites one without telling you. Each entry names the design section that covers its fix. The list was last checked against the code for 1.0 (=docs/documentation_and_polish.org= DP-18). A closed entry stays on the list, marked done, with a note on how it was closed.
+These are the known gaps in iota. You could notice any of them in daily use, but none corrupts a file or overwrites one without telling you.
 
-* DONE The GUI draws no panel
-CLOSED: [2026-12-30 Wed]
+* Embedded languages are highlighted but not navigable
 
-Completion, hover, signature help, the code-action pick and which-key all paint through the one server-rendered panel message (=docs/completion.org= CP-1, =docs/documentation_and_polish.org= DP-12), which only the TUI and the debug client drew. =iota --gui= draws it too, placed by the rule it shares with the TUI and listed in its accessibility tree with the selected row marked; a left click on a row accepts that candidate or runs that action in both clients (=docs/display.org= DV-11 and DV-12, slice DS-2).
+Embedded languages are parsed and highlighted (=docs/treesitter.org=): a ```rust fence gets rust highlighting, markdown emphasis goes through the inline grammar, and toml front matter works. Structural navigation, text objects and indentation read the root tree only, so inside a fence they see markdown structure and not the fence's language. A fence in a language without a bundled grammar is not styled at all; the bundled grammars are rust, lua, markdown, toml and json.
 
-* TODO Embedded languages are highlighted but not navigable
+* Mouse-drag window resize
 
-Embedded languages are parsed and highlighted (=docs/treesitter.org= §11, slice TS-7): a ```rust fence gets rust highlighting, markdown emphasis goes through the inline grammar, and toml front matter works. Structural navigation, text objects and indentation still read the root tree only (TS7-7), so inside a fence they see markdown structure and not the fence's language. A fence in a language without a bundled grammar is not styled at all (TS7-2); the bundled grammars are rust, lua, markdown, toml and json.
+Dragging a window separator with the mouse does nothing. Windows can be resized from the keyboard and from Lua (=docs/tui.org=): vim's =C-w +=/=-=/=<=/=>= chords, the =resize-window= command, the =iota.window.resize= function, and saving and restoring a layout as a Lua table.
 
-* TODO Mouse-drag window resize
+* Columns on the wire count Unicode scalars, not grapheme clusters
 
-Dragging a window separator with the mouse does nothing. Windows can be resized from the keyboard and from Lua (=docs/tui.org= §W-1): vim's =C-w +=/=-=/=<=/=>= chords, the =resize-window= command, the =iota.window.resize= function, and saving and restoring a layout as a Lua table. The TUI only lacks a drag handler that calls the resize function.
+=CursorMarker.column= and =PanelAnchor::Text.col= count Unicode scalar values from the line start (=crates/iota-server/render.rs=), and a mouse event's =col= comes back in the same unit (=DESIGN.org= §6.3). The difference shows only inside a grapheme made of several scalars. A combining sequence or an emoji ZWJ sequence spans two or more columns, so a client that steps the caret one column at a time can land between the scalars of one glyph. Clients convert the unit to cells and pixels themselves, so ASCII, CJK and precomposed text look right.
 
-* DONE A workspace edit that cannot save keeps every buffer, but windows only four
-CLOSED: [2026-09-11 Fri]
+The field's meaning is part of the frozen wire, so grapheme columns would have to be a separate, negotiated addition. Editing is not affected: the horizontal and vertical motions and the deletes work in clusters and never land inside one (=docs/text-units.org=), although a search match can begin anywhere, and the TUI maps a click to a cluster's first column.
 
-When an LSP rename or multi-file code action cannot write some of its targets (=docs/lsp.org= L-9), every edited buffer is kept and the message names every failed path with its code. The first four also get a window. The buffer switcher closed this entry (plan item 79, 2026-09-11): every kept buffer can now be reached through =list-buffers= and =buffer <name>= (vim =:ls=, =:b=; emacs =C-x C-b=, =C-x b=). When the edit comes from accepting a completion there is no client id to find a window tree with, so its kept buffers get no window, but they are in the list too.
+* A restored session puts the carets back, not the scroll position
 
-* TODO Columns on the wire count Unicode scalars, not grapheme clusters
+The session file (=docs/workspaces_sessions.org=) stores every window's cursor set, and a restored window scrolls its caret into view. If you had scrolled to see context above or below the caret, that scroll position is lost.
 
-=CursorMarker.column= and =PanelAnchor::Text.col= count Unicode scalar values from the line start (=crates/iota-server/render.rs=), and a mouse event's =col= comes back in the same unit; =DESIGN.org= §6.3 had promised grapheme clusters. The difference shows only inside a grapheme made of several scalars. A combining sequence or an emoji ZWJ sequence spans two or more columns, so a client that steps the caret one column at a time can land between the scalars of one glyph. Clients already convert the unit to cells and pixels themselves (=docs/tui.org= G4-2, =docs/gui.org=), so ASCII, CJK and precomposed text look right.
+* Buffers over 16 MiB have no crash-recovery journal
 
-This is the intended contract (review I4, 2026-09-10). The field's meaning is frozen with the wire, so grapheme columns would have to be a separate, negotiated addition, which is deferred until a client needs them. Since 2026-09-28 the editing unit is the cluster (=docs/text-units.org=): the horizontal and vertical motions and the deletes never land inside one, although a search match can begin anywhere, and the TUI maps a click to a cluster's first column.
+The journal (=docs/workspaces_sessions.org=) stores a modified buffer's whole text, so it skips a buffer over the 16 MiB cap. Any journal the buffer had before is removed, the buffer is not counted in the "N unsaved buffers kept for recovery" report at quit, and the editor reports once per buffer that it was not journaled. A crash loses such a buffer's unsaved changes. Save-time conflict detection and the external-change watcher still cover it.
 
-* TODO A restored session puts the carets back, not the scroll position
+* Two servers on one workspace: the last to save wins the session
 
-The session file (=docs/workspaces_sessions.org= WS-10) stores every window's cursor set, and a restored window scrolls its caret into view. If you had scrolled to see context above or below the caret, that scroll position is lost. The session file does not record the the first line.
+There is one session file per workspace root (=docs/workspaces_sessions.org=). Two servers on the same root, such as two terminals that each run =iota=, both write that file, and the next start restores whichever layout was written last.
 
-* TODO Buffers over 16 MiB have no crash-recovery journal
-
-The journal (=docs/workspaces_sessions.org= WS-20, §8) stores a modified buffer's whole text, so it skips a buffer over the 16 MiB cap. Any journal the buffer had before is removed, the buffer is not counted in the "N unsaved buffers kept for recovery" report at quit, and the editor reports once per buffer that it was not journaled. A crash loses such a buffer's unsaved changes. Save-time conflict detection and the external-change watcher still cover it.
-
-* TODO Two servers on one workspace: the last to save wins the session
-
-There is one session file per workspace root (=docs/workspaces_sessions.org= WS-8, §8). Two servers on the same root, such as two terminals that each run =iota=, both write that file, and the next start restores whichever layout was written last.
-
-Journals are per process, so neither server overwrites the other's. But each server sees the other's live journals as foreign and offers to recover them when it starts. Answer =n=. Answering =y= takes the journal over and removes the file. Its owner notices within 30 seconds, or before it quits, and writes the journal again; if it crashes in between, its unsaved text survives only in the server that recovered it. vim solves this with a lock file or a pid check, and iota could do the same in a later slice if it becomes a problem. A second client attached to one daemon shares a server and has no such race.
+Journals are per process, so neither server overwrites the other's. But each server sees the other's live journals as foreign and offers to recover them when it starts. Answer =n=. Answering =y= takes the journal over and removes the file. Its owner notices within 30 seconds, or before it quits, and writes the journal again; if it crashes in between, its unsaved text survives only in the server that recovered it. iota has no lock file or process check to prevent this. A second client attached to one daemon shares a server and has no such race.
 
 Starting the GUI from an application launcher makes this easy to run into, because each launch is its own server and they all usually root at the home directory.
 
-* TODO A damaged line reaches the client whole, however long
+* A damaged line reaches the client whole, however long
 
-Typing in a very long line is slow. =LineUpdate= carries the full logical line each time a keystroke changes it, and the render path does not cap that length (=crates/iota-server/render.rs=, =DESIGN.org= §6.3). A single 1 MiB line, such as a minified bundle or a generated data file, costs 450–480 µs of server time per keystroke, against 25–30 µs for the same bytes split over many lines (measured 2026-09-10, RR-5, =measure_long_line=). The client also re-parses the line on every update, and a line of several MiB exceeds the keystroke budget. Every other per-keystroke path is capped (=MATCH_CAP=, =CANDIDATE_CAP=, =DIAGNOSTIC_CAP=, =PREFIX_SCAN_MAX=).
+Typing in a very long line is slow. =LineUpdate= carries the full logical line each time a keystroke changes it, and the render path does not cap that length (=crates/iota-server/render.rs=, =DESIGN.org= §6.3). A single 1 MiB line, such as a minified bundle or a generated data file, costs 450–480 µs of server time per keystroke, against 25–30 µs for the same bytes split over many lines. The client also re-parses the line on every update, and a line of several MiB exceeds the keystroke budget. Every other per-keystroke path is capped (=MATCH_CAP=, =CANDIDATE_CAP=, =DIAGNOSTIC_CAP=, =PREFIX_SCAN_MAX=).
 
-Horizontal scrolling is done by the client (RS-5), so the caret stays visible on any line the client can lay out; the client's column math is linear in the length of the line.
+Horizontal scrolling is done by the client, so the caret stays visible on any line the client can lay out; the client's column math is linear in the length of the line.
 
-The fix is to send only the visible columns, which needs two additive messages that the frozen wire does not have yet, at a (3, 1) bump: a =Viewport= message in which the client reports its horizontal window, and a line message limited to that window. The work waits for someone to report a problem with a line over 100 KB (=docs/documentation_and_polish.org= DP-16).
+Sending only the visible columns would need two additions to the wire: a message in which the client reports its horizontal window, and a line message limited to that window. If you have a file with a line over 100 KB that is a problem in practice, please report it.
 
-* TODO Typing in a line over 60 KB is slow in the GUI
+* Typing in a line over 60 KB is slow in the GUI
 
-The GUI shapes a line whole each time it changes, whether the line wraps or not (=crates/iota-gui/paint.rs=, =shape_line=). That takes about 1.5 µs a byte: 15 ms for a line of 10 KB, 0.15 s for 100 KB and 1.5 s for 1 MB (measured 2026-12-31, =measure_wrapped_long_line=). An ordinary paragraph is far below a frame. Scrolling and moving the caret do not shape a line again, but growing or shrinking a selection within it does, because the selection is part of its styles. The fix is the column-clipped line of the entry above (=docs/documentation_and_polish.org= DP-16): a client that is sent only the part of a line near its window has only that much to shape.
+The GUI shapes a line whole each time it changes, whether the line wraps or not (=crates/iota-gui/paint.rs=, =shape_line=). That takes about 1.5 µs a byte: 15 ms for a line of 10 KB, 0.15 s for 100 KB and 1.5 s for 1 MB. An ordinary paragraph is far below a frame. Scrolling and moving the caret do not shape a line again, but growing or shrinking a selection within it does, because the selection is part of its styles. Sending only the visible columns, as in the entry above, would fix this too.
 
-* TODO A page skips the end of a paragraph taller than the window
+* A page skips the end of a paragraph taller than the window
 
-With =display.wrap= on, a page begins or ends with a line that was on the page before, so no text is passed over (=docs/display.org= DV-16). A paragraph that takes more rows than the window has is the exception: a page down shows its first rows, the next one begins with the line after it, and a page up shows its last rows. The rows between are reached with the wheel, or by moving the caret into them. The same goes for a page up while the selection grows upward in vim's visual-line state, where the caret stays at the start of its line. The fix is a page counted in rows, which only the client knows.
+With =display.wrap= on, a page begins or ends with a line that was on the page before, so no text is passed over (=docs/display.org=). A paragraph that takes more rows than the window has is the exception: a page down shows its first rows, the next one begins with the line after it, and a page up shows its last rows. The rows between are reached with the wheel, or by moving the caret into them. The same goes for a page up while the selection grows upward in vim's visual-line state, where the caret stays at the start of its line. Pages are counted in lines because only the client knows the rows.
 
-* TODO One view in two windows of different widths wraps for the narrower one
+* One view in two windows of different widths wraps for the narrower one
 
-A view has one scroll position per client, a line and how many of that line's rows are scrolled off, and it is laid out for the narrower of the windows that show the view. In the wider window the same line breaks into fewer rows, so it can begin further down in the text than the narrower one, and the caret can be out of sight there. No ordinary command opens such a layout: =split= gives the second window a view of its own (=docs/display.org= DV-14). The fix is a position per window instead of per view, or one kept as a character of the line.
+A view has one scroll position per client, a line and how many of that line's rows are scrolled off, and it is laid out for the narrower of the windows that show the view. In the wider window the same line breaks into fewer rows, so it can begin further down in the text than the narrower one, and the caret can be out of sight there. No ordinary command opens such a layout: =split= gives the second window a view of its own (=docs/display.org=).
 
-* TODO A wrapped line can break inside an emoji in the GUI
+* A wrapped line can break inside an emoji in the GUI
 
-An emoji of several parts, such as a family joined by zero-width joiners, is one character to the editor. A font without a picture for the whole draws the parts next to each other, and where a row has no room for all of them the GUI breaks the line between two (=docs/display.org= DV-8 wants it whole). The caret and a click treat it as one character, on its first row. The breaks are the text library's (cosmic-text), which goes by glyphs when a word does not fit in a row and has no way to keep some together. The fix is there, or a font that has the picture.
+An emoji of several parts, such as a family joined by zero-width joiners, is one character to the editor. A font without a picture for the whole draws the parts next to each other, and where a row has no room for all of them the GUI breaks the line between two. The caret and a click treat it as one character, on its first row. The breaks are the text library's (cosmic-text), which goes by glyphs when a word does not fit in a row and has no way to keep some together. A font that has the picture avoids it.
 
-* TODO An indenting newline waits for the parse in a badly broken file
+* An indenting newline waits for the parse in a badly broken file
 
-Highlighting does not wait for a slow parse, but a command that edits by structure has to, because a wrong tree would make a wrong edit. =<cr>= with a language attached, the syntax motions and the text objects all finish parsing first (=docs/treesitter.org= §6.6). One kind of file can make tree-sitter's error recovery take seconds: a generated table of several hundred KB with an unclosed quote near the top. Closing the quote ends the delay. Ordinary source files parse in well under a frame.
+Highlighting does not wait for a slow parse, but a command that edits by structure has to, because a wrong tree would make a wrong edit. =<cr>= with a language attached, the syntax motions and the text objects all finish parsing first (=docs/treesitter.org=). One kind of file can make tree-sitter's error recovery take seconds: a generated table of several hundred KB with an unclosed quote near the top. Closing the quote ends the delay. Ordinary source files parse in well under a frame.
 
-* TODO Closing the terminal window ends iota without restoring it
+* Closing the terminal window ends iota without restoring it
 
 SIGHUP keeps its default action in the TUI (=crates/iota-tui/signal.rs=), because the signal means the terminal is gone and the input library would read a missing terminal in a loop. A closed terminal does not need restoring. The crash-recovery journal keeps unsaved text, as after any crash.
 
-* TODO Quitting does not ask about an unmodified buffer whose file is gone
+* Quitting does not ask about an unmodified buffer whose file is gone
 
 When another program deletes an open file and the buffer has no unsaved changes, the buffer holds the last copy of the text. Quitting asks about unsaved changes only, so it discards that copy without asking. A notice tells you when the file is removed, and saving the buffer writes it back.
 
-* TODO On Windows, a directory deleted and made again is no longer watched
+* On Windows, a directory deleted and made again is no longer watched
 
-The file watcher watches each open file's directory. It learns that the directory itself was removed or renamed from an event that names the directory (=crates/iota-lua/watch.rs=, =lose=; =docs/workspaces_sessions.org= WS-16, §5). inotify and FSEvents send one; Windows' =ReadDirectoryChangesW= reports only changes inside the watched directory. So if a directory is replaced under an open file on Windows (by a branch switch that removes and restores it, or a build step that regenerates it), the old watch stays in place and later changes to the file are not announced until it is reopened. A save still checks the file's identity first (plan item 79, F1-3), so it does not overwrite the new file without asking. The fix is to watch each directory's parent on Windows. The test for the behavior runs on Linux and macOS (=a_directory_replaced_within_the_debounce_is_watched_afresh=).
+The file watcher watches each open file's directory. It learns that the directory itself was removed or renamed from an event that names the directory (=crates/iota-lua/watch.rs=, =lose=; =docs/workspaces_sessions.org=). inotify and FSEvents send one; Windows' =ReadDirectoryChangesW= reports only changes inside the watched directory. So if a directory is replaced under an open file on Windows (by a branch switch that removes and restores it, or a build step that regenerates it), the old watch stays in place and later changes to the file are not announced until it is reopened. A save still checks the file's identity first, so it does not overwrite the new file without asking.

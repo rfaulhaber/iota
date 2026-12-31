@@ -1,6 +1,6 @@
-#+TITLE: iota — Architecture Overview
+#+TITLE: iota: architecture overview
 
-Read this before the code or the design docs. The authoritative technical detail is in =DESIGN.org=, and the subsystem design notes are under =docs/= (see the table at the end).
+Read this before the code or the design docs. The technical detail is in =DESIGN.org=, and each subsystem has a document under =docs/= (see the table at the end).
 
 * What iota is
 iota is a text editor written in two languages. The Rust core holds the performance-critical data structures and does the system access: buffers, undo, tree-sitter, the async runtime and the protocol. Nearly everything a user would call "editor behavior" is Lua: cursor movement, keybindings, modes, operators, text objects and window policy. Extension authors write the same kind of Lua that the editor is built from. The architecture is meant to make deep customization cheap without making the editor slow.
@@ -25,34 +25,30 @@ iota is a text editor written in two languages. The Rust core holds the performa
 │  ┌───────────────────────────▼───────────────────────────────┐  │
 │  │                    Rust Core Services                      │  │
 │  │   Buffers (rope) · Undo · Coroutine Scheduler              │  │
-│  │   Tree-sitter · Search · Diff · LSP Client                 │  │
+│  │   Tree-sitter · Search · LSP Client                        │  │
 │  │   Process/IO · File Watching · Encoding                    │  │
 │  └───────────────────────────────────────────────────────────┘  │
 └─────────────────────────────────────────────────────────────────┘
 #+end_example
 
-The diagram differs from the code in one place: there is no diff service in Rust. The Lua that shows the workspace-edit preview computes its own diff. Everything else in the two boxes exists; see the crate map and Status below.
-
 Clients send raw input events. The server decides all semantic meaning, such as what a keystroke does and what a mode is, in the Lua layer. The terminal UI uses the same protocol any other client would. There is also a simple line-oriented debug client, kept as a scriptable way to exercise the protocol.
 
-The protocol is *frozen*: a golden-message corpus in CI turns any accidental wire change into a test failure. The wire is at version 3.0. It has taken two breaking major bumps and one additive minor bump since the freeze on 2026-07-09, all under a beta interoperability waiver that ends with 1.0. From 1.0 on, an additive change still bumps the minor version, and a major bump ships with a migration. The wire version is separate from the editor's release version.
+The protocol is *frozen*: a golden-message corpus in CI turns any accidental wire change into a test failure. The wire is at version 3.0, which is separate from the editor's release version. An additive change bumps the minor version and older clients keep working. A breaking change bumps the major version and ships with a migration.
 
-Client crates never link the core. =iota-client=, =iota-tui=, =iota-gui= and =iota-debug-client= depend only on =iota-protocol= and =iota-client=, and CI checks the resolved dependency graph for violations. Because of that rule, running the server in another process only means changing the transport.
+Client crates never link the core. =iota-client=, =iota-tui=, =iota-gui= and =iota-debug-client= depend on no other iota crates than =iota-protocol= and =iota-client=, and CI checks the resolved dependency graph for violations. Because of that rule, running the server in another process only means changing the transport.
 
 * The crates
-One Cargo workspace; the root package is the =iota= binary, which
-wires a server and a client together in one process by default, or
-runs either half alone (=--mode daemon= / =--mode connect=).
+One Cargo workspace; the root package is the =iota= binary, which wires a server and a client together in one process by default, or runs either half alone (=--mode daemon= / =--mode connect=).
 
 | Crate                | Owns                                                                                   |
 |----------------------+----------------------------------------------------------------------------------------|
-| =iota-core=          | Buffers (rope), undo tree, marks, cursors and views, regions, search, encoding, the unit model, the editor entity graph |
-| =iota-lua=           | The Lua runtime: mlua, the coroutine scheduler, every =iota.*= shim and handle type, the keymap router, completion, panels, sessions and the journal; the manual's generator and inventory tests |
+| =iota-core=          | Buffers (rope), undo tree, marks, cursors and views, regions, search, encoding, file loading and saving, candidate matching, the unit model, the editor entity graph |
+| =iota-lua=           | The Lua runtime: mlua, the coroutine scheduler, every =iota.*= shim and handle type, the keymap router, completion, diagnostics, panels, sessions, the journal, the file watcher; the manual's generator and inventory tests |
 | =iota-treesitter=    | Grammar registry, incremental parsing, the injection forest, highlight and indent queries |
-| =iota-lsp=           | The language-server client: framing, lifecycle, requests, diagnostics                  |
+| =iota-lsp=           | The language-server client: framing, lifecycle, requests and notifications             |
 | =iota-protocol=      | The wire: message types, the MessagePack codec, the in-process and socket transports, the version and golden corpus |
-| =iota-server=        | The server loop: dispatch, rendering to the protocol's view state, connections, the file watcher, config and state directories |
-| =iota-client=        | The client-side transport wrapper and per-view state cache every client renders from  |
+| =iota-server=        | The server loop: dispatch, rendering to the protocol's view state, connections, config and state directories |
+| =iota-client=        | The client-side transport wrapper, the per-view state cache every client renders from, and the layout, wrapping, gutter and panel placement that the clients share |
 | =iota-tui=           | The terminal client (ratatui + crossterm)                                              |
 | =iota-gui=           | The experimental GUI client (winit + wgpu)                                             |
 | =iota-debug-client=  | The line-oriented protocol REPL, for scripting the protocol, measuring latency and reporting bugs |
@@ -69,10 +65,10 @@ Every command runs in a fresh Lua coroutine. When a command yields, it is demote
 Data crosses between the domains as handed-over snapshots or as versioned state. The domains never share a mutable reference, and no lock is held across an await; workspace lints enforce the lock rule.
 
 * The editing model
-The engine provides states, keymaps with =when= predicates and explicit fallthrough, operators, motions, text objects, counts and registers. It has no major and minor modes; modes belong to categories with a priority order. The base layer is minimal. Without any configuration a modeless CUA-style package loads, and =require("vim")= or =require("emacs")= loads one of the others. The same primitives are meant to express kakoune and helix styles without patching Rust. The keymap engine's design is in =docs/keymap-state-mode.org=, and the multi-cursor semantics are in =docs/multiple-cursor-semantics.org=.
+The engine provides states, keymaps with =when= predicates and explicit fallthrough, operators, motions, text objects, counts and registers. It has no major and minor modes; modes belong to categories with a priority order. The base layer is minimal. Without any configuration a modeless CUA-style package loads, and =require("vim")= or =require("emacs")= loads one of the others. The primitives favor no particular editor, and are meant to express a kakoune or helix style without patching Rust. The keymap engine is described in =docs/keymap-state-mode.org=, and the multi-cursor semantics are in =docs/multiple-cursor-semantics.org=.
 
 * Syntax
-Tree-sitter is the primary model for understanding code structure. Parsing is incremental and version-stamped, and moves to the background for large buffers. A buffer can hold several trees, one per embedded language, so a markdown fence is highlighted by its own language's grammar. Rust executes the queries, and Lua decides which capture maps to which style. The design is in =docs/treesitter.org=.
+Tree-sitter is the primary model for understanding code structure. Parsing is incremental and version-stamped, and moves to the background for large buffers. A buffer can hold several trees, one per embedded language, so a markdown fence is highlighted by its own language's grammar. Rust executes the queries, and Lua decides which capture maps to which style. See =docs/treesitter.org=.
 
 * Design documents
 | Document                            | Covers                                                                         |
@@ -84,31 +80,17 @@ Tree-sitter is the primary model for understanding code structure. Parsing is in
 | =docs/treesitter.org=                | Tree-sitter integration, injections, indentation                               |
 | =docs/search.org=                    | Incremental search, replace, project search                                    |
 | =docs/lsp.org=                       | LSP lifecycle, document sync, diagnostics, request effects, workspace edits    |
-| =docs/completion.org=                | Completion sessions, the anchored-panel protocol, candidate engine, sources    |
-| =docs/protocol.org=                  | The protocol's versioning and freeze, the socket transport, multi-client sessions, mirroring, connection lifecycle |
-| =docs/display.org=                   | What the server may ask a client to draw: hints, panels, wrapping, the place of each window |
+| =docs/completion.org=                | Completion sessions, the anchored panel, the candidate engine, sources         |
+| =docs/protocol.org=                  | The protocol's versioning, the transports, multi-client sessions, mirroring, connection lifecycle |
+| =docs/display.org=                   | What the server may ask a client to draw: hints, panels, wrapping, the place of each window, tabs and horizontal scroll |
 | =docs/tui.org=                       | The terminal client and window management                                      |
+| =docs/gui.org=                       | The experimental GUI client                                                    |
+| =docs/hooks-modes-settings.org=      | Hooks, modes, settings and loading the configuration                           |
 | =docs/keybinding_packages.org=       | Explainable keys, the vim and emacs packages, parity, the jump list, macros    |
 | =docs/commands.org=                  | Command parameters, the interactive front door and the argument reader (M-x)   |
 | =docs/text-units.org=                | The editing unit: grapheme clusters for motion and deletes, the client column math |
 | =docs/workspaces_sessions.org=       | Workspaces, sessions, external-change detection, crash recovery, the workspace-edit preview |
-| =docs/documentation_and_polish.org=  | Help, which-key and the panel seam, tabs and horizontal scroll, the manual, the 1.0 release |
-| =docs/divergences.org=               | Where code and design currently disagree                                       |
+| =docs/help.org=                      | The help system, which-key and the panel API                                   |
+| =docs/releasing.org=                 | Generating and checking the manual, measurement and budgets, making a release   |
 
-* Status
-iota is at 1.0, and its twelve development phases are complete. It is a terminal editor fit for daily use, with:
-
-- syntax highlighting, structural navigation, search and splits;
-- tabs and horizontal scroll in both clients;
-- the vim, emacs and cua packages, with a parity table that the tests run under every package, and the surround package, which is the extending guide's worked example;
-- LSP: diagnostics, goto and references, hover, signature help, rename, code actions, formatting and workspace symbols;
-- completion from buffer words, paths, commands and LSP, with a fuzzy panel in buffers and on the command line;
-- =describe-key=, which-key, and a help system built from the registries;
-- a buffer switcher, a jump list and keyboard macros;
-- editing by grapheme cluster;
-- more than one workspace at a time, each with its own settings, and sessions restored at the next start;
-- save-time conflict detection, reload of files changed by other programs, a crash-recovery journal, and a preview before a multi-file edit lands;
-- a user manual under =docs/manual/=, with generated tables and a Lua API reference checked by a test;
-- startup and memory measurement, and release automation.
-
-=KNOWN-ISSUES.org= lists the known gaps.
+The features are listed in =README.org=, and =KNOWN-ISSUES.org= lists the known gaps.

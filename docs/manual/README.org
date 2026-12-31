@@ -1,7 +1,7 @@
 #+TITLE: The iota manual
 #+SUBTITLE: For iota 1.0.0
 
-This manual covers installing iota, configuring it, its keys, and extending it. The other documents in the repository (=ARCHITECTURE.org=, =DESIGN.org=, the =docs/= design notes) are for people working on the editor itself.
+This manual covers installing iota, configuring it, its keys, and extending it. The other documents in the repository (=ARCHITECTURE.org=, =DESIGN.org=, the =docs/= design documents) are for people working on the editor itself.
 
 * Pages
 - [[file:getting_started.org][Getting started]] — install, first launch, the

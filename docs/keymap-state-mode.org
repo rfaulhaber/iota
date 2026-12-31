@@ -1,735 +1,294 @@
-#+TITLE: Keymap / State / Mode Layer — Design
+#+TITLE: Keys, states and keymaps
 #+STARTUP: overview
 
-#+begin_quote
-*Status: design draft (opened 2026-06-30).* Elaborates =DESIGN.org= §8
-(States, Keymaps, Modes) into a concrete data model, resolution algorithm,
-and integration plan, grounded in the code that now exists: the command
-[[../crates/iota-lua/command.rs][=Dispatcher=]] (D7), the =Editor=/=View=
-entity graph (D5), and the protocol =KeyEvent= (walking skeleton). Where this
-doc and =DESIGN.org= disagree on detail, =DESIGN.org= wins on scope; this doc
-wins on implementation specifics until folded back. Companion to
-=docs/multiple-cursor-semantics.org= (drafted) and the still-unwritten
-=docs/lua-stdlib-design.md=, which it references but does not supersede.
-#+end_quote
+The server turns each key press into a command: the view's state decides which keymaps are searched, a walk through them finds a binding, and the binding runs in a coroutine. The router is in =crates/iota-lua/keymap.rs=, the walk and the state registry in =runtime/core/keymap.lua=, operators and motions in =runtime/core/operator.lua=, and the editing models in =runtime/base=, =runtime/cua=, =runtime/vim= and =runtime/emacs=.
 
-* 1. Purpose
-Turn raw =KeyEvent=s into command invocations through a Lua-defined, context-sensitive binding layer. This is the piece that makes iota "Lua all the way down" for input. Today =iota-server= interprets keys with a hardcoded Rust =dispatch.rs= placeholder and does not even depend on =iota-lua=. This layer replaces that with per-view states, priority-ordered keymaps from active modes, a trie walk with counts and an ambiguity timeout, =when=-predicate fallthrough, and dispatch of the matched command through the D7 coroutine dispatcher.
+* From key press to command
 
-Non-goals for this doc: the vim/emacs /packages/ (pure consumers, later phases)
-and tree-sitter/LSP-driven bindings (their phases).
+1. A client sends the raw key. The server turns it into a token (a string) and, for a printable key without Control, Alt or Super, the text it types.
+2. The router adds the token to the pending sequence of the view.
+3. =iota.keymap.walk= looks the sequence up in the keymaps that apply.
+4. The matching binding runs, or the router waits for more keys, or the state's fallback takes the keys.
 
-* 2. The ownership inversion (prerequisite)
-Today =serve(editor, transport)= *owns* the =Editor= and mutates it directly. For input to flow through Lua, the =Editor= must be held where Lua can reach it:
+The =Editor= is held in the Lua runtime's app data, which is how both the Lua handles and the server's rendering reach it. The router is Rust and keeps what lasts from one key to the next: the pending tokens, the count, the register, an awaited argument and the deadlines. Keymaps, states, predicates and the walk are Lua, so a package can change them without touching Rust.
 
-- The *=LuaRuntime= owns the =Editor=* in =lua.app_data= (already true inside
-  =iota-lua=; the server does not yet use it).
-- =iota-server= gains a dependency on =iota-lua= and holds a =LuaRuntime= +
-  =Dispatcher= instead of a bare =Editor=.
-- Input handling becomes: the server receives a =KeyEvent=, builds a dispatch context, and calls a Lua-facing =feed_key= entry, which does resolution and then dispatch.
-- The render path borrows =&Editor= out of =app_data=
-  (=lua.app_data_ref::<Editor>()=) to build the =ViewSnapshot=.
+* Key tokens
 
-The whole project is built around this inversion (Goal 1, Protocol Discipline). It is *Slice A* below, and it comes first: nothing else in this doc can be wired end-to-end until the =Editor= is behind the Lua runtime.
+=key_token= in =crates/iota-server/lib.rs= is the one place that builds tokens, so the Lua layer never sees a protocol key event. Bindings are written in the same notation.
 
-=iota-server= is not a gated client crate, so depending on =iota-lua= (and
-transitively =iota-core=) is allowed; the boundary rules constrain /client/
-crates, not the server.
+- A printable key is the character itself: =a=, =A=, =.=, and a single space for the space bar.
+- Other keys are names in angle brackets: =<cr>=, =<tab>=, =<esc>=, =<bs>=, =<del>=, =<insert>=, =<up>=, =<down>=, =<left>=, =<right>=, =<home>=, =<end>=, =<pageup>=, =<pagedown>=, and =<f1>= upward.
+- Modifiers are prefixes in a fixed order: =C-= (Control), =M-= (Alt), =s-= (Super), =S-= (Shift). =S-= appears only on named keys, because Shift is already part of a printable character. Examples are =C-x=, =M-<cr>=, =S-<tab>= and =C-S-<left>=. Control with the space bar is =C- =.
 
-* 3. Key representation
-The protocol delivers =KeyEvent { code: KeyCode, modifiers }= (raw, per Rule: the server decides what it means). Resolution needs a *canonical token string* per event so trie keys are comparable and Lua bindings are writable as strings.
+A binding that writes the modifiers in another order never matches.
 
-*Decision: canonical key tokens.* Normalize each =KeyEvent= to one string:
+Pasted or composed text arrives as committed text and is not resolved as keys. It drops any pending sequence and goes to the state's =commit= handler. A state without one inserts it at every caret.
 
-- Printable character: the character itself (="a"=, ="A"=, ="."=, =" "=). Shift is /folded into the character/ (=Shift=+=a= is already ="A"=), so a shift modifier never appears alone on a printable.
-- Named (non-printable) keys: angle-bracketed lowercase (="<cr>"= (Enter), ="<tab>"=, ="<esc>"=, ="<bs>"=, ="<del>"=, ="<left>"=, ="<right>"=, ="<up>"=, ="<down>"=, ="<home>"=, ="<end>"=, ="<pageup>"=, ="<pagedown>"=, ="<f1>"=…).
-- Modifier prefixes, applied in canonical order =C- M- s-=:
-  - =C-= Control, =M-= Alt/Meta, =s-= Super/Command.
-  - =Shift= only appears as =S-= on /named/ keys (="S-<tab>"=), never on a
-    printable.
-- Examples: =Ctrl=+=x= → ="C-x"=; =Alt=+=Enter= → ="M-<cr>"=;
-  =Ctrl=+=Shift=+=<tab>= → ="C-S-<tab>"=.
+* States
 
-Angle brackets disambiguate named keys from a literal =<= (which is just ="<"=).
-Normalization is a pure Rust function =key_token(&KeyEvent) -> String=; it is the
-single source of truth, also used when a Lua binding string is parsed so the two
-agree. Lua bindings are written in the same notation:
-={ ["C-x"] = ..., ["<cr>"] = ..., ["d"] = ... }=.
+A state is a named input mode of a view, such as =insert= or vim's =normal=. The name is stored on the Rust =View= and core does not interpret it, so two views of one buffer can be in different states. A new view starts in the default state, which is =insert= unless =iota.state.set_default(name)= changes it (vim sets =normal=). A split copies the state of the view it came from. =view:state()= reads the name and =view:set_state(name)= changes it.
 
-=TextInput= (paste / IME) bypasses key resolution entirely: it is committed text,
-routed straight to the active state's self-insert path as one batch (DESIGN §5
-bracketed-paste rule).
+** Defining a state
 
-* 4. State model
-Per =DESIGN.org= §8.1 states are *view-scoped*: one view may be in =insert=
-while another is in =normal=.
+=iota.state.define(name, def)= takes these fields, all optional.
 
-*Decision: the current state /name/ is stored on the Rust =View=, and state /definitions/ are in Lua.* =View= gains an opaque =state: String= (default ="insert"= for a modeless baseline, configurable) that core does not interpret. It is a per-view label. Rationale:
+- =keymaps= :: the state's own keymap.
+- =fallback(ctx)= :: receives the keys that no keymap takes. Without one they are dropped.
+- =commit(ctx)= :: receives committed text. Without one the text is inserted.
+- =cursor= :: =bar=, =block= or =underline=, set on each change into the state. A state without the field leaves the shape as it was.
+- =count = "prefix"= :: leading digits become =ctx.count=.
+- =register = "prefix"= :: a leading ="= and the next character become =ctx.register=.
+- =timeout= :: how long to wait on an ambiguous sequence, in milliseconds, or =false= to wait indefinitely. The default is 500.
+- =exclusive = true= :: search only this state's keymap. Prompts and key capture need this, because a mode binding or a base binding would edit or move in the document instead of in the prompt.
+- =on_enter(ctx)=, =on_exit(ctx)=, =settle(ctx)= :: hooks, described below.
+- =resting(view)= :: for a state that takes over the keyboard for a while, such as a prompt. It returns the state it was entered from. =iota.state.resting(view)= gives the state a view will return to, so one prompt can open over another.
 
-- It is read on every keystroke and by the render path (cursor shape is
-  state-dependent), so a Rust field beats a Lua =ViewId→state= table lookup.
-- It is view-scoped structural data, like the cursor set.
-- Keeping the /meaning/ (keymaps, fallback, cursor shape) in Lua preserves
-  "behavior is Lua."
+=iota.state.keymap(name)= returns the keymap table of a defined state, or =nil= for an unknown one. A binding added to it takes effect on the next key.
 
-Lua surface: =view:state()= / =view:set_state(name)=; a state is defined with =iota.state.define(name, { keymaps = {...}, fallback = fn, cursor = "bar"|"block"|"underline", count = "none"|"prefix" })=. A state transition is an ordinary command effect (=view:set_state("normal")=). /(As-built 2026-09-10, KS-1: a state may also set =exclusive = true=. The walk then consults only that state's own keymap, so every unbound key reaches its =fallback=. The =describe-key= capture state uses it so that mode and base maps cannot take keys away from a raw-key reader. =docs/keybinding_packages.org= §3. The prompts (=command-line=, =search=, =replace-pending=) are exclusive too, because a mode or base key edits and moves in the document, never in the prompt's line.)/
+** Transitions and hooks
 
-The *baseline* ships two states so the editor is usable: =insert= (fallback =
-self-insert; cursor = bar) and =normal= (fallback = bell/no-op; cursor = block).
-Modeless use just stays in =insert=.
+=view:set_state= calls no hook itself, because a hook run inside it could not yield and could recurse without bound. It records the change, if the name differs. When the command returns or yields, the router runs =on_exit= of the old state and then =on_enter= of the new one, each in its own coroutine, so a hook can yield or change the state again. The router sets the cursor shape between the two, which lets =on_enter= override it. =on_exit= already sees the new state in =ctx.state=. If =on_enter= of state B switches to C, a change from A to B runs exit A, enter B, exit B, enter C. After 32 rounds of hooks that change state again, the router logs a warning and drops the rest, so two states that switch into each other cannot hang the editor. A hook that raises is reported like any command error, and the remaining hooks of that change do not run.
 
-/(As-built 2026-10-16, RS-11: =cursor= is read by the engine. The router pushes the destination state's shape as a =CursorStyle= effect on every transition, before =on_enter=, so a hook that asks for another shape overrides it, and a state without the field leaves the shape as it was. Until then the field was documentation only, and vim pushed the insert bar from its own hooks. Operator-pending's underline, the search and command-line bars and replace's underline now show as declared.)/
+=settle(ctx)= runs after every dispatch that leaves the view in its state, once the transitions are done. It keeps a rule about the caret that holds whatever command ran: vim's normal state uses it to keep the caret on a line's last character instead of past it. For a command that yields, it runs after the first segment and not after later ones.
 
-** 4.1 State entry/exit hooks (Slice D-9 design)
-A state definition may have =on_enter= / =on_exit= functions (flat fields beside =fallback=/=commit=, matching the state-def style; the =DESIGN.org= §8.3 =hooks = { enter, exit }= shape is reserved for /modes/ in Phase 3). When a view transitions state, the old state's =on_exit= fires, then the new state's =on_enter=, each with a fresh dispatch context (=ctx.view=/=ctx.buffer=). These are the state-machine's entry/exit hooks (the last open Phase 2 Lua item) and the primitive Phase 3's =mode-enter=/=mode-exit= will build on. Canonical use: vim mode indicators (=-- INSERT --= / =-- VISUAL --= via =iota.status=) and per-state setup/teardown.
+* Keymaps
 
-*Decision: record the transition, and fire hooks as dispatched coroutines after the command, not synchronously inside =set_state=.* =view:set_state= runs deep inside a command's Lua execution and holds no borrow it could safely call back across. Firing a Lua hook there would (a) risk unbounded re-entrancy if the hook itself transitions and (b) forbid the hook from yielding, because it would try to =coroutine.yield= across the =set_state= C-call boundary and error. Instead:
+** Bindings
 
-- =view:set_state= records =(view, from, to)= in a =StateTransitions= queue in
-  the Lua VM's =app_data= (mirroring =UiEffects=), only when =from ≠ to=.
-- After a command dispatch completes, the =InputRouter= *drains* the queue and dispatches each state's =on_exit=/=on_enter= as its own fresh coroutine. A hook therefore demotes on yield like a command does (§4.2 two-domain model), and a hook that transitions again just enqueues more work. The drain loops until the queue is empty, bounded by a depth guard (a hook ping-ponging between two states cannot hang the editor; excess is logged and dropped).
-- The drain runs after every dispatch site (key, committed text, command,
-  timeout) via one =dispatch_and_fire= wrapper, so hooks fire in the same input
-  cycle as the transition that caused them.
+A keymap is a trie of Lua tables. Each key of a table is a token that leads to a child node. A node can hold:
 
-=on_exit='s context reflects the already-changed state label (the transition is recorded post-change); a hook identifies itself by /being/ a given state's hook, not by reading =ctx.state=. Ordering across a chain (A→B where B's =on_enter= goes B→C) is exit(A), enter(B), exit(B), enter(C), drained in order. Out of scope (v1): hook ordering/dependencies and error-isolation across /multiple/ handlers per event (that is the Phase 3 typed-hook system). A state has at most one =on_enter=/=on_exit=, and an erroring hook is reported through the normal dispatch error boundary.
+- =run= :: a function, or the name of a command.
+- =when(ctx)= :: a predicate. When it returns false the binding is skipped.
+- =desc= :: a description for the help and which-key panels.
+- =capture= :: =true= or a predicate, for a binding that takes the next key as an argument.
 
-*The =settle= hook.* A state may also have =settle(ctx)=, run after every dispatch that leaves the view in that state, once the transition queue has drained. It is for an invariant the state holds over the caret whatever command ran: vim's normal state uses it to keep the caret on a line's last character instead of past it, so no motion, delete or undo has to know the rule. Packages whose states define none (emacs, cua) pay one table lookup. It runs after a demoted command's first segment, not after its later ones.
-
-* 5. Keymaps as tries
-A keymap is a trie keyed by canonical tokens. *Decision: represent it as nested Lua tables*, a node per table:
+Every other key of the node is a continuation. A bare function is also a binding.
 
 #+begin_src lua
--- node[token] -> child node (a prefix continues)
--- node.run    -> a binding completed at this node (may coexist with children)
-local map = {
-  ["d"] = { run = delete_op, ["d"] = { run = delete_line } },  -- d, then dd
-  ["g"] = { ["g"] = { run = goto_top } },                      -- gg (g alone: prefix only)
-  ["C-x"] = { ["C-s"] = { run = save } },                      -- C-x C-s
+-- C-x C-s saves and C-x C-c quits.
+iota.keymap.base["C-x"] = {
+  ["C-s"] = { run = "save", desc = "Save the buffer" },
+  ["C-c"] = { run = "quit", desc = "Leave the editor" },
+}
+
+-- M-g alone opens help after the timeout; M-g d goes to the definition.
+iota.keymap.base["M-g"] = {
+  run = "help",
+  ["d"] = { run = "lsp-definition" },
 }
 #+end_src
 
-A node with both =run= and children is an *ambiguous prefix* (=d= is a complete operator /and/ a prefix of =dd=), resolved by the timeout (§7). A binding is ={ run = fn_or_name, when = predicate?, desc = string? }=.
+A =run= string names a command in the registry. An unknown name is skipped, as if the binding were not there.
 
-Keymaps come from three sources, collected per keystroke in *priority order*
-(=DESIGN.org= §8.1):
+** Which keymaps apply
 
-1. the active state's keymap (=state-local=);
-2. each active mode's keymap, by *category priority* UI > completion > service
+The walk searches these maps in order. They are not merged.
 
-   #+begin_quote
-   language, then registration order;
-   #+end_quote
+1. The keymap of the view's state.
+2. The keymap of each mode active on the buffer, ordered by mode category (=ui=, =completion=, =service=, =language=) and by registration order within a category.
+3. =iota.keymap.base=.
 
-3. the base map.
+The first map with a complete binding whose =when= passes wins. A false predicate does not consume the key, so the search goes on to the next map. A longer binding in any of the maps, including a lower one, makes the router wait. An =exclusive= state searches only its own map.
 
-These are /candidate/ maps, walked in order and not merged. Fallthrough (§6) moves between them.
+* Resolving a key
 
-* 6. Resolution pipeline
-For a key in context =(client, view, buffer)=:
+The router treats each key in this order.
 
-1. Compute the token (=§3=). Append to the view's *pending token sequence*.
-2. Determine the active state; collect candidate keymaps in priority order
-   (=§5=).
-3. *Count digits*: if the state's =count= rule is =prefix= and the pending
-   sequence is empty and the token is a digit (=1=–=9=, then =0=), accumulate
-   into =ctx.count= and return (await next key). (=0= is a count digit only
-   after a non-zero digit; otherwise it is an ordinary key, e.g. line-start.)
-4. For each candidate map in priority order, walk it with the full pending
-   sequence:
-   - *Full match* (=node.run= reached, no further pending tokens): evaluate =when(ctx)= if present. On =true=, *dispatch* (§8) and clear pending / count / register. On =false=, *fall through* to the next candidate map (a false predicate does not consume the key).
-   - *Prefix match* (the sequence is a proper prefix of some binding): if the
-     node also has =run=, arm the *ambiguity timeout* (§7); otherwise just
-     mark pending and return (await next key).
-   - *No match* in this map: try the next candidate.
-5. *No match anywhere*: the *state fallback* fires (insert: self-insert the originating character(s); normal: bell and clear pending). Pending/count/register are reset.
+1. If a binding is waiting for its argument, the key is that argument. A single character becomes =ctx.arg=. A named or modified key, such as =<esc>= or =C-x=, cancels the whole pending sequence.
+2. If the register prefix has been typed, the key names the register. A single character selects it and any other token cancels.
+3. In a state with =register = "prefix"=, ="= at the start of a sequence begins a register prefix.
+4. In a state with =count = "prefix"=, a digit at the start of a sequence adds to the count. =0= counts only after another digit, so a lone =0= is an ordinary key.
+5. Otherwise the token joins the pending sequence, and =iota.keymap.walk(ctx, tokens)= reports whether a binding is complete and whether a longer one exists.
 
-Registers (="a= style) accumulate like counts when the state's grammar calls for
-them, into =ctx.register=.
+If a longer binding exists, the router waits. If not and the binding is complete, it runs, or waits for its argument if it has =capture=. If neither, each pending token goes to the state's =fallback= as it was typed, without count or register. A key that fails to continue a sequence is therefore consumed: =C-g= after a prefix ends the sequence without running what =C-g= does on its own.
 
-*As-built (Slice D-4).* A state opts in with =register = "prefix"= (the exact analogue of =count = "prefix"=; base and insert states omit it, so ="= self-inserts there and the engine stays paradigm-neutral). With the rule set and no tokens pending, ="= puts the view's pending state into /awaiting-register/; the next key becomes =ctx.register= if it is a single-character token (any character; digits are legal names, so this check runs *before* count accumulation), while a special token (=<esc>=, =C-x=, …) cancels the whole pending state, vim's ="<esc>= abort. The selection lasts until the next dispatch or fallback clears pending, i.e. it applies to exactly the next command. One v1 simplification: counts before and after the register prefix concatenate as one number (=3"a2dd= reads the count as 32, not vim's 3×2); the digits-then-register-then-digits split is not tracked separately.
+If a =when= predicate raises, the pending sequence is dropped and the error is reported with the keys.
 
-*Decision: where the pipeline runs.* A /hybrid/:
+** Counts and registers
 
-- The *cross-keystroke state machine is Rust* (in =iota-lua=, beside the
-  =Dispatcher=): the per-view pending token vector, =ctx.count=, =ctx.register=,
-  and the timeout generation counter (§7). These outlive a single key and
-  interact with the scheduler, which is awkward to hold in Lua across the
-  suspend/resume boundary.
-- The *trie walk step is a pure Lua function*: =iota.keymap.step(candidate_maps, tokens) -> "match"(binding) | "prefix"(has_run) | "none"=. Keymaps are Lua data and the walk is Lua code, which preserves the "Lua trie walk" intent (=DESIGN.org= §5) and lets packages override resolution. Rust holds only the inert pending state.
-- =when= predicates are Lua functions invoked from this step.
+A count is at most 99,999,999 and further digits change nothing. The limit does not bound what a command does with the count, so a loop over a count should stop at the first step that moves nothing. Its cost then depends on the text and not on the number typed.
 
-This split puts everything that spans keystrokes, and the dispatcher, in one place (Rust), while behavior and data stay in Lua. It is compatible with the later boundary-cost contingency of compiling hot tries into Rust (=CLAUDE.md=): the =step= function is the place to optimize.
+A count typed before a register multiplies with one typed after it, as in vim: =3"a2dd= takes six lines. With neither, =ctx.count= is =nil=, so a command can tell "no count" from 1.
 
-** 6.1 Literal key-argument capture (Slice D-6b design)
-Some bindings consume /the next key as an opaque argument/, not as a trie step: vim's =m{a-z}= (set mark), =`{a-z}= / ='{a-z}= (jump to mark), =r{char}= (replace), =f{char}=/=t{char}= (find), =q{reg}=/=@{reg}= (macros); emacs's =C-x r {char}= register commands. The key that follows is data (any character), so it cannot be enumerated as trie children without listing the whole alphabet, and it must bypass count/register/trie resolution the way the register name after ="= already does (§6 as-built).
+** Arguments
 
-The engine generalizes the =awaiting_register= special-case into a neutral *capture* rule at the /binding/ level. A keymap node may set =capture = true= alongside its =run=. When the trie walk resolves such a binding, the router does not dispatch immediately: it stores the resolved function in the view's pending state (=awaiting_arg=) and waits. The next key's token is delivered to that function as =ctx.arg= (a single string), then pending clears. A special token (=<esc>=, =C-x=, …) while awaiting the argument cancels the whole pending state. This is vim's =m<esc>= abort, the exact counterpart of ="<esc>=.
+Some bindings take the next key as data, such as vim's =m=, =f=, =q= and =@=. A node with =capture = true= does not run at once: the router holds it, and the next key arrives as =ctx.arg=. The engine does not know what the argument means. =capture= may also be a predicate over =ctx=, asked only for the binding that won. vim's =q= takes a register name when idle and stops at once while recording. vim's =r= uses an exclusive state of its own instead, because it has to accept =<cr>=, which would cancel a capture.
 
-This is neutral mechanism: the engine never learns what the argument /means/ (a mark name, a register, a literal to insert). vim binds =m=/=`=/='= with =capture = true=, and =@= the same way; nothing in Rust knows about marks. Any accumulated count is passed through to the captured command (so a future =3rx= works). The register prefix (="=) remains its own specialized rule and is not re-expressed over capture: ="= feeds =ctx.register= with its mirroring and count-multiplication semantics (§9.4), whereas capture feeds the generic =ctx.arg=. Folding one into the other is a possible later cleanup, not this slice's work.
+The command sees the count in =ctx.count=, but not a register prefix. A =capture= binding should not also be a prefix: if its timeout fires, it runs without an argument.
 
-The walk (=iota.keymap.walk=) reports =capture= beside =run= so the router sees
-it without a second lookup; =capture= is treated as binding metadata (like
-=run=/=when=/=desc=), never as a continuation key, so a =capture= binding stays
-a leaf rather than looking like an ambiguous prefix.
+** The ambiguity timeout
 
-/As built (KS-9, 2026-09-24):/ =capture= may also be a predicate over =ctx=, evaluated only for the binding that won (where =when= runs) and reported the same way by =explain= (=iota.keymap.__captures= is the one evaluation both use). vim's =q= is the case: one binding takes a register name while idle and stops the recording at once while armed. A static flag would have made the stopping =q= wait for a key that it then had to consume or re-inject (=docs/keybinding_packages.org= §7).
+A sequence can be a complete binding and also the start of a longer one. The router then waits for the state's =timeout= (500 ms by default, =false= for no limit). A key that arrives in time continues the sequence. Otherwise the complete binding runs. A prefix with no binding of its own also expires, and its keys go to the fallback.
 
-* 7. Ambiguity timeout
-A pending sequence that is /both/ a complete binding and a prefix (=d= vs =dd=)
-must wait, briefly, for disambiguation (=DESIGN.org= §8.1: "pending keys flush
-as-typed on expiry").
+Waiting does not block: the server loop sleeps until the nearest deadline and fires one due timeout at a time, so that the effects of each reach the client that typed the keys.
 
-*Decision: reuse the D7 effect/scheduler machinery.* Arming the timeout:
+The which-key panel lists the continuations of a pending sequence after =which_key.delay= milliseconds (400 by default, =0= for at once, =false= for never). When it shows for a prefix that has no binding of its own, that prefix stops expiring, so the hint stays on screen. =docs/help.org= describes the panel.
 
-- bump the view's *pending generation* counter to =g=;
-- spawn a scheduler job: sleep =timeout_ms= (configurable, default ~500ms), then
-  send a =KeymapTimeout { view, generation: g }= resumption.
+** Recording and replay
 
-On the main thread, when the timeout resumption is pumped:
+=iota.keymap.record(view, armed)= starts or stops recording the keys a view receives, and =iota.keymap.inject(view, tokens)= replays a list of tokens as ordinary input. vim's =q= and =@= and emacs's keyboard macros are built on them. One replay feeds at most 10,000 keys, which also ends a recursive macro, and a command that raises stops it. Replayed keys are not recorded. Committed text has no token, so it is not recorded either.
 
-- if the view's generation is still =g= (no key arrived since), resolve the
-  pending sequence as the *shorter complete binding* at the current node (or,
-  if none, flush pending to the state fallback);
-- if the generation advanced, the timeout is stale, so drop it.
+=iota.keymap.pending(view)= returns the pending tokens, count and register, or =nil=. =iota.keymap.explain=, =continuations= and =bindings_for= report how keys resolve, for =describe-key=, which-key and the binding lists.
 
-Any key arriving before expiry bumps the generation, which invalidates the pending timeout for free (the "simply don't act on it" pattern, mirroring coroutine cancellation in §4.2). No timer is canceled explicitly; staleness is determined by the generation check. This keeps the interactive path non-blocking: arming returns immediately, and the resolution happens later between keystrokes.
+* Dispatch
 
-* 8. Dispatch integration
-A resolved binding's command runs through the *D7 =Dispatcher=*, inheriting
-yield demotion for free: an interactive binding (no yield) completes in the
-tick; one that yields (LSP, async) demotes and resumes later.
+A binding is called with a dispatch context, a table that =when= predicates receive too. Predicates must not edit or yield.
 
-*Decision: the dispatcher accepts a function, not only a name.* Bindings are
-usually anonymous Lua functions, so alongside =dispatch(name)= add
-=dispatch_function(lua, func, ctx)=. Both create a fresh coroutine; the only
-difference is the lookup. The resolver, having a binding's =run= (function or
-name), calls the appropriate one with the *dispatch context* as the
-coroutine's argument.
+- =client=, =view=, =buffer= :: handles for where the key came from.
+- =workspace= :: the buffer's workspace.
+- =state= :: the state name.
+- =key=, =text= :: the last token and its text, when there are any.
+- =count=, =register= :: set when the state's grammar collected them.
+- =args=, =arg= :: the arguments of a command, and the captured key.
 
-*Dispatch context:* a Lua table passed to commands /and/ =when= predicates:
+Each invocation runs in a new coroutine. One that does not yield finishes before the next key. One that yields is parked, and later keys resolve without waiting for it. After it resumes, a call that takes a position raises =E_STALE= if the buffer changed in the meantime. =mark:position()=, =view:cursors()= and =buffer:sync()= bring the command up to date. =DESIGN.org= §4 gives the rules.
 
-#+begin_example
-{ client, view, buffer, count, register, state, key }
-#+end_example
+The =cancel= command, bound to =C-g= in base, cancels a pending operator, drops every parked command and any macro replay, and reports =Quit=.
 
-=count=/=register= are the accumulated values (or =nil=); =view=/=buffer= are
-handles; predicates must be pure (no edits, no yields). After the command
-completes (or demotes), pending/count/register reset for the view.
+An error from a command is reported after the state hooks have run.
 
-* 9. Operators, motions, text objects (§8.2)
-Layered on the pipeline, these are core primitives the vim/emacs packages
-consume:
+Commands do not write to the protocol. =iota.status=, =iota.message= and similar calls queue an effect, which the server sends once the input has been handled.
 
-- *Motion*: =function(cursor, count) -> region=. Pure; no edits.
-- *Operator*: =function(region, ctx) -> effects=. Entering one arms the *operator-pending* state (a real state per §4), which accepts a motion or text object, builds a region *per cursor*, and invokes the operator per cursor (normalized per =DESIGN.org= §3.4, reverse-positional and overlap-dropped, which =Buffer::apply= already handles).
-- *Text object*: provides =inner= / =around= region constructors.
-- *Count composition*: operator count × motion count (=3d2w= = 6 words),
-  carried in =ctx.count= across the operator-pending transition.
-- *=.= repeat*: records the /semantic/ tuple =(operator, motion/textobject, counts, register)=, not keystrokes, and replays per cursor.
+* Operators, motions and text objects
 
-Multiple cursors follow from the model: resolution is *per view* (one state, one pending sequence, one count), and the resolved motion/operator is evaluated *per cursor*. Detailed cursor × operator × undo × view semantics belong to =docs/multiple-cursor-semantics.org= (drafted); this doc assumes the "a list of cursors, usually one" model and the §3.4 normalization already in =Buffer::apply=.
+=runtime/core/operator.lua= has the pieces for acting on a region at each cursor. It binds no keys.
 
-** 9.1 =.=-repeat (Slice C-3b design)
-=.=-repeat is *package policy, not engine* (§13.2: vim has it, emacs/kakoune
-do not) and needs *zero new Rust*: operators, motions, and =view:insert= are
-all Lua functions over a =ctx=, so "repeat" is re-invoking them with a fresh
-=ctx=. It lives entirely in =runtime/vim=.
+- =iota.motion.define(name, fn, opts)= :: =fn(buffer, head, count)= returns =to, inclusive= and, for whole lines, ="linewise"=. A motion that searches for a character returns =false= as the third value when it does not find it.
+- =iota.textobject.define(name, fn, opts)= :: =fn(buffer, head)= returns ={ from, to }=.
+- =iota.operator.define(name, def)= :: =def.apply(region, ctx, regions)= returns a list of edits. =def.after= names a state to switch to. =def.collect(ctx, regions, region_fn)= runs once on the regions before the edit, for yank and cut. =def.rest(ctx, regions)= returns where the carets rest after the edit, if not at the start of each region.
 
-*The record is a closure, not keystrokes.* When a /change/ executes, vim stores a per-view =replay(ctx)= closure that captures the resolved operation (operator + region-builder + effective count, or the paste/=x= effect). =.= re-runs =replay= against the current cursor set, so it fans out to multiple cursors for free. A =replaying= guard stops the replayed verbs from re-recording (=..= repeats the same change). *Yank is not a change* and is not recorded (vim semantics); the vim package decides which operators record.
+=opts.desc= and =def.desc= are descriptions for the help pages.
 
-*Insert capture accumulates the typed text, not a buffer slice.* A change that enters insert (=i=, =c{motion}=, =cc=) is recorded in two phases: at the point insert is entered, vim captures the /prefix/ (the closure that re-enters the change, e.g. the =cw= delete); during the session it *accumulates* every inserted string, and on =<esc>= it finalizes =replay = prefix(ctx); view:insert(text); set_state("normal")=. The text is gathered as it is inserted (printables via the wrapped insert fallback, =<cr>=/=<tab>= and paste via the insert-state keymaps / wrapped =commit_text=, =<bs>= pops one char), so it is *position-independent*: caret motion or a sibling cursor's edit during the session can never capture pre-existing buffer bytes. Caret motion / =<del>= mid-session marks the record /dirty/, and the insert text is dropped (the change prefix still replays). That is the documented boundary. /(An earlier slice-based capture (=buffer:slice(start, caret)=) was replaced after review found it captured stale text under in-session motion and multi-cursor edits.)/
+Edits are data: ={ op = "insert", at = n, text = s }= and ={ op = "delete", start = n, ["end"] = m }=. =view:apply_operator(edits, carets)= collapses each cursor to its caret and applies all the edits as one batch and one undo step. Edits are data so that no Lua runs while the editor is borrowed to apply them. With no edits it only moves the cursors and records nothing to undo.
 
-*Reusable region builders.* The region math that =complete_motion=/=_textobject=/=_linewise= used inline is factored into neutral =iota.op.region_motion=/=region_textobject=/=region_linewise= builders, so the replay closure rebuilds the region at the /current/ cursor without duplicating that logic.
+=iota.op.run(ctx, op, region_fn)= does the whole operation: it computes every cursor's region against the text before any edit, runs =apply=, runs =collect=, then applies the batch. =docs/multiple-cursor-semantics.org= covers overlapping regions.
 
-+Deferred: repeating /visual/ operations; named-register replay+ — *landed
-2026-07-05 (Slice D-4, §9.2)*.
-+Coalescing the change-then-insert pair into one undo node+ — *landed
-2026-07-03 (Slice D-2)*: the change wraps itself in an undo group
-(=begin_undo_group=/=end_undo_group=), interactively and on replay alike.
+A motion can be passed by name or as a function. A find-character motion captures its target, so it has no name.
 
-** 9.2 Named registers and visual repeat (Slice D-4 design)
-Two pieces close §9.1's deferred line. Both are policy on top of existing interfaces; the only engine change is the §6 register grammar rule.
+- =iota.op.move(ctx, motion)= collapses each cursor to the target.
+- =iota.op.extend(ctx, motion)= moves only the heads, taking in the character an inclusive motion lands on.
+- =iota.op.apply_selection(ctx, name)= runs an operator on each selection, for a selection-first order. Selections are half-open: a package that wants the character under the head included, as vim's visual mode does, grows the head itself.
+- =iota.op.region_motion=, =region_textobject=, =region_linewise=, =region_lines= and =lines_of= build and read regions.
 
-*Named registers.* The register store (=iota-lua/register.rs=) has taken
-arbitrary names since C-2; what was missing was selection. The engine
-accumulates =ctx.register= (§6 as-built); the vim package then:
+** Operator-pending
 
-- routes =collect= and paste through =ctx.register or '"'=, and a named yank/cut /mirrors/ into the unnamed register, following vim's rule that ="= always holds the last grab;
-- carries the selection across the operator-pending transition the same way as the count: =iota.op.enter= stashes =ctx.register= in the pending record and =complete= restores it into the completing keystroke's ctx (="adw=: the register arrives with =d=, the region with =w=). This is in the neutral core (=operator.lua=) because the pending-operator record already belongs to the core, and a kakoune-style package that selects registers differently still needs it carried over;
-- records the register into the =.=-repeat closure. Replay installs the
-  recorded register unless =.= itself got a prefix (="b.= overrides, matching
-  vim's =["x].=).
+=iota.op.enter(ctx, name)= stores the operator, count and register for the view and switches to the state =operator-pending=. =iota.op.complete(ctx, region_fn)=, or =complete_motion=, =complete_textobject= or =complete_linewise=, then runs it. The operator count multiplies the motion count, so =3d2w= takes six words, and a register chosen before the operator is kept. =iota.op.cancel(ctx)= drops it and switches to =normal=. =iota.op.pending(ctx)= returns the pending operator's name, count and register. A package that uses these functions has to define both states.
 
-Uppercase append (="Ayw=) is out of scope for v1.
+* Modes
 
-*Visual repeat.* vim's rule (=:help visual-repeat=) is "same amount of text from the current cursor". v1 records the *primary selection's extent as a character count* at operator time; replay rebuilds, per current cursor, the region =[head, head + extent)= by walking that many boundaries (clamped at end-of-buffer). This is exact for single-line selections and an approximation for multi-line ones (vim re-applies line/column /shape/; we re-apply length). It is a documented v1 simplification, to be revisited when linewise visual (=V=) exists. The visual verbs route through a =rec_visual= that mirrors =rec_motion=: open the change-group when the operator enters insert, apply to the selection, then record with the extent-based region builder. So visual =c= merges with its insert session and replays as one undo node, and yank stays excluded (=record_change= already filters non-changes).
+=iota.mode.define(name, def)= adds a mode, which contributes a keymap to the search at its category's priority. Several modes can be active on a buffer and there is no major mode. =docs/hooks-modes-settings.org= describes modes, activation and settings.
 
-** 9.3 Blockwise (visual-block) editing (Slice D-5 design)
-*Decision: a block is a cursor set, not a selection kind.* A rectangle over rows /r₁..r₂/ and columns /c₁..c₂/ is decomposed into one char-wise selection per row, and those selections /are/ the view's cursors. Nothing else in the system knows about rectangles: the operator framework applies per cursor (§9), the register stores one slot per cursor (MC-5) so a block yank is N row-slots, undo restores the whole set as one node, and the renderer paints N ordinary selections. This is the multiple-cursor approach applied to the case that originally motivated it: vim's visual-block /is/ a 1998 workaround for not having multiple cursors, and kakoune/helix dropped the mode for exactly this reason. =CursorKind::BlockWise= (DESIGN §3.1) stays reserved but unused: wiring a kind through operators, registers, protocol, and rendering would special-case every consumer to reconstruct what the decomposition gives them for free. If a future need for a single-cursor rectangle representation appears (e.g. a live drag-rectangle render hint), the kind is where it goes; until then no cursor has it.
+* The command line
 
-*The neutral tool* (=runtime/core/cursors.lua=): =iota.cursors.block_selections(buf, a, b)= maps two corners (={ line, col }= in *byte-column* space) to a list of ={ anchor, head }= selections, one per row, cols half-open =[left, right)=. Byte columns snapped down to char boundaries are the same v1 simplification as =add_below=/=add_above= and the core's vertical motion; they will all move to display columns together. A row shorter than the left column contributes a *zero-width selection at its line end* rather than being skipped: rows stay aligned with register slots, the caret is kept through a live resize, and a block change inserts on every row. (vim instead skips short rows. This divergence is deliberate and will be revisited with display columns.) The tool is paradigm-neutral: an emacs package's =C-x r=-style rectangle commands and a kakoune column-select build on the same decomposition; only the /state machine/ below is vim policy.
+The prompt is an ordinary state named =command-line=, so line editing happens on the server like all other key handling. =iota.commandline.enter(ctx, prefix, opts)= opens it and shows the prefix, =:= by default. Printable keys and committed text are appended to a line kept for the view. =<cr>= submits, =<esc>= or =C-g= cancels, =<bs>= deletes the last grapheme and cancels on an empty line, =<tab>=, =C-n= and =C-p= work the completion list, and =<up>= and =<down>= walk the history. The state is exclusive.
 
-*The vim =visual-block= state.* =C-v= from normal records a per-view rectangle ={ anchor = {line,col}, head = {line,col} }= (both corners at the caret) in a package-private table. Motions (=h/l/j/k/0/$=, counted) move the head corner and rebuild the cursor set via the tool. The right edge is the max col plus one char (the same package-owned inclusivity as =v=, §13.2), and the primary is the head row so the caret reads correctly. =$= sets the head column to the head row's line length, which gives a /fixed-width/ block, not vim's ragged to-end-of-each-line block (v1 gap; clamping makes shorter rows ragged incidentally). =<esc>=/=C-v= collapse to the primary and return to normal.
+On submit, the default parser takes the first word as the command name and splits the rest into arguments. A package can pass its own parser in =opts.parse=. The view goes back to =normal= if a package defines that state, and otherwise to the state it came from, and then the command runs. An empty line cancels, and an unknown name is reported. =docs/commands.org= describes command parameters and the prompts that read them, and =docs/completion.org= the completion list. A question that the server puts to the client, through =iota.prompt=, is a different mechanism.
 
-*Verbs* =d=/=c=/=y= are =apply_selection= unchanged, because the decomposed selections are the cursors. Policy around them:
+* Engine and packages
 
-- after =d=/=y=, collapse to a single caret at the block's top-left (vim's resting position). Leaving a bare set of carets behind would make the next command fan out, which would surprise a vim user.
-- =c= keeps all carets through the insert session, giving a live multi-row insert. This is a deliberate improvement on vim's behavior of typing on the first row and replicating on =<esc>=. The package =<esc>= handler collapses to the top caret when the session was started from a block (a per-view flag), which restores vim's single-cursor exit.
-- the register write marks the block *shape in a package-private sidecar* (register name → blockwise flag), refreshed on every =collect=; the neutral store's =linewise= flag is untouched. The flag moves into the store as a proper charwise/linewise/blockwise field only if a second package needs shapes.
+The engine and the default setup favor no editing model. The test for a change is whether someone could build vim, emacs, kakoune or helix bindings on top without patching Rust and without working against the defaults.
 
-*Block paste.* =p=/=P= on a block-shaped register inserts slot /j/ at (caret line + /j/, caret byte-column clamped to that row), one edit per row against the pre-edit snapshot (the engine's reverse-positional application handles ordering); rows past end-of-buffer are appended as a single newline-joined edit. No short-row space padding (vim pads to the block column; v1 gap). Each caret spawns the whole rectangle, which is the multi-cursor generalization of vim's single-cursor paste.
+- Rust :: the router, the dispatcher, views, cursors and buffers.
+- =runtime/core= :: the registries for states, keymaps, commands, operators, motions and text objects, the walk, and toolkits such as the multiple-cursor one. All of it can be overridden.
+- =runtime/base= :: the minimal default under every setup. It has an =insert= state that types what you press, arrows and paging, save, undo and redo, completion keys, cancel, the commands to save, quit, open and reload, and the language modes.
+- =runtime/vim=, =runtime/emacs=, =runtime/cua= :: the editing models. Which comes first, verb or object, which states exist and what a register means are decided here.
 
-*=.=-repeat* records the rectangle's /dimensions/ (height × width in
-byte-cols) plus the register; replay re-decomposes a same-size rectangle at
-each current caret (=set_selections=, then run the operator), the blockwise
-analogue of §9.2's "same amount of text". A block change defers through the
-insert session exactly like =rec_motion=, so the replayed insert lands on
-every replayed row.
+The Lua files are embedded in the binary with =include_str!=. =keymap::install= loads core and base, and the packages are preloaded so that =require("vim")=, =require("emacs")= or =require("cua")= loads one. An =init.lua= replaces the default setup: the binary loads cua only when no configuration loads, because there is none or because it failed. =baseline_default_is_neutral= in =crates/iota-lua/keymap.rs= checks that base defines =insert= and neither =normal= nor any operator.
 
-Out of scope for v1 (documented gaps): =I=/=A= block insert/append, =o=
-corner swap, ragged =$= blocks, paste space-padding, =v=↔=C-v= mode
-switching, and a count on =C-v= itself.
+** How each model uses the primitives
 
-/(As-built 2026-10-16, RS-11: =I=/=A= and ragged =$= blocks landed. =$= marks the rectangle =to_eol= (cleared by any column motion), and the decomposition runs every row to its own end while it is set, so =d=, =c=, =y= and =A= after =$= are ragged as in vim; the =.= replay keeps the flag. =I= puts one caret at the left edge of every row that reaches it (a row ending before the edge stays unmodified, which is vim's rule, so an empty line in the block gets nothing). =A= puts one after the right edge of every row, padding a short row with spaces out to the edge (vim's rule 2) or appending at its own end after =$=. Both open the same block-born insert session that =c= opens, so =<esc>= collapses to one caret and =.= replays a same-size block at each caret. The pads go through =apply_operator=, not the raw buffer: a raw edit has no view stamp, so the held undo group closed before the typed text and =u= left the padding behind. =x= and =s= are the =d= and =c= synonyms. Still open: =o= corner swap, paste space-padding, =v=↔=C-v= switching, a count on =C-v=.)/
+| Concept             | vim                      | emacs                    | cua                     | Primitive                                 |
+|---------------------+--------------------------+--------------------------+-------------------------+-------------------------------------------|
+| Input modes         | several states           | one state                | one state               | per-view state and fallback               |
+| Key sequences       | =g g=, =C-w s=           | =C-x C-s=                | single chords           | nested keymaps                            |
+| Verb and object     | verb, then object        | region, then command     | selection, then key     | operator-pending or =apply_selection=     |
+| Selections          | visual states            | mark and region          | Shift with motion keys  | cursor anchor and head                    |
+| Column editing      | visual block             | none                     | none                    | =iota.cursors.block_selections=           |
+| Numeric argument    | digits                   | =C-u=, =M-3=             | none                    | =count = "prefix"= or package state       |
+| Prefix timeout      | 500 ms                   | none                     | 500 ms                  | state =timeout=                           |
+| Registers           | ="a=, numbered, ="+=     | kill ring                | clipboard and ="=       | =register = "prefix"=, =iota.register=    |
+| Key as argument     | =m=, =f=, =q=, =@=       | none                     | none                    | =capture=                                 |
+| Saved positions     | marks, jump list         | mark, jump list          | none                    | =buffer:create_mark=, =iota.jumps=        |
+| Find a character    | =f=, =t=, =;=            | none                     | none                    | motions as functions                      |
+| Cancel              | =<esc>=                  | =C-g=                    | =<esc>=                 | =cancel= and state changes                |
+| Repeat              | =.=                      | none                     | none                    | a package function                        |
+| Commands by name    | =:=                      | =M-x=                    | =M-x=                   | =iota.commandline=, =iota.command=        |
 
-** 9.4 Special registers and count-multiplication (Slice D-6a design)
-D-4 gave the vim package register /selection/ (="a=) but left the register set incomplete: every write replaced its target, only the named and unnamed registers existed, and =3"a2dd= mis-read its count. This slice completes the vim register /model/. All of it is policy in =runtime/vim= except one engine fix, in keeping with "the store is neutral core; which key writes which register is package policy" (§13.2).
+* The vim package
 
-*The one engine change: count-multiplication (=3"a2dd=).* Counts on either side of the register prefix multiply in vim (=3"a2dd= = 6 lines into =a=); the §6 as-built concatenated them (reading =32=). Counts are held in the router's per-view pending state, so this is a Rust fix: when the register name is delivered, the accumulated count is moved aside into =count_before_register=, and later digits accumulate fresh. At dispatch the effective =ctx.count= is their product (each absent factor treated as 1, both absent → =nil=, so "no count given" is still distinguishable). This is neutral: any package using =register = "prefix"= gets vim's count grammar, and a package that never selects registers never triggers it.
+** States and operators
 
-*The vim register model (policy).* =collect=/paste consult a small policy
-layer keyed on the register name:
+The states are =normal= (the default), =insert=, =visual=, =visual-line=, =visual-block=, =operator-pending=, =replace= and =vim-replace-char=. The operators are =d=, =c=, =y=, =>=, =<=, ===, =gu=, =gU= and =g~=. A doubled key takes lines, as in =dd= and =guu=. The case operators change ASCII letters only. =cw= also deletes the space after the word, where vim would keep it.
 
-- *Black hole ="_=*: writes are discarded and do /not/ mirror into ="=; reads yield nothing. It is the register for editing without disturbing the others.
-- *Numbered registers.* ="0= holds the last /yank/ only. ="1=–="9= are a ring of the last nine /deletes/changes/: a linewise or multi-line delete shifts ="1=→="2=→…→="9= (the oldest drops) and lands in ="1=. A small (charwise, single-line) delete instead goes to the *small-delete register ="-=*, not the ring. This is vim's rule that intra-line deletes don't pollute the delete history.
-- *Uppercase append ="A=–="Z=* (the D-4 gap): writing to an uppercase name /appends/ to the lowercase register rather than replacing it. Append is slot-wise across the multi-cursor slots; a linewise component makes the result linewise and joins with a newline. Done in Lua as read-concat-write (no engine primitive, because the neutral store does not need to do string concatenation).
-- *Read-only ="%=* (buffer file path, via =buffer:file_path()=) and *=".=* (the text of the last insert, captured off the existing =.=-repeat insert record) are paste-only sources.
+A motion that fails at the primary cursor cancels the operator (=dfz= with no =z=, or =dj= on the last line), so =c= does not start inserting. A failure at any other cursor skips that cursor.
 
-The unnamed-register mirroring rule (a named grab also fills ="=) stays from D-4; ="0=/ring/small-delete writes happen /in addition to/ ="= on every delete/yank, so bare =p= after =dd= still pastes the last delete. Out of scope (documented v1 gaps): =":=/="/=/="==/="#=/="*=/="+= (no command line, search, expression eval, alternate file, or clipboard mediation yet; the clipboard registers wait on the Phase 4 =ClipboardRead=/=ClipboardWrite= protocol requests), and count-multiplication interacting with an /appended/ count on the motion beyond the single product (=3"a2d3w= corner).
+=:= opens the command line with vim's ex grammar (=runtime/vim/ex.lua=): ranges, =:s= and the aliases =w=, =write=, =e=, =q=, =sp= and =vs=.
 
-** 9.5 Named marks (Slice D-6b design)
-vim's =m{a-z}= / =`{a-z}= / ='{a-z}= — set a mark, jump to its exact position (=`=) or the first non-blank of its line (='=) — plus the jump-back mark = = ``/=''= (the position before the last jump). This is the first /user-facing/ use of the core =MarkStore= (=DESIGN.org= §4.3): a named mark is a =buffer:create_mark(offset)= handle, so it *remaps across edits for free*. That remapping is the whole reason marks exist as a primitive. There is no new engine position-tracking; the marks are remapped the same way the cursors are.
+** Repeating with a period
 
-Built on the §6.1 capture mechanism: =m=/=`=/='= are bindings with
-=capture = true=, so the mark name arrives as =ctx.arg=. Policy in
-=runtime/vim=:
+=.= repeats the last change at the current cursors. Operators that change text, =x=, =X=, =~=, =r=, =J=, paste, and insert and replace sessions are changes. Yank is not. The record is a function that rebuilds the region at each cursor, not the keys typed. An extension records its own change with =iota.vim.repeatable(ctx, replay)=.
 
-- A per-buffer table =name → mark handle=, keyed by =buffer:id()= (the new neutral accessor mirroring =view:id()=). Re-setting a mark frees the old handle (marks are explicitly-freed buffer resources, §4.3) before allocating the new one, so nothing leaks.
-- =`a= collapses to one cursor and moves it to =mark:position()=; ='a= moves to the first non-blank column of the mark's line. Movement reuses the =apply_operator({}, {target})= pure-move path, which creates no undo node.
-- Every jump first records the pre-jump position as the *context mark*
-  (=`=/='=), so = = =jumps there; because recording happens *before* the move,= = = toggles between the two positions, matching vim.
-- =mark:position()= counts as revalidation for the staleness guard (§4.2), so a jump inside a resumed command re-syncs like any mark read.
+A change operator and the text typed after it are one undo step. A change that goes on to insert records the text as it is typed, so motion during the session or an edit by another cursor cannot pull text that was already there into the record. Moving the caret or pressing =<del>= during the session drops the typed text, and only the change before it repeats. Arrow keys also start a new undo step. Accepting a completion updates the recorded text, or drops it when the completion reaches back before what was typed. A replay is one undo step.
 
-Out of scope (documented v1 gaps): uppercase/global marks =`A= (need multi-file), the numbered =`0=–=`9= viminfo marks, the change/yank bound marks =`[= / =`]= / =`<= / =`>=, =`^= last-insert, and mark-jumps as operator-pending /motions/ (=d`a=). The last one is no longer a framework question: §9.6 resolves argument-taking motions by making a motion a /closure/ that captures its argument, so =d`a= can be expressed as a motion closure over =mark:position()=. It is just unbound in v1.
+The register of a change is part of its record, and a register typed before =.= replaces it. A count typed before =.= has no effect.
 
-*Addendum (2026-09-10, Phase 10 KS-8: the position ring).* A jump list is a second user-facing use of the mark store, with one lifetime rule the named marks already have: a mark is freed with its buffer. The neutral ring (=docs/keybinding_packages.org= §8) is *per view* (a view's history of where it has been) and holds entries ={ buffer_id, mark }= with a cap (100, the history rings' default). =push= records the current caret as a mark before a jump (the context-mark rule above, generalized), =back=/=forward= walk the ring, and an entry whose buffer has closed (its mark freed by the buffer's own teardown) is dropped when the walk reaches it rather than eagerly, so closing a buffer never scans every view's ring. Within one buffer the ring is complete today. A jump /across/ buffers needs a view that switches buffers rather than reloading in place (item 79's navigation contract), so the slice waits on it. vim's =C-o=/=C-i= and emacs's mark ring (=C-u C-SPC=) are policy over =push=/=back=/=forward=; the named marks and the context mark stay as they are.
+After a characterwise visual operator, =.= covers as many characters from the caret as the primary selection held. A selection within one line that does not fit on the current line does nothing. After a linewise or block operator it covers the same number of lines, or the same size of rectangle.
 
-** 9.6 Find-char motions (Slice D-7 design)
-vim's =f{c}= / =t{c}= / =F{c}= / =T{c}= — search the current line for a literal
-char, landing on it (=f=/=F=) or just short of it (=t=/=T=), forward (=f=/=t=)
-or backward (=F=/=T=) — plus =;= / =,= to repeat the last find in the same /
-opposite direction. Charwise, line-bounded, count-aware.
+** Registers
 
-The char is data, so it uses the same §6.1 capture rule as marks: =f=/=t=/=F=/ =T= are =capture = true= bindings whose =run= receives the target as =ctx.arg=. =;=/=,= are ordinary bindings that read a per-view /last-find/ record (=,= inverts the direction for the press without rewriting the record, so a later =;= still follows the original direction, as in vim).
+=iota.register.set(name, slots, linewise)= and =get(name)= form a server-wide store. A register holds one string per cursor and a linewise flag. =docs/multiple-cursor-semantics.org= describes how the slots are used. Everything below is vim's use of the store.
 
-*The one engine widening: a motion may be a closure, not just a name.* The operator/motion framework keyed motions by registered name (=iota.motion.__defs[name]=), but a find is /parameterized/ by a runtime char and has no static name. Rather than widen the motion signature (the concern §9.5 raised), the neutral core (=runtime/core/operator.lua=) now resolves a motion reference that is /either/ a name /or/ a function, at the three places that consume one (=region_motion=, =move=, =extend=). A find is then a plain motion closure =(buf, head, count) -> to, inclusive, found= over the captured char, and operators (=dfx=), visual (=vfx=), counts (=3fx=, =d2tx=), and =.=-repeat compose through the existing machinery unchanged. =.= replays the closure, so it repeats with the /same/ char, not the current last-find. This is paradigm-neutral: any package with argument-bearing motions (mark-jump motions, sneak-style two-char finds) can use it.
+- ="= is the unnamed register. Every yank and delete writes it, except one into =_=.
+- =0= holds the last yank into the unnamed register.
+- =1= to =9= keep the last linewise or multiline deletes and changes. A delete within one line goes to =-= instead. Naming a register skips both.
+- =A= to =Z= append to =a= to =z=, slot by slot. If either part is linewise the result is linewise and joined with a newline.
+- =_= discards what is written to it, and reads nothing.
+- =+= and =*= are the client's clipboard and are not stored. The slots are joined with newlines. A client that cannot read the clipboard, such as the TUI, reports =clipboard unavailable= on paste.
+- =.= (last inserted text) and =%= (the buffer's file path) can only be pasted.
 
-Policy details in =runtime/vim=:
+A cut that takes nothing leaves the registers as they are.
 
-- Inclusivity follows vim: =f=/=t= are inclusive (the operator framework grows the region one boundary past an inclusive endpoint), =F=/=T= exclusive; =t=/=T= land one boundary short of / past the match.
-- A =;=/=,= repeat of a /till/ (=t=/=T=) steps the scan origin one char past the
-  caret first, so it clears the match it is already resting against and advances
-  (the classic "=;= after =tx= must move on").
-- A failed find does not move, and in operator-pending it /cancels/ the operator (=dfz= with no =z= does nothing). This matters most for =cfz=, which must not fall through into insert on an empty region.
-- Visual find searches from the true highlighted caret, not the grown exclusive
-  boundary, so =vfx= onto an adjacent match is not skipped.
+** Block editing
 
-Out of scope (documented v1 gaps): the clipboard/expr edge cases do not apply; multi-line =f= (vim's is line-bounded too, so this is parity, not a gap); aborting a capture mid-operator with =df<esc>= leaves the operator pending until the next key (a general quirk of how capture and operator-pending interact, not find-specific); and word-class awareness is irrelevant to find (it is literal).
+=C-v= starts a block at the caret. A block is not a kind of selection: the package keeps the two corners as line and byte column, and rebuilds the cursors as one selection per row. Operators, registers, undo and drawing need no case for rectangles. The package remembers which registers hold a block; the store keeps only the linewise flag. =iota.cursors.block_selections(buf, a, b)= does this for any package. Columns are byte columns snapped down to a character boundary. A row that ends before the left edge gets an empty selection at its end, which keeps the rows in step with the register slots (vim skips such rows).
 
-** 9.7 Command prompt (Slice D-8 design)
-The last open Phase 2 Lua item: a *minimal command prompt*. Type =:name args=, edit the line, and dispatch it against the =iota.command= registry. The registry, =ctx.args= dispatch (=feed_command=), and the message-area surface (=iota.status=/=iota.message=) already exist; the missing piece is the /prompt/, meaning the line-entry UI and its dispatch.
+- =h=, =j=, =k=, =l=, =0=, Space, =<bs>= and =<cr>= move the head corner, and the block includes the character under it. =$= extends every row to its own end until a column motion.
+- =d=, =x= and =<del>= delete, =c= and =s= change, =y= yanks, =:= opens the ex line with the block's lines as the range, and =<esc>= or =C-v= leave.
+- After =d= and =y= one caret is left at the top of the block. =c= keeps a caret on every row, so the text appears on all rows as it is typed, and =<esc>= leaves one caret at the top.
+- =I= inserts at the left edge of every row that reaches past it. If none does, the caret goes to the head corner.
+- =A= appends after the right edge of every row and pads short rows with spaces to reach it. After =$= it appends at the end of each row. The padding is part of the same undo step as the text.
 
-*Decision: editor-owned command-line state, not a =ServerRequest::Prompt= round-trip.* The protocol has a =ServerRequest::Prompt=/=ClientResponse::Prompt= pair, but using it for =:= would put line editing on the /client/ and invert the "semantics live on the server" rule. Instead the command line is an ordinary editor *state* whose keystrokes accumulate a Lua-side string echoed to the status line. =ServerRequest::Prompt= stays reserved for /server-initiated/ prompts (e.g. "save lossy buffer? [y/n]"), which are a different interaction.
+Pasting a block register with =p= or =P= puts slot /j/ on the /j/-th line from the caret, at the column after the caret or at it, or at the line's end if the line is shorter. Rows past the end of the buffer are added. With several cursors, each pastes the whole block.
 
-*Neutral core vs. package policy.* The line-entry /mechanism/ is paradigm-neutral and is in =runtime/core= (like the neutral =insert= state):
+** Marks and jumps
 
-- A =command-line= state with *no count/register rules* (every key is literal
-  text): its =fallback= appends =ctx.text= to a per-view line accumulator and
-  re-echoes; its keymap binds =<enter>= (submit), =<esc>= (cancel), =<bs>=
-  (delete last char; on an empty line, cancel).
-- =iota.commandline.enter(ctx, prefix)=: begin entry with a prompt prefix (default =:=), switching to the =command-line= state and echoing the prefix.
-- Submit parses the line into a command name + whitespace-split args, then dispatches through a new =iota.command.run(ctx, name, args)= helper (sets =ctx.args=, calls =iota.command.__defs[name]=; an unknown name reports an error through =iota.message=, with no raise). Returns to =normal= if that state exists, else the package's resting state (stored at entry).
-- What =run= does once it reaches a command that declares parameters — the registry's front door, the multi-prompt reader in this same state, the =iota.prompt= boundary — is described in =docs/commands.org= (MX-2, MX-3, MX-11).
+=m= and a character sets a mark at the caret, =`= jumps to it and ='= to the first non-blank of its line. A mark is a buffer mark, so it moves with edits. Each buffer has its own set, and setting a name again frees the old mark. =``= and =''= go back to where the last jump to a mark started. Each such jump records its origin first, so repeating it toggles. =<= and =>= name the ends of the last visual selection, which =gv= reselects. A jump to an unset mark does nothing.
 
-The *=:= binding is vim policy* (=runtime/vim=, in the =normal= state), as is the ex-command vocabulary. Emacs would bind =M-x= to the same =iota.commandline.enter= with its own parse; the mechanism does not assume =:=. vim registers ex-command aliases over existing commands (=w=/=write= → =save=); =q=/quit is *deferred* (no server-side lifecycle/quit command yet; a v1 gap).
+=C-o= and =C-i= (or =<tab>=) walk the jump list of the window (=iota.jumps=). =docs/keybinding_packages.org= describes what adds to it, and the =q= and =@= macros.
 
-*Committed-text routing (one small neutral generalization).* =feed_text= (pasted/committed text) goes through =iota.keymap.commit_text=, which self-inserts into the buffer. That is wrong while a command line is open. Generalize it: =commit_text= checks the active state for a =commit= handler and calls it if present (else self-insert as today). The =command-line= state sets =commit= to append-to-line. This also lets the debug client type a command /with spaces/ (send the prefix key =:=, then a plain line as committed text), since =:key= tokens are whitespace-split and cannot contain a space.
+** Finding a character
 
-*Scope / tests.* Per-key entry, dispatch, args, =<esc>= cancel, =<bs>= edit, empty-=<bs>= cancel, and unknown-command error are the unit tests (in =iota-lua/keymap.rs=, matching the existing =key=/=feed_text= harness). Live smoke through the debug client: =:= then =w <path>= then =<enter>= saves; =:set-language rust= colors the buffer. Deferred v1 gaps: =:q=/quit, ex ranges (=:%s=), history/completion, and rich in-line cursor editing (left/right within the line). The minimal line is append/backspace only.
+=f=, =t=, =F= and =T= take the character as their argument and search the current line. =f= and =F= land on it, =t= and =T= one short of it. =f= and =t= include the character they land on, and =F= and =T= do not. =;= repeats the last find and =,= repeats it backward without changing what =;= does next. A repeated =t= skips a match that the caret is already against. A find that fails does not move, and cancels a pending operator, so =cfz= does not start inserting. In visual mode the search starts at the highlighted caret. =.= repeats with the same character. Each find is a motion function, so operators, visual mode and counts apply to it as to any motion.
 
-* 10. Modes (§8.3)
-=iota.mode.define(name, { category, activate, settings, keybindings, hooks })=. Multiple modes per buffer; no main mode. A mode contributes a keymap to the candidate list at its category's priority. Activation (=extensions=, =shebang=) is evaluated on buffer open via the =buffer-open= hook. Conflicts resolve by category priority, then registration order, then =when=/fallthrough. That is, mode keymaps are just more candidate maps in the §6 pipeline. Mode enter/exit hooks are typed and error-isolated (consistent with the hook system, a separate piece).
+* The cua package
 
-Settings resolution (global → workspace → mode → buffer-local) is its own
-subsystem (=DESIGN.org= §10) and is referenced, not specified, here.
+cua is what runs when no configuration loads. It is modeless: it redefines the =insert= state and stays in it. All its bindings are in that state's keymap, so none reaches other packages through =iota.keymap.base=.
 
-* 11. Phased implementation plan
-- *A — Lua-driven server* ✅ /(done 2026-06-30)/ :: The §2 inversion: =Editor=
-  into the Lua runtime; =iota-server= depends on =iota-lua=;
-  =feed_key=/=feed_text=/=feed_command= entry; baseline =insert=/=normal=
-  states with self-insert fallback + base bindings (=C-s= save, arrows,
-  backspace, enter, tab) defined in Lua; *=dispatch.rs= deleted*. Single-token
-  bindings only (no trie depth yet).
+- Shift with the arrows, =<home>= or =<end>= extends the selection, and =C-S-<left>= and =C-S-<right>= extend by a word. =C-<left>= and =C-<right>= move by a word, split at white space. Plain arrows and =<esc>= drop the selection. =C-<home>= and =C-<end>= go to the ends of the buffer. =C-a= selects all of it.
+- Typing and pasting replace a selection in one undo step. =<bs>= and =<del>= delete it.
+- =C-c= copies, =C-x= cuts and =C-v= pastes. With nothing selected, copy and cut take the whole line. Copy and cut write to both the system clipboard and the ="= register. =C-v= reads the clipboard and falls back to the register when the client returns nothing, so copy and paste work within a session whatever the client can do. The TUI writes the clipboard (OSC 52) but cannot read it.
+- =C-o= opens a file, =C-q= quits, =C-f= finds, =<f3>= and =S-<f3>= go to the next and previous match, =<f1>= opens help and =M-x= runs a command by name. =M-r=, =M-c= and =M-w= toggle regex, case and whole-word search. =C-s=, =C-z= and =C-y= come from base. =C-q= is an ordinary command run by the server, so a client has no quit key of its own.
 
-  /Tests:/ ✅ Skeleton integration tests pass (type → render → save), now Lua-
-  driven; a Lua config rebinds a key end-to-end (=iota-server=
-  =lua_config_can_rebind_a_key=); keymap unit tests in =iota-lua/keymap.rs=.
+When it loads, the status line shows =C-s save · C-o open · C-f find · C-q quit · F1 help=.
 
-- *B — Trie + states + counts + timeout* ✅ /(done 2026-06-30)/ :: Multi-token tries (=§5=); per-view pending state; priority resolution with =when=/fallthrough (=§6=); count accumulation; the ambiguity timeout (=§7=); =normal=/=insert= states with transitions. Registers deferred to C (they are part of the operator grammar).
+* Limits
 
-  /Tests:/ ✅ =dd= vs =d= (=iota-lua/keymap.rs=:
-  =dd_deletes_a_line_but_d_alone_waits=); =timeout_flushes_pending_prefix= +
-  =timeout_dispatches_shorter_binding=;
-  =false_when_falls_through_to_base_map=; =count_prefix_repeats_a_motion= +
-  =multi_digit_count=; =two_views_have_independent_pending=. Live: =2dd=,
-  =3l=, normal-mode editing via the debug client =:esc=/=:key=.
+- =.= after a visual operator over several lines repeats the same number of characters, not the same shape.
+- Visual block has no =o= to swap corners, no count on =C-v= and no switching between =v= and =C-v=. Block paste does not pad short rows.
+- vim marks cannot be used as operator motions, and no mark reaches across buffers.
+- cua has no keys for adding cursors and no Shift selection by page.
+- The command line is edited at its end only.
 
-- *C — Operators / motions / text objects* :: =(cursor,count)->region=
-  motions; operator-pending state; count composition; applied per cursor as
-  one batch/undo node.
+* Tests
 
-  /Tests:/ ✅ =dw=/=d$=/=dd=, =diw=/=daw=, =cw=→insert, =3dw= count
-  composition, one-undo-node, multi-cursor =dl= batch (=iota-lua/keymap.rs=).
-  Live: =dw=/=3dw=/=diw=/=cw=/=d$=.
-
-- *C-2 — Registers / yank / paste* ✅ /(done 2026-06-30)/ :: Server-global
-  register store (multi-slot + linewise, MC-5); =y= operator; =d=/=c= also cut
-  into the register; =p=/=P= paste.
-
-  /Tests:/ ✅ =yw=+=p=, =dw=+=P=, =yy=+=p=, =dd=+=P= (=iota-lua/keymap.rs=);
-  register round-trip (=register.rs=). Live: =yy=/=p=, =dw=/=P=.
-
-- *C-3a — Selections + multi-cursor creation* ✅ /(done 2026-06-30)/ :: The Lua
-  *selection API*
-  (=view:set_selections=/=:extend=/=:collapse_selections=/=:set_primary=;
-  =cursors()= now exposes =anchor=/=head=/=kind=/=primary=); multi-cursor
-  self-insert/delete; neutral cursor-creation tools
-  (=runtime/core/cursors.lua=: =add_below=/=add_above=, =select_all_matches=,
-  =keep_primary=); vim *visual* mode.
-
-  /Tests:/ ✅ =visual_delete_removes_the_selection=,
-  =visual_yank_then_paste_before=, =selection_first_delete_via_public_api=,
-  =set_selections_round_trips_through_cursors=,
-  =add_cursor_below_then_self_insert_hits_every_cursor=,
-  =select_all_matches_then_delete_clears_every_occurrence=,
-  =multi_cursor_delete_is_one_undo_node=. Live: =0vlld=→=def=,
-  =0vlyP=→=ababc=.
-
-- *C-3b — =.=-repeat* ✅ /(done 2026-06-30)/ :: Semantic record (a
-  =replay(ctx)= closure capturing operator + region-builder + count, plus
-  captured insert text), replayed per /current/ cursor; pure-Lua in the vim
-  package. Yank excluded.
-
-  /Tests:/ ✅ =dot_repeats_a_word_delete=, =dot_repeats_again=,
-  =dot_repeats_x=, =dot_repeats_an_insert_session=,
-  =dot_repeats_a_change_with_its_inserted_text=,
-  =yank_does_not_become_the_dot_record=,
-  =dot_repeat_fans_out_to_every_cursor=. Live: =0dw.=→=baz=,
-  =0cwZ<esc>.=→=ZZ=, =0iX<esc>.=→=XXab=.
-
-The recommended order is A, then B, then C. The others depend on A, which is also valuable on its own (the skeleton becomes Lua-driven) and reduces the risk of B/C by proving the integration before the resolution machinery is built on top.
-
-*As-built notes (Slice A).* Two things the design did not call out but the
-implementation needed:
-
-- *UI-effect channel.* Pure-Lua commands cannot reach the protocol, yet they must report a status line or message (e.g. =save='s result). =iota.status= / =iota.message= queue a =UiEffect= in a small =UiEffects= app-data struct (=iota-lua/ui.rs=); the server drains it after each input and emits the matching =ServerNotification=. This is the minimal interface that the general "commands emit effects" system (§8) will absorb. Keep effects going through it rather than special-casing them in the server.
-- *=key_token= is in =iota-server=*, not =iota-lua=, so =iota-lua= never sees a protocol =KeyEvent= (the design anticipated a "pure Rust function"; this places it at the protocol boundary). The baseline states + bindings are an *embedded Lua const* (=keymap.rs::BASE_CONFIG=), a stand-in for =runtime/base/*.lua= until config-file loading exists.
-- *=save= stays synchronous* on =ViewHandle:save= (crude =fs_err::write=), matching the old skeleton; the async atomic path returns when the server loop goes async (Phase 4/5). /(Settled 2026-07-10, Slice AL-2: =save= now demotes at an =io= yield effect and writes atomically on the scheduler; see =docs/async-loop.org= §8.)/
-
-*As-built notes (Slice B).* One substantive deviation from §7:
-
-- *The ambiguity timeout is a =recv_deadline=, not a scheduler job + generation counter.* §7 proposed a fire-and-forget timer whose stale firings are discarded by a per-view generation. The synchronous server loop blocks on the transport, so instead the =InputRouter= records a deadline =Instant= on the armed pending sequence, the loop blocks with =ServerTransport::recv_deadline(min_deadline)= (new =Incoming::Timeout= result), and on expiry it *re-walks* the pending tokens from authoritative state. Re-walking removes the staleness problem that the generation counter existed to solve (there are no stray signals), so that mechanism is dropped. When the server loop becomes async (Phase 4/5) this is a =tokio::select!= over the transport and a =sleep=; the deadline model carries over unchanged. /(Settled 2026-07-10, Slice AL-1: the loop went async as a merged-channel event loop, not a =tokio::select!= (=docs/async-loop.org= AL1-1), and the deadline model did carry over unchanged. =fire_due= became =fire_next_due=: one firing per call, each drained as its arming connection's own attributed segment, AL1-4.)/
-- *The walk returns facts, not a decision.* =iota.keymap.walk(ctx, tokens)= returns ={ run, more, fallback }=; the Rust router decides whether to dispatch, wait, or flush (the "Rust owns the cross-keystroke machine" half of §6). =step= in §6 is this =walk=.
-- *Baseline =normal= bindings* (=h/j/k/l=, =0=/=$=, =x=, =i=) are interim; the vim package will define the real set later. =<esc>= enters normal from any state; =i= returns to insert.
-
-*As-built notes (Slice C core).* Operators/motions/text objects, per
-=docs/multiple-cursor-semantics.org=:
-
-- *Operators are pure Lua returning edit /data/; application is one Rust primitive.* =view:apply_operator(edits, carets)= collapses each cursor to its caret (before-coords) then applies the whole batch in one =Editor::transact=. That gives one undo node, with no Lua running inside the editor borrow (the borrow constraint forbids it). This implements multi-cursor §4.1 "gather per cursor, apply once." =apply_operator= with empty edits is the plain-move path (no undo node).
-
-- *Operator-pending is a real per-view state* (=operator-pending=, cursor =
-  underline, count = prefix). =d=/=c= enter it; the pending operator is held in
-  a Lua =iota.op.__pending= slot keyed by =view:id()= (a new opaque stable
-  per-view id). The doubled key (=dd=/=cc=) is linewise; =<esc>= cancels.
-
-- *Count composes* operator-count × motion-count (=3d2w= = 6) by multiplying
-  =pending.count= by =ctx.count= at completion.
-
-- *WORD motions are whitespace-delimited* (=w/b/e=), and =cw= deletes the trailing space (no =cw=→=ce= special-case). The vim package refines both of these v1 simplifications. Char-boundary stepping is =buffer:next_boundary= / =prev_boundary= so motions never split a UTF-8 scalar.
-  *As-built notes (Slice C-2).* Registers + yank/paste:
-
-- *The register store is a neutral core tool* (=iota-lua/register.rs=):
-  server-global, in =lua.app_data= (one VM per server), reached via
-  =iota.register.set/get=. A register holds per-cursor *slots* (MC-5) plus a
-  =linewise= flag. +Only the unnamed register ="= is wired for now+ —
-  named-register selection (="a=) *landed 2026-07-05 (Slice D-4, §6/§9.2)*.
-
-- *=collect(ctx, regions)= hook* on the operator framework runs once on the
-  /pre-edit/ regions, so =y= grabs text and =d=/=c= cut (vim's "delete is cut").
-  Multi-cursor yank stores N slots; paste maps slot-i→cursor-i, else joins.
-
-- *=rest(ctx, regions) → targets= hook* (2026-09-11, KS-4) runs once the batch has landed and returns /post-edit/ caret positions per cursor, for an operator whose caret does not rest at the region start: vim's =>>= rests on the first non-blank, and a linewise region on the buffer's last line begins on the /preceding/ newline, so resting at its start would land on the wrong line. Carried through the pending record like =collect=.
-
-- *Deferred to Slice C-3:* =.=-repeat (needs insert-text capture), the Lua *selection API* (=anchor ≠ head= per cursor) and multi-cursor /creation/ commands. The selection API and creation commands are what enable selection-first editing for kakoune/helix, and visual mode. =view:add_cursor= exists; no baseline binding produces multiple cursors yet.
-
-*As-built notes (Slice C-3a).* The selection API + multi-cursor creation:
-
-- *Selections are half-open =[min(anchor,head), max)=.* The head is a boundary offset, like every other position in iota (motions return boundaries, marks are boundaries). =iota.op.apply_selection= consumes that range directly, with no inclusive =+1=. Vim's /inclusive-of-the-head/ feel is the *vim package's* policy: its =v= binding grows each head one boundary so a bare =vd= deletes the char under the cursor. Because inclusivity is in the package (not the core verb), a half-open kakoune/helix package and an inclusive vim package can share one =apply_selection=.
-- *The selection API reuses the undo machinery.* =view:set_selections(list, primary?)= is a thin shim over =View::restore= (built for undo): it frees the old marks, allocates fresh ones from the resolved ={anchor, head, kind}= list, then =normalize=s. =:extend(heads)= moves heads only (anchors stay); =:collapse_selections= moves each anchor to its head (keeping /all/ cursors, unlike =collapse_cursors=). None of these change text, so none create an undo node (=transact= gates on a buffer version bump). Pure cursor moves are therefore not undoable, matching vim/kakoune.
-- *=view:insert=/=delete_backward=/=delete_forward= are now multi-cursor.* They gather one edit per caret against the before-snapshot and apply the whole batch in one =transact= (one undo node); right-gravity marks move each caret to the end of its own insert (or collapse to the deletion start), per multiple-cursor-semantics.org §5.2. A single cursor is the =len==1= case. This is the per-cursor self-insert that the multi-cursor doc §3 deferred from Slice B.
-- *Cursor-creation tools are neutral core* (=runtime/core/cursors.lua=): =add_below=/=add_above= (geometry, no search), =select_all_matches= (a pure-Lua plain-text scan; =buffer:text()= is bytes and =string.find(…, true)= returns byte offsets, so no Rust search primitive is needed), =keep_primary=. They have no key bindings; a package wires them to keys.
-- *Visual mode is in the vim package* (=v= → =visual=; motions extend; =d=/ =c=/=y= run =apply_selection=; =<esc>=/=v= collapse). It is the object→verb corner of vim itself and the shipped end-to-end exercise of the selection API. The same API expresses object→verb with zero vim (=selection_first_delete_via_public_api=).
-- *Hardening from the adversarial review* (4 confirmed defects, all fixed):
-  - =View::restore=/=Cursor::from_resolved= are now *atomic*: caller-supplied selection offsets that are out of bounds or mid-codepoint raise /without/ freeing the old marks or emptying the cursor set (the old free-then-build order would leave the view empty, and the next =primary()= would panic).
-  - =iota.op.extend= respects a motion's =inclusive= flag (a stray =()= had truncated the multi-return), so =ve=/=vye=/=vce= cover the whole word.
-  - =iota.op.run= switches state *only when =op.after= is set*. The neutral core no longer hardcodes vim's ="normal"=, which had left a modeless package stuck when its object→verb operator omitted =after=.
-  - =iota.cursors.add_below/above= snap the byte column down to a char boundary,
-    so a multibyte target line no longer raises =NotCharBoundary=.
-
-*As-built notes (Slice C-3b).* =.=-repeat, exactly as §9.1 designed:
-
-- *Pure-Lua, package-private, zero new Rust.* All recording is in =runtime/vim= as chunk-level upvalues (=last=/=pending=/=replaying=, keyed by =view:id()=) that persist across keystrokes because the chunk loads once and the bindings close over them. The neutral core gained only the behavior-preserving =iota.op.region_motion=/=region_textobject=/=region_linewise= split (the reusable builders that replay uses to rebuild regions).
-- *Operator-pending records by wrapping completion.* =rec_motion=/
-  =rec_textobject=/=rec_linewise= read =iota.op.__pending= (op name + count)
-  /before/ calling the real =complete_*= (which clears it), then build a
-  self-contained =replay= closure. A delete finalizes immediately; a change
-  (=op.after == "insert"=) defers, capturing the inserted text on =<esc>=.
-- *Insert capture accumulates the typed text* (not a buffer slice). vim layers recording keymaps onto the neutral =insert= state (base leaves it empty, so they win) for =<cr>=/=<tab>=/=<bs>=/=<del>=/arrows, and wraps the self-insert fallback + =commit_text=; each delegates to the base behavior, then records. =<esc>= in operator-pending/visual is bound by those states, so the base =<esc>= only finalizes an insert session that is actually open (it is a no-op when none is open, e.g. a canceled =c=). Because it records typed text, the capture does not depend on cursor positions.
-- *Replay fans out to the current cursors* because the closures call the multi-cursor =iota.op.run= / =view:insert=. A change-with-insert replays as one undo node: the replay closure wraps itself in an undo group, just as the interactive edit gets one from its session group (Slice D-2).
-- *Hardening from the adversarial review* (2 confirmed defects, both fixed): the original =buffer:slice(start, caret)= capture re-inserted pre-existing text when the caret moved mid-insert (arrow keys resolve via the base map inside the empty insert state) and captured stale bytes when a sibling cursor edited before the primary. Switching to text accumulation fixes both: the record holds exactly what was typed, regardless of cursor positions, and in-session motion marks the record dirty rather than capturing the wrong bytes.
-
-* 12. Open decisions / deferred
-- *Key token notation* (§3) is proposed, not ratified. Confirm the angle-bracket named-key form and modifier order before packages depend on it, because it is a compatibility surface.
-- *Default timeout* value (per-state, overridable; =timeout = false= disables; see §13).
-- *=which-key=-style discovery* (showing pending-prefix candidates) is out of scope; the =desc= field reserves space for it. /(=desc= is set from Phase 10: =docs/keybinding_packages.org= K-3 puts it beside the command registry and on bindings, and =iota.keymap.explain= / =describe-key= read it; which-key itself stays Phase 12.)/
-- +*=E_STALE=* for raw offsets (D7 tail)+ — *landed 2026-07-02 (Slice
-  D-1)*: enforcement is per resumed command (versions recorded at park,
-  checked on every positional call after resume; re-sync via positional
-  mutations that passed their own check, =mark:position()=,
-  =view:cursors()=, or =buffer:sync()= — mark-based mutations like
-  =view:insert= succeed but do not re-sync). An operator
-  region captured across a demoted command now raises rather than applying
-  stale offsets; the safe path (marks + =transact=) is unchanged.
-- Detailed multiple-cursor semantics → =docs/multiple-cursor-semantics.org=.
-- Lua module/naming/error specifics → =docs/lua-stdlib-design.md=.
-
-* 13. Paradigm neutrality (standing constraint)
-*The goal:* give people enough first-class tools to build the keymapping they want (vim, emacs, helix, kakoune, or something new), and don't show a strong preference in either the engine /or/ the defaults. There are two obligations:
-
-1. *Sufficiency.* The primitives must be expressive enough to model each
-   paradigm without patching Rust.
-2. *Neutrality.* No paradigm is baked into the engine, and the shipped
-   /defaults/ don't impose one (CLAUDE.md goal 5: minimal sensible defaults;
-   vim/emacs are opt-in packages).
-
-The neutrality test, applied to every change: /could a third party build emacs/kakoune/helix bindings without patching Rust and without fighting the defaults?/
-
-** 13.1 Engine ↔ package boundary
-- *Engine (neutral mechanism)* — Rust (=InputRouter=, =Dispatcher=, core
-  cursors) :: per-view states + fallback; trie keymaps; candidate-map priority
-  + =when=/fallthrough; pending sequence; the ambiguity timeout /mechanism/;
-  count /accumulation/ mechanism; dispatch as coroutines; cursors as
-  =(anchor,head)= mark pairs
-
-- *Standard library (tools)* — Lua (=runtime/core=) :: the
-  =iota.state=/=keymap=/=command=/=operator=/=motion=/=textobject= registries
-  and the =walk=; pure data + functions, all overridable
-
-- *Paradigm packages (policy)* — Lua (=runtime/vim=, =runtime/emacs=, …) ::
-  the actual model — vim's operator-pending + verb→object, emacs's modeless
-  chords + =C-u=, kakoune/helix's selection-first verbs
-
-- *Baseline default* — Lua (=runtime/base=) :: /minimal & neutral/: an
-  =insert=/modeless state, basic motion, save/quit. Not a paradigm.
-
-** 13.2 Concept → primitive (sufficiency audit)
-- modal / modeless ::
-  - /vim:/ many states
-  - /emacs:/ one state
-  - /kakoune / helix:/ few states
-  - /Primitive:/ per-view state + fallback
-  - /Status:/ ✅
-
-- key sequences / prefixes ::
-  - /vim:/ leader
-  - /emacs:/ =C-x C-s=
-  - /kakoune / helix:/ space-menu
-  - /Primitive:/ trie keymaps
-  - /Status:/ ✅
-
-- verb/object *order* ::
-  - /vim:/ verb→object
-  - /emacs:/ —
-  - /kakoune / helix:/ *object→verb*
-  - /Primitive:/ order is package policy; engine is agnostic (operator-pending
-    is a vim-package state)
-  - /Status:/ ✅
-
-- selections ::
-  - /vim:/ visual
-  - /emacs:/ mark/region
-  - /kakoune / helix:/ *first-class multi*
-  - /Primitive:/ cursors = =(anchor,head)= marks, N per view;
-    =set_selections=/=extend=/=collapse_selections= + =apply_selection=; half-
-    open, package owns inclusivity
-  - /Status:/ ✅ (C-3a)
-
-- column / block edit ::
-  - /vim:/ =C-v=
-  - /emacs:/ =C-x r= rectangles
-  - /kakoune / helix:/ multi-cursor native
-  - /Primitive:/ neutral =block_selections= decomposer (core cursors). A block /is/ a cursor set; the visual-block state machine is vim policy
-  - /Status:/ ✅ (D-5)
-
-- numeric argument ::
-  - /vim:/ digits
-  - /emacs:/ =C-u=
-  - /kakoune / helix:/ digits
-  - /Primitive:/ per-state digit count (=count="prefix"=, opt-in); =C-u= is a
-    package command over per-view state
-  - /Status:/ ✅ overridable
-
-- prefix timeout ::
-  - /vim:/ flush on expiry
-  - /emacs:/ *never*
-  - /kakoune / helix:/ —
-  - /Primitive:/ per-state `timeout =
-  - /Status:/ false`
-
-- registers ::
-  - /vim:/ ="x= + special (="_=/="0=/="1-9=/="-=/="A=)
-  - /emacs:/ kill-ring / =C-x r=
-  - /kakoune / helix:/ ="x=
-  - /Primitive:/ store: neutral core (C-2); selection: per-state =register =
-    "prefix"= rule → =ctx.register=; the /special-register model/ (black hole,
-    numbered ring, small-delete, uppercase append) is package policy over the
-    store; only count-multiplication is engine
-  - /Status:/ ✅ (D-4, D-6a)
-
-- literal key argument ::
-  - /vim:/ =m=/=`=/='=/=r=/=f=/=t=/=q=/=@=
-  - /emacs:/ =C-x r {c}=
-  - /kakoune / helix:/ =m=/=r=/…
-  - /Primitive:/ binding-level =capture = true= passes the next key as =ctx.arg=; engine never learns its meaning
-  - /Status:/ ✅ (D-6b)
-
-- marks / saved positions ::
-  - /vim:/ =`a=/='a=/= = ``
-  - /emacs:/ registers, =C-x C-x=
-  - /kakoune / helix:/ =`a=
-  - /Primitive:/ core =MarkStore= (edit-remapped) via =buffer:create_mark=;
-    the named-mark table + jump-back are package policy over capture + marks
-  - /Status:/ ✅ (D-6b)
-
-- find-char motions ::
-  - /vim:/ =f=/=t=/=F=/=T=/=;=/=,=
-  - /emacs:/ =C-s= char
-  - /kakoune / helix:/ =f=/=t=
-  - /Primitive:/ a motion may be a /closure/ (not just a name), so a find
-    captures its =ctx.arg= char and composes with
-    operators/visual/counts/=.=-repeat unchanged; direction/inclusivity are
-    vim policy
-  - /Status:/ ✅ (D-7)
-
-- cancel / quit ::
-  - /vim:/ =<esc>=
-  - /emacs:/ =C-g=
-  - /kakoune / helix:/ =<esc>=
-  - /Primitive:/ needs an engine "reset pending" that the cancel key binds
-  - /Status:/ ⚠️ tracked
-
-- repeat ::
-  - /vim:/ =.=
-  - /emacs:/ —
-  - /kakoune / helix:/ —
-  - /Primitive:/ =replay(ctx)= closure, replayed per current cursor; entirely
-    in the vim package
-  - /Status:/ ✅ (C-3b)
-
-- commands ::
-  - /vim:/ =:=
-  - /emacs:/ =M-x=
-  - /kakoune / helix:/ =:=
-  - /Primitive:/ =iota.command= registry + dispatch
-  - /Status:/ ✅
-
-** 13.3 Known neutrality deviations (to correct)
-- *The default install currently imposes a vim-ish normal mode.*
-  =keymap::install= loads =OPERATOR_CONFIG= (operator-pending, =d=/=c=, =dd=)
-  into the /baseline/. That shows a strong preference. *Fix:* =runtime/core=
-  (the neutral framework = the tools) stays default; the operator-pending
-  /model/ moves to a =runtime/vim= package loaded opt-in; =runtime/base= shrinks
-  to a minimal neutral default. Interim until a package/config loader exists,
-  =OPERATOR_CONFIG= is explicitly "the vim package sitting in the default slot,"
-  not engine.
-- +*Expose a Lua selection API*+ *(resolved, C-3a.)* =view:set_selections=
-  / =:extend= / =:collapse_selections= / =:set_primary= plus =cursors()= exposing
-  =anchor=/=head=/=kind=/=primary=, and =iota.op.apply_selection= for
-  object→verb. Proven by =selection_first_delete_via_public_api= (kakoune-style,
-  no vim) and vim visual mode.
-- *Register selection and =C-g=-style pending reset* must be Lua-drivable, not
-  Rust-hardcoded, when built (C-2).
-
-** 13.4 As-built (timeout neutrality, 2026-06-30)
-A state opts out of the ambiguity timeout with =timeout = false= (emacs-style
-prefixes that wait forever) or sets =timeout = <ms>=; the default is the
-router's. =InputRouter::feed_key= reads it via =state_timeout=. This removed the
-one neutrality deviation that actually /blocked/ a paradigm (emacs =C-x …=).
-
-** 13.5 Standard-library packaging (as-built, 2026-06-30)
-The standard Lua is *authored as real =.lua= files under =runtime/= and
-embedded at compile time* (=include_str!=). This gives Lua tooling
-(highlighting, lint, the stdlib reads like the extensions it teaches) while
-keeping a single self-contained binary and zero-fs tests. Disk/=runtimepath=
-loading — for /user-installed/ packages and =init.lua= — is a later, separate
-concern (package management is post-1.0).
-
-The file layout follows the §13.1 boundary:
-
-#+begin_example
-runtime/
-  core/   command.lua  keymap.lua  operator.lua  cursors.lua  -- neutral toolbox (always)
-  base/   init.lua                                            -- minimal modeless default (always)
-  vim/    init.lua                                            -- verb→object package (opt-in)
-#+end_example
-
-- =iota-lua=: =Dispatcher::install= loads =core/command.lua=; =keymap::install=
-  loads =core/keymap.lua= + =core/operator.lua= + =core/cursors.lua= +
-  =base/init.lua= (all neutral); =keymap::install_vim= loads =vim/init.lua=.
-- The *library default is now provably neutral*: =baseline_default_is_neutral= asserts that the default defines =insert= but neither =normal= nor any operator.
-- The *binary*'s zero-config default is the cua package (§14, decision #33; =Server::enable_cua_bindings= from =main.rs=); vim is =require("vim")= in a user's init.lua. Both are product choices of the binary, not the library. An emacs/kakoune package is a sibling =runtime/<name>/= loaded the same way.
-
-* 14. The cua package — the release default (Slice G-2)
-This section implements decision #33: the no-config default becomes a neutral, modeless, discoverable CUA/nano/vscode-style *package*, and vim stops being the "dev fallback" and becomes an ordinary =require("vim")=. Everything below is package policy built on mechanisms that already exist: the C-3a selection API, the F-5 clipboard requests, the F-4 lifecycle commands, the E-4 preload mechanism. No engine changes.
-
-** Decisions
-- *G2-1 (a sibling package, not base enrichment).* Base stays the minimal neutral layer that every package builds on (§13). CUA behavior (selections that type-over, clipboard chords, =C-q= quit) is a /paradigm/, and putting it in base would leak it through the fallthrough chain into every other package's insert state (vim insert would suddenly paste on =C-v= and grow CUA selections on shift-arrows). =runtime/cua/init.lua= is a sibling of =runtime/vim=, preloaded as ="cua"=, loaded by =keymap::install_cua= / =Server::enable_cua_bindings=.
-
-- *G2-2 (modeless: cua redefines the =insert= state).* Like vim, cua calls =iota.state.define("insert", …)=, but it stays there. Its =fallback= and =commit= are *selection-replacing*: with a non-collapsed selection, typed/committed text deletes the selection first (one undo node, via the D-2 group holds), then self-inserts. Its state-scoped keymap holds every chord below, so nothing is added to =iota.keymap.base=.
-
-- *G2-3 (CUA selection semantics over the C-3a API).* =S-<left/right/up/ down/home/end>= extend (anchoring at the caret if no selection), driven through the neutral =iota.op.extend= seam with package-local motions. This is the same mechanism as vim-visual with a different policy. =S-C-<left/right>= extend by word; =C-<left/right>= move by word (package-local whitespace-class word step; sharing it with vim's =w=/=b= is a noted cleanup, not a blocker). Plain arrows collapse the selection before moving; =<esc>= collapses; =<bs>=/=<del>= delete a non-collapsed selection instead of a character; =C-a= selects the whole buffer; =C-<home>=/ =C-<end>= jump to buffer start/end.
-
-- *G2-4 (clipboard with an internal-register fallback).* =C-c= copies the selection, =C-x= cuts it (one undo node), =C-v= pastes replacing the selection. Copy/cut write *through* to both the system clipboard (=iota.clipboard.write=, fire-and-forget P4-22) /and/ the neutral unnamed register ="=, because a client may decline clipboard reads (the TUI has no read handler until OSC-52-read/arboard lands), and the flagship default must not have a paste that never works. =C-v= reads the clipboard (yields, P4-21); a =nil= answer falls back to the ="= register, so copy→paste always round-trips within a session, and external clipboard content wins whenever the client can actually provide it. Copy with no selection takes the whole current line, linewise (the vscode affordance, which is cheap and loved).
-
-- *G2-5 (=C-q= is a server quit; the TUI intercept goes).* cua binds =C-q= → the F-4 =quit= command. The TUI's D-10-era local =C-q= intercept is *removed*: quit flows server → =Shutdown= → =is_running() == false= → clean teardown, same as every other client-visible behavior. Accepted risk: no client-local escape hatch if the server hangs (local transports, trusted server; kill the terminal). The debug client's client-side =:q= stays (it is the scriptable harness, not the product).
-
-- *G2-6 (the no-config default swaps to cua).* =register_packages= preloads ="cua"= beside ="vim"=; the binary's zero-config fallback calls =enable_cua_bindings()= instead of vim. =enable_vim_bindings= stays (tests and dev muscle memory use it; =IOTA_CONFIG= pointing at a one-line =require("vim")= restores the old behavior). On load, cua sets a one-time status hint (=C-s save · C-o open · C-q quit=), a nano-style discoverability aid until a real help surface exists.
-
-- *G2-7 (known v1 gaps, accepted).* =C-o= (open via the F-5 prompt) works in prompt-capable clients, but the TUI declines prompts until its modal prompt lands (G-4), so =iota <file>= remains the TUI's open path until then. No =C-f= find (search is Phase 7). Word-step logic duplicated from vim rather than shared. No =S-<pageup/pagedown>= extends, no multi-cursor chords (the API supports them; policy later).
-
-** Tests
-iota-lua (cua installed): shift-arrows grow a selection and typing replaces it in one undo node; =<bs>= deletes a selection; plain arrow collapses; =C-a= selects all; =C-left=/=C-right= word-hop; =C-c=+=C-v= round-trips via the clipboard queue (write entry, read parks, resolve pastes); a declined =C-v= falls back to the internal register; =C-x= cuts; copy-with-no-selection takes the line. iota-server: =enable_cua_bindings= loads it; =C-q= over the wire shuts the session down; the neutrality test still passes (the /library/ default remains bare base). Live smoke: =iota= with no config in a pty: type, shift-select, =C-x=, =C-v=, =C-s=, =C-q=; verify that vim is gone (no =<esc>= normal mode) and =require("vim")= in a config restores it.
-
-** As-built (2026-07-08)
-Shipped as designed. =runtime/cua/init.lua= redefines the modeless =insert= state (selection-replacing =fallback=/=commit=, one state-scoped keymap; nothing in =iota.keymap.base=); extends use =iota.op.extend= with package-local motion /closures/ (nothing registered in the shared motion registry, so nothing leaks into sibling packages). Selection-replace wraps delete+insert in the D-2 undo-group holds, so one undo restores the replaced text. Copy/cut fan out to the clipboard /and/ the ="= register; a declined paste falls back (G2-4), pinned by a test. Cut with no selection cuts the whole line, mirroring the linewise copy behavior. One token-form correction against the design prose: the canonical modifier order is ctrl-before-shift, so the word extends are =C-S-<left>=/=C-S-<right>=. The TUI's local =C-q= intercept is gone (G2-5), and =cua_ctrl_q_quits_the_session= pins the server-driven flow end to end. =main.rs= falls back to =enable_cua_bindings=; =enable_vim_bindings= remains for tests/configs. 10 new tests (619 total); boundary/clippy/fmt clean. Live smoke in a pty: the no-config default showed the discoverability hint, shift-selected and cut "world", pasted it back through the internal-register fallback (the TUI declines clipboard reads), self-inserted =x= after =<esc>= (vim provably absent), and =C-q= quit through the server with clean teardown; a =require("vim")= config restored =-- INSERT --= and =:q=.
+Most behavior is covered by unit tests in =crates/iota-lua/keymap.rs=, which load base or a package and feed tokens to the router. That is enough to test a binding or a state. Behavior that depends on the protocol or on several clients is tested in =crates/iota-server/lib.rs=.

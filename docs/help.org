@@ -1,0 +1,146 @@
+#+TITLE: Help, which-key and panels
+#+AUTHOR: iota
+#+STARTUP: overview
+
+iota builds its in-editor help at run time from the registries that define the editor, so a help page describes what is loaded, including a user's own commands and keys. The code is =runtime/core/help.lua= (help pages), =runtime/core/introspect.lua= (=describe-key=, the browsers and which-key), =runtime/core/keymap.lua= (key enumeration) and, for the panel that which-key and the language server features draw on, =runtime/core/panel.lua= and =crates/iota-lua/panel.rs=.
+
+* What help reads
+Help has no text of its own that could fall out of step with the editor. It reads these registries:
+
+- commands :: =iota.command=. Each command has a description, an optional parameter list, an alias target if it is an alias, and a source: the runtime file (=core/introspect.lua=), package (=vim=) or config file that defined it last. =iota.command.describe(name)= returns nil for an unknown name.
+- settings :: the =iota.settings= definitions, each with a type, default, scope and doc.
+- keys :: each state's keymap, each mode's =keybindings= and =iota.keymap.base=.
+- modes :: the =iota.mode= definitions, each with a category, description, activation rule, settings and keys.
+- hooks :: =iota.hook.declare(event, { desc, payload })= records a hook event. =iota.hook.events()= lists the declared events, and =iota.hook.undeclared()= those that have handlers but no declaration. Adding a handler for an undeclared event logs one warning and works, so a user can define events.
+
+The manual's key, settings and hook tables are generated from the same registries (=docs/releasing.org=). A test requires every key binding in the shipped packages to have a description, its own or its command's. A binding in a user's config is not checked.
+
+* Commands
+| Command             | Argument  | Shows                                         |
+|---------------------+-----------+-----------------------------------------------|
+| =help=, =apropos=   | =[words]= | the index, or what matches the words          |
+| =describe-command=  | =name=    | a command and the keys that run it            |
+| =describe-key=      | =[keys]=  | how a key sequence resolves                   |
+| =describe-mode=     | =[name]=  | the modes active on the buffer, or one mode   |
+| =describe-setting=  | =name=    | a setting's value and definition              |
+| =list-bindings=     |           | every key reachable in this view              |
+| =list-commands=     | =[filter]= | the commands                                  |
+| =list-settings=     | =[filter]= | the settings and their values                 |
+| =list-modes=        |           | the modes                                     |
+| =list-hooks=        |           | the hook events                               |
+
+=describe-command= and =describe-setting= prompt for the name when run without one.
+
+=describe-setting= writes one line to the status line. The other pages fill the results window through =iota.project.results_fill=, the window that search results, diagnostics and language server lists also use. There is one per client. =q= closes it, and =<cr>= acts on the row under the caret in the window the command came from, if that window is still open. The pages are plain, unstyled text.
+
+** Index and search
+=help= with no argument shows the version, the active package (the last one loaded, or none), the keys that open the command line and help, how many commands (aliases not counted), settings, bindings in this view, modes and hooks there are, the help commands, and the manual's URL (=iota.help.manual_url=). =<cr>= on a command row describes the command.
+
+Words given to =help= are joined into one query, which is matched as a case-insensitive substring against the names and descriptions of commands, settings, modes and hooks, and against the keys reachable in the view (their key sequence, command name and description). Results are grouped by kind, and =<cr>= describes a row. On a hook it shows the handlers and payload on the message line.
+
+** Commands, modes and browsers
+=describe-command= prints the signature (=name <required> [optional]=) and description, the source, and each key that runs the command with where it is bound (=base=, =state:<name>= or =mode:<name>=), or says that no key runs it. =<cr>= on a key line explains that key. The page for an alias names its target and lists the target's keys. A key bound to a Lua function instead of a command name cannot be found this way, and the page says so when a package is loaded.
+
+=describe-mode= prints the category, description, activation rule, settings and keys of each mode active on the buffer, or of the named mode. =list-modes= marks the active modes with =*=. =list-hooks= shows each event's description, payload fields and handler count, and marks undeclared events.
+
+=list-commands= shows each command's signature and description, and =<cr>= runs it, prompting for any parameters. =list-settings= shows =name = value (type, default)= and the doc, with values resolved at the buffer the command was run from, and =<cr>= runs =set-option= for that setting. Both filters match a substring of the name. =list-bindings= groups every binding reachable in the view's state by where it is bound, marks a binding whose =when= predicate declines with =(declined now)=, and explains a row on =<cr>=.
+
+** Describing a key
+Given keys in keymap notation (=d w=, =C-x C-s=, =<esc>=), =describe-key= explains them. Without arguments it enters a state that reads keys until they resolve to a binding or can no longer become one. The status line gets a one-line summary and the results window gets the trace: every candidate keymap in priority order, whether the keys reached it, the =when= verdict, which binding wins, whether it takes the next key as an argument, and any pending input. =iota.keymap.explain(ctx, tokens)= returns the same facts as a table.
+
+** Reaching help
+- base keymap :: =<f1>= opens help, so an =init.lua= that loads no package still has it.
+- =cua= :: =<f1>= for help, =M-x= for the command line.
+- =vim= :: =:help= and =:h=, and =<f1>= from the base keymap.
+- =emacs= :: =C-h ?= and =<f1>= for help, =C-h a= for =apropos=, =C-h k= for =describe-key=, =C-h f= for =list-commands=, =C-h v= for =list-settings=, =C-h m= for =describe-mode= and =C-h b= for =list-bindings=.
+
+The command line's completion lists every command with its description beside it, so it serves as a command palette.
+
+* Enumerating keys
+The candidate keymaps for a view, highest priority first, are the state's keymap, the active modes' keybindings in category order, and the base keymap. A state marked =exclusive= has only its own.
+
+=iota.keymap.continuations(ctx, tokens)= returns what can be pressed after =tokens=, sorted by key:
+
+| Field    | Meaning                                                                                                       |
+|----------+---------------------------------------------------------------------------------------------------------------|
+| =token=  | the key                                                                                                       |
+| =run=    | the command name, =<function>= for a Lua function, nil for a pure prefix                                      |
+| =desc=   | the binding's description, else the command's                                                                 |
+| =more=   | a longer binding continues past this key                                                                      |
+| =when=   | true (no predicate, or it passed), false (every candidate declined) or ="error: ..."=                         |
+| =origin= | =base=, =state:<name>= or =mode:<name> (<category>)=                                                          |
+
+A =run= that names no command reads =name (unknown command)=. Merging follows dispatch: the first map with a passing binding wins a key, a binding whose =when= declines falls through to the next map, and a key is a prefix if any map continues it. A key that every map declines keeps its first candidate with =when = false=, so a page can show what declined. =when= predicates run during enumeration, so they must have no side effects.
+
+Other functions:
+
+- =iota.keymap.bindings_for(ctx, name)= :: the reverse lookup. It returns every ={ tokens, origin }= that runs the command =name=, across all states, all modes (active or not) and base, with =origin= written without the mode category. It compares names, so Lua functions are not listed.
+- =iota.keymap.is_metadata(key)= :: true for =run=, =when=, =desc= and =capture=, the node fields that are not keys. Code that walks a keymap needs it.
+- =iota.keymap.pending(view)= :: the input a view is waiting on, or nil.
+- =iota.help.bindings(ctx)= :: every binding reachable from the root, as ={ tokens, run, desc, origin, when }=.
+
+* which-key
+When a key leaves input pending (a prefix, a register name after ="=, or a key that a binding takes as its argument), the input router sets a deadline beside the state's ambiguity timeout. When it passes, =iota.keymap.__which_key= shows the keys that can follow, in a panel next to the echo area. The delay keeps a quickly typed =C-x C-s= from painting anything.
+
+=which_key.delay= is in milliseconds, 400 by default. =0= shows the panel at once, =false= never, and =true= means the default. A value of another kind is logged and treated as =false=.
+
+Each cell is a key and its description, sorted by key, and a prefix is marked =+=. A binding without a description shows its command name, a Lua function without one shows the key alone, and a prefix without one reads =+prefix=. A binding whose =when= declines is left out unless the key is also a prefix. Cells fill columns top to bottom, using as few columns as fit =panel.max_height=, and each column is cut to its share of =panel.max_width= with =…=. While a register name or argument is awaited, the panel has one row saying so.
+
+The router closes the panel on the next key, on the ambiguity timeout and when the pending input is dropped. Once the panel is up for a prefix that has no binding of its own, that prefix stops timing out, so the panel stays until a key is pressed. A prefix that also runs something keeps its timeout.
+
+Limits: a count alone shows nothing. Neither does a key that changes state instead of starting a prefix, such as vim's =d=; =list-bindings= in the state it enters shows what can follow. An open completion popup takes precedence over the panel.
+
+* The panel
+A panel belongs to a view, so every client attached to the view shows it, and a client shows at most one panel per view. Several producers may want it, and the one with the highest priority shows. Completion keeps its own sessions and outranks the rest. Then come the code-action pick (80), signature help (60), hover (40) and which-key (20). Any other producer has priority 50 unless it passes one (0 to 255). Of two with equal priority, the producer whose name sorts later shows.
+
+** Lua API
+#+begin_src lua
+iota.panel.show(view, {
+  producer = "my-tool",              -- required
+  anchor = { line = 12, col = 4 },   -- or { offset = n }, or "echo"
+  rows = { "plain row", { { "key ", "panel.key" }, { "text", "panel.text" } } },
+  selected = 0,
+  on_click = function(ctx, row, col) end,
+})
+iota.panel.close(view, "my-tool")    -- true if there was a panel
+iota.panel.active(view)              -- "completion", a producer name, or nil
+#+end_src
+
+=show= replaces the producer's previous panel on the view and returns true, or false if the view is gone, so a result that arrives after its window closed is not an error. A malformed spec raises. The producer name ="completion"= is reserved.
+
+- =anchor= :: a 0-based line and character column, a byte offset, or ="echo"=. The client places a text-anchored panel near that position and an echo panel next to the echo area (=docs/display.org=).
+- =rows= :: a non-empty list. A row is a string, drawn in =panel.text=, or a list of ={ text, group }= spans.
+- =selected= :: the 0-based row to highlight. It is filled across the panel's width in =panel.selected= beneath the spans' own backgrounds, so give its spans that group too.
+- =max_height=, =max_width= :: default to the settings =panel.max_height= (10 rows) and =panel.max_width= (60 characters).
+- =sticky=, =version= :: control automatic closing (below).
+- =priority= :: see above.
+- =on_click(ctx, row, col)= :: runs as a command when a row is clicked, with =ctx.view= the panel's view. =row= indexes =rows= from 0, and =col= counts characters in the row's text, equal to its length for a click past the end.
+
+Rows are cut at =max_width= characters and do not wrap. With more rows than =max_height=, the panel shows the page that holds =selected=, or the first page, so a producer scrolls by moving the selection. A theme that lacks =panel.text=, =panel.selected=, =panel.detail= or =panel.key= gets =completion.label=, =completion.selected=, =completion.detail= or =completion.kind=.
+
+** Closing
+A text-anchored panel closes by itself when the primary caret leaves the anchor line, the view shows another buffer, or the buffer's version differs from =version= (by default, the version at the time of =show=). The check runs after each input or resumed command and before rendering, so a stale panel is never painted. A producer that computes its rows across a yield should pass the version it started from. An ="echo"= or =sticky= panel closes only through =close=. =C-g= clears every panel, and closing a view drops its panels.
+
+** Clicks and keys
+A left press with no modifier on a panel row reaches the server as a =PanelClick=, which runs the command =panel-click= on that view, focused or not. A click aimed at a panel that has been replaced since it was painted is dropped. A click on the completion popup selects the candidate. A producer without =on_click= ignores clicks.
+
+A panel takes no keys. A producer that needs keys enters a state of its own, as the code-action pick does.
+
+** Shipped producers
+- =hover= :: =lsp-hover= shows up to =panel.max_height= lines at the caret. When there are more, the last row reads =(N more — lsp-hover-doc)=, and =lsp-hover-doc= puts the full text in the results window.
+- =signature= :: =lsp-signature= shows the active signature with the active parameter in =panel.selected=, and the first line of its documentation.
+- =pick= :: =lsp-code-action= lists the action titles and enters the exclusive state =pick=. =C-n= or =<down>= and =C-p= or =<up>= move and wrap, =<cr>= applies, =1= to =9= apply by number (a number past the list is refused and the pick stays), =<esc>= and =C-g= cancel, and a click applies that row. The view then returns to the state it came from. It is a state and not a mode because every package's state keymaps outrank modes and bind these keys. Asking again from inside the pick replaces it. If another client's =C-g= cancels the actions while the pick is open, the next =<cr>= reports that and applies nothing.
+- =which-key= :: above.
+- completion :: =docs/completion.org=.
+
+Confirmations, such as the one before a rename edits several files, use =iota.prompt= and not a panel.
+
+* Errors from bindings and hooks
+A Lua error never stops the editor. These are also reported on the message line:
+
+- A =when= predicate that raises shows =when raised at <keys>: <message>=. During dispatch the pending input is dropped, and during enumeration the row carries the error.
+- A hook handler that raises shows =hook handler '<id>' failed in '<event>': <message>= and is logged; the other handlers still run.
+- An =init.lua= that fails to load shows =init.lua: <message> (falling back to the default keymap)= on the first screen.
+
+* Tests
+=crates/iota-lua/panel.rs= holds the panel's unit tests, =crates/iota-lua/keymap.rs= tests key enumeration and which-key timing, and =crates/iota-lua/parity.rs= runs the help commands under =vim=, =emacs= and =cua=.

@@ -89,7 +89,9 @@ The help pages are built from what is currently loaded, including your =init.lua
   Under emacs it is =C-h k=.
 - =list-bindings= lists every key reachable in the current view;
   =list-commands=, =list-settings=, =list-modes= and =list-hooks= list
-  the registries, and =<cr>= on a row describes it.
+  the registries. =<cr>= on a row describes it, except that it runs a
+  command in =list-commands= and asks for a new value in
+  =list-settings=.
 - If you press a prefix key (=C-x= under emacs, =C-w= under vim) and wait a moment, the editor shows the keys that can follow. The =which_key.delay= setting is how long it waits.
 
 Under vim these are ex commands: =:help save=, =:describe-command

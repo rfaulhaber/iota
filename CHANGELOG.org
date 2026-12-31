@@ -4,484 +4,193 @@ Notable changes to iota, newest first.
 
 *What 1.x promises.* A change that breaks any of these five is a major release, listed under *Breaking*.
 
-1. From the 1.0 tag on, the client/server wire protocol is frozen. An additive change bumps its minor version and older clients keep working; a breaking change bumps the major and ships with a migration. A golden-message corpus in CI turns any accidental change into a test failure.
-2. The Lua API documented as stable in =docs/manual/lua_api.org= changes additively within 1.x. Entries marked otherwise there, its effect plumbing, and names beginning with =__= are outside the promise.
+1. From the 1.0 tag on, the client/server wire protocol is frozen. An additive change raises its minor version and older clients keep working. A breaking change raises the major version and ships with a migration.
+2. The Lua API documented as stable in =docs/manual/lua_api.org= changes only additively within 1.x. Entries marked otherwise there, its effect plumbing, and names beginning with =__= are outside the promise.
 3. The command-line flags, the environment variables (=IOTA_CONFIG=, =IOTA_STATE=, =IOTA_SOCKET=, =IOTA_STATS=) and the layouts of the config and state directories are stable. The GUI client is experimental and outside the promise, its flags included.
 4. Session and crash-recovery journal files are read forward: a 1.x iota reads any file an earlier 1.x wrote.
-5. The shipped packages — =vim=, =emacs=, =cua= and =surround= — are part of the surface: a change to a default binding is a *Changed* entry here, and a removal is *Breaking*.
+5. The shipped packages, =vim=, =emacs=, =cua= and =surround=, are part of the surface. A change to a default binding is listed here under *Changed*, and a removal under *Breaking*.
 
 Any release that breaks a working =init.lua= or extension lists the break in a *Breaking* subsection. A break that is not listed there is a bug.
 
 * [1.0.0] — unreleased
-The first tagged release. The alpha (0.1.0, below) was declared 2026-07-29 and the beta 2026-09-28; neither was tagged, so this section covers everything since the alpha.
+The first tagged release. The 0.1.0 alpha was never tagged, so this section lists what differs from it. The known gaps are in =KNOWN-ISSUES.org=.
 
-Phase 8 (completion) and Phase 9 (LSP) add a language server client and a completion framework, both built on the existing two-domain async model and yield-effect vocabulary, so a slow server or a slow source never blocks a keystroke. Phase 10 (keybinding packages) follows: explainable keys, the emacs package, the vim package's completion, a buffer switcher and jump list, and a parity table that runs one scenario set under vim, emacs and cua. Phase 11 (workspaces and sessions) comes last: plural workspaces, a session restored at the next start, detection of files changed by other programs, unsaved changes kept across a crash, and a preview before a multi-file edit is applied.
+** Installation and documentation
+- Release archives are built for Linux (x86_64 and aarch64), macOS (x86_64 and Apple silicon) and Windows (x86_64), with a =SHA256SUMS= file. =nix run github:rfaulhaber/iota= and =cargo install --git= work as well.
+- The user manual in =docs/manual/= covers installation, configuration, the keys of each package and how they differ from vim and emacs, writing extensions, and the Lua API.
+- =iota notes.txt= opens a file. =-f= and =--file= still work. =iota --help= explains every flag.
 
-** Fixes from the pre-1.0 review
-A whole-project review for bugs, security and performance ran before the tag. What a user would notice:
+** Editing and text
+- One character is one grapheme cluster. Moving and deleting treat a letter with its combining marks, or an emoji made of several parts, as a unit, in the text and in the prompts.
+- Selections are highlighted in every package, in the =selection= theme group.
+- The caret takes the shape of the current state: a block in vim's normal mode, an underline while an operator is pending, a bar in a search or on the command line.
+- =indent.use_tabs= indents with tabs. =indent-line=, =newline-and-indent= and vim's =>>=, =<<= and ~=~ follow it, and rewrite a line's leading whitespace in the buffer's own unit. =tab_width= is the width a buffer's tabs are written for.
+- Slow files do not hold up typing: a parse that takes more than a few milliseconds finishes in the background, and syntax color stops after the first 32 KiB of a line.
 
-- /Files./ A save-as that fails or is declined leaves the buffer on its old file. A save keeps the file's owner and group, asks before replacing a read-only file, and checks for another program's write a second time just before writing. Opening a directory, a pipe or a device is refused with a message. File names with spaces work on the command line (=:w my file.txt=). Answering "overwrite?" applies to the version of the file you were asked about; if it changes again, you are asked again. =:w link/../x.txt= writes the same file the operating system would when =link= is a symlinked directory. Undoing past a reload or a recovery restores the file's encoding and the refusal to save undecodable text.
-- /Results windows./ A file opened in an empty results window, or results saved to a file, is no longer cleared by the next list or search, and its unsaved changes are journaled.
-- /Leaving./ =quit= and =shutdown= write the recovery journals first and ask about any unsaved text that is then not on disk, including when the disk is full; =quit!=, =shutdown!= and vim's =:q!= do not ask. A session file iota cannot read is kept as =.bak= instead of being overwritten.
-- /The terminal./ Control characters in a file, a file name or a message are shown (=^[=, =<9b>=) instead of reaching the terminal. SIGTERM and SIGINT restore the terminal. Losing the server is reported, and failures exit nonzero. =S-<tab>= and =<insert>= can be bound. Several windows on one buffer keep up with typing, and an idle editor stops redrawing. An edit in one window no longer scrolls another.
-- /Prompts./ Keys pressed at the command line, in a search or in an interactive replace no longer reach the document. Asking to save twice no longer locks the keyboard.
-- /vim./ =cc=, =x=, =dw=, =p=, =dd= and the visual operators were compared with nvim over thousands of random sequences and corrected: edits stay on their line, registers keep empty lines, and the caret rests on a character. In =:s=, =^= and =$= match on every line, =\s+$= cannot join lines, and =\t= inserts a tab. =:bd! name= closes the buffer it names.
-- /emacs and cua./ A kill followed by a yank restores the exact text, =C-k= with a number counts lines from point, and the case commands handle accented letters. In cua, Enter and Tab replace the selection. A huge count or argument ends at the edge of the text instead of freezing the editor, in vim too.
-- /Language servers./ Lines end only at LF, CRLF and a lone CR, as the protocol defines, so a form feed or a Unicode separator no longer shifts a server's edits. Relative paths, unusual file names and save-as keep the server and the buffer on the same file.
-- /Speed./ Long lines and slow parses no longer freeze typing: a parse that takes more than a few milliseconds finishes in the background, and syntax color stops after the first 32 KiB of one line. Visual block and the bracket and quote commands stay fast on large blocks and long files.
-- /Closed buffers./ A buffer closed from Lua with =buffer:close()= while a window shows it no longer leaves that client dead to every key. The window closes if it is part of a split and goes on to another buffer if it is alone.
-- /The daemon./ Closing a buffer that another client shows moves that client to another buffer, and clients can still connect after the buffer they start on was closed. A second daemon refuses to take over a running one's socket, running out of file descriptors no longer makes a daemon unreachable, and a client checks who owns the socket directory before it connects.
-- /Errors./ A command that raises shows its error in the message area. =require= no longer looks in the working directory.
-- /Lua./ New: =iota.state.resting=, =iota.command.split_args=, =buffer:snap_to_boundary=, =buffer:row_spans= and =buffer:find_unmatched=. =view:move= returns whether the caret moved. A refused =iota.io.save= returns =err.seen=, which can be passed back as =opts.seen=.
+** Files and saving
+- Opening a file keeps the one you were in. =edit= switches to a buffer that already holds the file, loads into an untouched unnamed buffer, and otherwise opens a new buffer. The earlier buffer keeps its unsaved text and undo history.
+- Buffers can be listed and switched: =list-buffers=, =buffer=, =buffer-next=, =buffer-prev=, =buffer-alternate= and =kill-buffer=. =buffer= takes a number, a name, a path or an unambiguous part of one, with completion. Going back to a buffer returns you to where you left it. =kill-buffer= refuses unsaved changes unless you add =!=.
+- A save asks before it overwrites a file that another program changed, a read-only file, or an existing file you name in a save-as. The answer covers the version you were asked about; if the file changes again, you are asked again.
+- When another program changes an open file, a buffer without unsaved changes reloads and keeps its carets (=file.autoread=, on by default). A buffer with unsaved changes keeps them and tells you. You are also told when an open file is removed, and saving writes it again.
+- =reload= loads the file again in place, as one step you can undo, and asks before it discards unsaved changes. =reload!= does not ask.
+- File names with spaces work on the command line, as in =:w my file.txt=.
 
-** The GUI in a Linux application launcher
-- A desktop entry and an icon ship with the flake's package and the Linux release archives, so =iota --gui= can be started from a launcher or chosen to open a text file. The window reports the app ID =io.github.rfaulhaber.iota= for window rules and task switchers; its X11 class was =iota=.
+** Workspaces and sessions
+- A workspace is a project root. iota finds it by walking up from the directory you start in to one that holds =.git=, =.hg=, =.jj= or =.svn= (=workspace.markers=), so starting in =proj/src= searches all of =proj=. A file joins the workspace whose root contains it, and =set-workspace-option= changes a setting for one workspace.
+- =workspace-open= opens or switches to another workspace, =workspace-list= lists them, =describe-workspace= shows the current one, and =workspace-close= closes one with its buffers.
+- The next start in a workspace restores its windows, open buffers, carets, and command and search history. =session.restore= is =auto= (the default), =prompt= or =never=; =session-save= and =session-restore= do it by hand. A file you closed earlier opens again where you left it.
+- Unsaved changes survive a crash and a quit. iota journals every modified buffer up to 16 MiB, unnamed ones included, three seconds after you stop typing and at least every thirty seconds while you type. It offers the text back when you next open the workspace or the file, and never restores it without asking.
+- =recover-list= lists the journals, =recover-discard= deletes those of a file, and =recovery.journal= turns journaling off.
+- Quitting with unsaved changes says how many buffers were kept for recovery. It asks first when some text could not be kept, for example because the disk is full. =quit!= and =shutdown!= do not ask.
 
-** Measurement (Phase 12, RS-10)
-- =IOTA_STATS=1= logs, with no =RUST_LOG= needed, how long each startup phase took (the async runtime, the Lua runtime, the engine, the core Lua, the configuration, workspace detection), when the first render was sent and the resident set at that point, the client's connect and session-restore times, and the resident set at exit. The numbers it produced and the budgets for 1.0 are in the design's as-built notes: a first render in about 10 ms and 12 MiB, a keystroke in about 22 µs at one cursor and 160 µs at fifty.
+** Windows and display
+- Soft wrap: with =display.wrap= on, a line wider than the window breaks at a space and continues on the next row. It is off by default, and can be set for everything, a workspace, a mode or one buffer. Vertical motions still go by line. The page keys repeat the line at the edge of the window, which may have been cut off.
+- Without wrapping, a window scrolls sideways to keep the caret in sight.
+- A tab is drawn to the next tab stop. =--tab-width= sets the stops, from 1 to 16, with a default of 8.
+- =display.line_numbers= turns line numbers off.
+- =focus-direction= moves to the window on the left, right, up or down, and =close-others= closes every other window.
+- A jump list per window holds the last hundred positions you left through a search, a buffer switch or a jump to a line. =jump-back= and =jump-forward= walk it.
+- The results window has a title that says what it lists, no line numbers, and colored paths and positions.
 
-** The guides and the root documents (Phase 12, RS-9)
-- The manual's two guides are written: getting started (install from a release archive, Cargo or Nix; the first launch; the default keys; choosing a package; asking the editor for help; where configuration, state and the socket live; the platform statement) and configuration (=init.lua= and =-c=, settings and their scopes, keybindings and the states to bind into, the packages and the settings they read, modes, hooks, language-server registration, workspaces, sessions, external change and crash recovery, the environment variables and the flags). The vim and emacs keys pages end with what differs from the original. For vim: every command is an ex command, =:s= takes a Rust regex, =/= searches text, word characters are ASCII, the editing unit is the grapheme cluster, and there is a list of simplifications. For emacs: the kill ring as the register store, =M-x= running iota's commands, the region, =<esc>= as Meta, replace, tree undo, and what is missing.
-- =iota --help= explains every flag, describes the three =--mode= values, and lists the configuration path and the manual's address under the options; the bug-report template asks for =iota --version=.
-- README, ARCHITECTURE (a crate map, the as-built diagram note, a
-  =docs/protocol.org= row, the Phase 12 status) and CONTRIBUTING (the
-  wire reference is the golden corpus and the rustdoc; the manual's
-  prose checks) are current, and =docs/protocol.org='s versioning
-  section records the bumps and the golden pins.
-- The test suite checks the manual and the root documents against the source tree: every =file:= link and repository path set in code resolves, every environment variable and flag named exists in the binary (and every =--mode= value), every hyphenated name set in code is a command, state, mode, setting or hook the runtime registers (or a name the page's own examples define), and no public document names the agent-only orientation file.
+** Search
+- The regex, case and whole-word toggles have keys inside a search: =M-r=, =M-c= and =M-w= (=M-s w= under emacs).
+- In a regular expression, =^= and =$= match at the start and end of every line.
+- A project search shows at most 1 KiB of a matching line. It skips files over 32 MiB and then says that the result is clipped.
 
-** Surround and the extending guide (Phase 12, RS-8)
-- =require("surround")= loads the surround package: =surround-add <pair>=, =surround-change <from> <to>= and =surround-delete <pair>= add, change and delete the pair around text. The pairs are brackets, the three quote characters and tags, with =b= and =B= as vim's aliases and =t= for the enclosing tag or, when adding, a tag asked for at the prompt. Add acts on each selection or the word under each caret; change and delete find the pair enclosing each caret, brackets by nesting anywhere in the buffer, quotes by vim's line rule, tags by name. Every cursor is edited in one batch and one undo node; a caret with no enclosing pair is reported and skipped. Text objects =i<key>= and =a<key>= exist for every pair, =it= and =at= included, where the keybinding package has not defined the same names itself. =iota.surround.register(open, close, opts)= adds your own pairs of any text, =iota.surround.pairs()= lists them, and the three functions behind the commands accept a pair you already know. The package binds no keys. The extending guide gives a recipe for each keybinding package (vim-surround's =ys=, =cs=, =ds= with =.= under vim, =C-c s a/c/d= under emacs, =M-s a/c/d= under the default package), and the test suite loads each recipe from the page and runs it.
-- The extending guide (=docs/manual/extending.org=) is written:
-  commands, keybindings, modes, hooks, states, operators and text
-  objects, in the order an extension author meets them, with surround
-  as the worked example, and a test compiles every snippet on the
-  page.
-- Three extension points, all additive: =iota.state.keymap(name)= is a state's live keymap, so a binding can be added to a package's state without redefining it; =iota.op.pending(ctx)= names the operator pending on a view; an operator's =collect= now also receives the region builder, so an operator that defers its edit can gather the regions again; and =iota.vim.repeatable(ctx, replay)= records a change for =.= under the vim package.
+** Commands and the command line
+- A command that needs an argument asks for it on the command line. =<tab>= completes paths, buffers, commands, settings and fixed choices, =<up>= and =<down>= recall earlier answers, and =<esc>= or =C-g= cancels the command.
+- Completion on the command line shows each command's description.
+- =M-x= runs a command by name in the default and emacs packages.
+- A command that raises an error shows it in the message area. So does an =init.lua= that fails to load, with the file and line, and the default package loads in its place.
 
-** The manual (Phase 12, RS-6, RS-7)
-- =docs/manual/= is the user manual: an index and seven pages (getting started, configuration, keys for the default, vim and emacs packages, extending, the Lua API reference), rendered wherever the repository is read, with no site generator. The keys and configuration pages list every keybinding of every shipped package (state by state), the bundled modes' keys, and every setting and hook event, in tables generated from the editor's own registries and checked by the test suite, so they cannot drift from the code. =help= inside the editor links the manual.
-- The Lua API reference (=docs/manual/lua_api.org=) is written. It has 326 entries, by module, for every public function under =iota.*= and every method of the buffer, view, workspace, mark, syntax-node, project-search, query and history-ring handles, each with its arguments, what it returns, whether it yields and the error codes that matter. An inventory test compares the page with the runtime: a function added without an entry, or an entry left behind by a rename, fails the test suite, which names it. Entries are stable by default; the staged halves of the asynchronous shims are listed under an internal heading outside the promise, and names beginning with two underscores are internal (=CONTRIBUTING.org= says what that means for a package and for user code).
-- Every shipped binding now has a description, so no which-key entry, =list-bindings= row or manual row is blank: vim's insert-state and replace-state keys, emacs's arrow, =<home>=, =<end>= and =<del>= keys and its in-search =C-s= / =C-r= had none before.
-
-** Soft wrap, decorations and panels in the GUI (DS-1 to DS-7)
-- Soft wrap, in both clients. With =display.wrap= on, a line wider than the window breaks at the last space that fits and goes on in the next row, whose line-number column is blank. It is off by default and can be set for everything, a workspace, a mode or one buffer; the configuration page of the manual turns it on for Markdown. The wheel scrolls by rows, and =j=, =k= and the arrows still move by line.
-- Page keys in a wrapped window, in every package, go on where the last page ended: a page down begins with the line that was last on screen, and a page up ends with the one that was first, because either can have been cut off. =KNOWN-ISSUES.org= has the exception, a paragraph taller than the window.
-- The GUI draws panels: completion, hover, signature help, the code-action pick and which-key. A screen reader finds each as a list with its rows and the selected one.
-- A left click on a row of a panel accepts that candidate or runs that code action, in both clients.
-- The GUI has the line-number column that the terminal client has. =display.line_numbers= set to false takes the numbers away in both, for everything, a workspace, a mode or one buffer.
-- The results window says what it shows: =Search results=, =Diagnostics=, =Buffers=, =Help: wrap=. It has no line numbers, and the paths and positions in it are colored.
-- =buffer= and =kill-buffer= take names with spaces, find a buffer by its name or its path, and refuse a text that fits several.
-- The GUI slides to where a page, a search or the wheel takes it when that is no more than a window away, and goes there at once when it is further. Following the caret by a few lines is at once too, and so is every page after the first while a page key is held, so the caret stays in sight. No row is blank during a slide, and text stays still when lines are added or removed above the window.
-- Two clients that show the same view no longer share one height. Each scrolls to the caret, and pages, by the height of its own window. Scrolling one still scrolls the others.
-- Scrolling past the end of a buffer stops on its last line. A scroll that would have gone past it used to be ignored.
-- The details beside a completion candidate and the notes in a panel are lighter, so that they can be read on the panel's background.
-- For extensions: a buffer can color ranges of its text, fill whole lines and put a sign beside a line, and all of it moves with the text. It can have a name of its own, and it can be laid out in cells like a terminal's screen. A theme group can be dim or reversed. =examples/display_gallery= shows it: start =IOTA_CONFIG=examples/display_gallery iota= and run =:gallery=, or =:gallery-grid= for a buffer laid out in cells. The functions are listed under *Changed* below.
-
-** Display (Phase 12, RS-4 and RS-5)
-- Tabs render at a tab stop. A tab-indented file (a Makefile, Go) used to garble in the terminal client: the raw tab moved the terminal to its own stop while the painter counted it as one cell, and the next write went on top of the shifted text. Both clients now expand a tab to the next multiple of =--tab-width N= (1 to 16, default 8, which is the width terminals, =cat= and =git diff= assume; a value out of range is clamped with a warning). The caret, a mouse click and the panel anchor use the same stops; a block caret on a tab covers the whole tab.
-- Horizontal scroll. A line wider than the window scrolls to keep the caret visible: when the caret leaves the window the view re-centers on it (vim's =sidescroll=0=), =<home>= brings column 0 back, and a tab or a wide character cut by the left edge shows its remaining cells. The scroll is per window and per client (two clients mirroring one view scroll independently), and nothing changed on the wire. A buffer with =display.wrap= on wraps instead (above).
-- Settings =tab_width= (integer, default 8, buffer scope: the width a buffer's tabs are written for, what =describe-indent= reports) and =indent.use_tabs= (boolean, default false: one tab per indent level instead of =indent_width= spaces). =iota.syntax.indent_unit= returns a tab under =use_tabs=; =indent-line=, =newline-and-indent= and vim's =>>= / =<<= / ~=~ follow it, and a space-indented line in a tabs buffer (or the reverse) comes out normalized. =describe-indent= now says =unit tab (8 columns)= or =unit 4 spaces= (=iota.syntax.describe_unit=).
-
-** Help (Phase 12, RS-3)
-- =help= is the single entry point. It opens the index (version, the active package, the keys that reach the command line and help in it, the registries' sizes, the manual), and =help <word>= (=apropos=) searches the names and descriptions of commands, settings, the keys reachable in the view, modes and hooks, grouped by kind. =<cr>= on a row describes the item. Everything is read from the registries at run time.
-- =describe-command <name>= shows the description, the signature, where the command comes from (=base/init.lua=, =core/lsp.lua=, a package, your =init.lua=), every key that runs it with the map it is in, and "alias of" for an alias. =describe-mode [name]=, =list-modes=, =list-hooks= and =list-bindings= (every key reachable here, by origin) complete the set of browsing commands; =describe-setting= now shows the doc and scope, and =list-settings= prints a table default as a Lua literal.
-- Help is bound in every package: =<f1>= in the base keymap, cua and emacs; =:help= / =:h= in vim; =C-h a= (apropos), =C-h ?=, =C-h m= (describe-mode) and =C-h b= (list-bindings) in emacs beside =C-h k/f/v=. cua gains =M-x=, which runs the neutral =command-line= command, and its startup hint says =F1 help=.
-- Hooks are declared: =iota.hook.declare(name, { desc, payload })= and =iota.hook.events()=; each of the thirteen events the editor fires is declared by the module that owns it, and a handler added for an undeclared event is logged once and still runs. =iota.command.alias(name, target)= replaces assigning into =__defs=; =iota.command.describe= now returns =source= and =alias= beside =desc= and =params=. =iota.keymap.bindings_for(ctx, name)= is the reverse index. =iota.log(level, text)= writes to the editor's log; =iota.version= is the version.
-- Errors are visible: an =init.lua= that fails to load is reported in
-  the message area at the first render (=init.lua: <path>:<line>:
-  <message> (falling back to the default keymap)=) instead of only in
-  the log; a =when= predicate that raises echoes once with the keys it
-  was asked about; a hook handler that fails echoes with its id. Load
-  errors in the bundled runtime name their file
-  (=core/keymap.lua:12:=) rather than =[string "..."]=.
-- The command line's completion shows each command's description beside
-  its name.
-
-** Interactive commands (Phase 12, MXS-1 and MXS-2)
-- A command can declare its parameters: =iota.command.define(name, function(ctx, a, b) … end, { params = { { "a", type = "path", prompt = "File: " }, … } })=. When invoked with arguments missing, it reads them in the command line, with one prompt per parameter in a single entry. =<tab>= completes by type (paths, buffers, commands, settings, a choice list), =<up>=/=<down>= walk a per-type history, and =<esc>= or =C-g= cancels the whole call. Answers are typed as keys, so a keyboard macro replays them.
-- =edit=, =save=, =buffer=, =set-option=, =set-workspace-option=,
-  =describe-setting=, =replace= and =replace-interactive= read their
-  arguments this way; bare =:e=, =:b= and =M-x edit= no longer open
-  the client's modal prompt, and =:b<cr>= still switches to the
-  alternate buffer (the prompt's default).
-- =list-commands= shows each command's signature (=edit <path>=, =save [path]=), and =iota.command.describe= returns =params=. New: =iota.command.signature(name)= and =iota.settings.coerce(name, raw)=.
-- Every prompt for an argument is now read in the command line: =kill-buffer=, =set-language=, =project-search=, =workspace-open=, =workspace-close=, =focus-direction=, =resize-window=, =lsp-rename=, =lsp-symbols=, =list-commands=, =list-settings=, =reload=, =session-restore= and =recover-discard= declare their parameters. =focus-direction= and =resize-window= validate theirs (=expected one of left, right, up, down=, =not a number: …=) and re-prompt instead of printing usage. The client's modal prompt is now used only for y/n questions.
-- emacs: =C-x C-w= is the named command =write-file=, its prompt defaulting to the buffer's path; =M-%= is =replace-interactive= and =C-x b= is =buffer=, so both complete; =C-u 3 M-x forward-char= moves three (=M-x= keeps the universal argument). Every emacs binding's name is now a command: =M-x scroll-up-command= runs it, for example, and =list-commands= lists it.
-- =<cr>= on a =list-settings= row reads the new value in the command line, with the current value as its default, instead of opening a modal.
-- Descriptions no longer include usage text, because the signature shows it.
-
-** which-key and keymap enumeration (Phase 12, RS-2)
-- A pending prefix shows what can follow it: after =which_key.delay=
-  milliseconds (default 400; =0= at once, =false= never) the panel
-  lists each continuation as =key  description=, prefixes marked =+=,
-  in columns. The hint closes with the next key, =C-g=, or — for a
-  prefix that is also a binding — the ambiguity timeout; a prefix with
-  no binding of its own waits for its key once the hint is up.
-- =iota.keymap.continuations(ctx, tokens)= enumerates a prefix's next
-  keys across the active state, modes and base exactly as dispatch
-  resolves them (first wins per key, =when= evaluated, =desc= falling
-  back to the command's); =iota.keymap.is_metadata= is public.
-- Settings may declare a union type (=integer|boolean=); =set-option=
-  coerces to the first member that parses.
-- Every base, cua, command-line, search and replace-pending binding has a description; motions, text objects and operators take =desc= on =define=, and =describe(name)= returns it.
-
-** Panels (Phase 12, RS-1)
-- A generic anchored panel for extensions: =iota.panel.show= /
-  =close= / =active=, settings =panel.max_height= and
-  =panel.max_width=, theme groups =panel.text= / =panel.selected= /
-  =panel.detail= / =panel.key= (which default to the completion groups,
-  so existing themes need no change). One panel per view; completion
-  wins over every other producer; a text-anchored panel closes by
-  itself when the caret leaves its line or the buffer changes.
-- Hover and signature help render on the panel at the caret: hover's
-  overflow folds into a =(N more — lsp-hover-doc)= footer, signature
-  help highlights the active parameter and shows the first line of its
-  documentation. =iota.lsp.signature= returns =parameters=,
-  =active_parameter= and =documentation= beside =label=.
-- The code-action pick is a panel list in a =pick= state instead of a
-  numbered prompt: =C-n=/=C-p= and the arrows move, =<cr>= or a digit
-  accepts, =<esc>=/=C-g= cancels. New commands
-  =lsp-code-action-apply=, =-next=, =-prev=, =-cancel=.
-
-** LSP
-- Server lifecycle: =iota.lsp.register=/=ensure=, spawn,
-  initialize/shutdown/crash, capability storage, debounced full-text
-  document sync, a =buffer-save= hook feeding =didSave=,
-  =:lsp-status=.
-- Diagnostics as mark-backed engine state: paint, theme groups,
-  counts, =]d=/=[d= navigation and echo, a results-buffer list.
-- Read-only requests, parked so they never block typing: hover,
-  goto-definition (including cross-file), references, signature help.
-- Mutating requests: buffer-wide formatting, rename (all-or-nothing
-  multi-buffer apply, including unopened files), code actions with a
-  numbered pick.
-- Workspace symbols.
+** Help
+- =<f1>= or =help= opens the help index, and =help <word>= (=apropos=) searches commands, settings, keys, modes and hooks. The pages describe what is loaded, your =init.lua= included.
+- =describe-command= shows what a command does, its parameters, where it was defined and every key that runs it.
+- =describe-key= waits for a key sequence and explains which binding wins and why, without running it.
+- =describe-mode= and =describe-setting= describe one mode or setting. =list-commands=, =list-settings=, =list-bindings=, =list-modes= and =list-hooks= browse the rest, and =<cr>= acts on a row.
+- If you pause after a prefix key, a panel lists the keys that can follow. =which_key.delay= sets the wait in milliseconds (400 by default, 0 for none, =false= to turn it off).
 
 ** Completion
-- A completion framework: per-view sessions anchored by a mark, an
-  anchored panel rendered by every client, a
-  =nucleo-matcher=-backed candidate store with ranking and
-  match-position highlighting.
-- Four sources: buffer-word, path, command, and LSP (park-aware,
-  =isIncomplete= re-query, resolve-at-accept with auto-import).
-- Both completion sites: mid-buffer and the command line.
-- Multi-cursor accept per the existing cursor policy; base keybindings
-  for triggering, cycling, and accepting.
+- =C-n= and =C-p= open the completion menu and move through it, and =<cr>= accepts the selected candidate. Under emacs those two keys move by line, so the menu opens with =M-x completion-trigger= or =completion.auto=, and a row is chosen with the mouse. =completion.auto= opens it as you type and is off by default; =completion.auto_min_chars= sets how much you have to type first.
+- Candidates come from the words in the buffer, file paths and the language server, are matched fuzzily, and show which characters matched. A menu holds at most 4000 of them and says when it was clipped.
+- Accepting a candidate applies at every caret as one undo step, and adds the import that the server sends with it.
 
-** Navigation (plan item 79)
-- Opening a file keeps the buffer you came from: =edit= (=:e=, =C-x C-f=, =C-o=) switches to a buffer that already holds the file, loads an untouched unnamed scratch buffer in place, and otherwise opens the file in a buffer of its own. The previous buffer stays open with its unsaved text, undo history and diagnostics. =reload= (vim =:e!=) is the old in-place load. Cross-file LSP and project-search jumps follow the same rule, so =:e= in a split no longer switches both windows.
-- A buffer switcher: =list-buffers= (=:ls=, =C-x C-b=; =<cr>= shows a row), =buffer <n|name>= (=:b=, =C-x b= with a prompt), =buffer-next= / =buffer-prev= (=:bn=, =:bp=), =buffer-alternate= (bare =:b=), =kill-buffer [n|name] [!]= (=:bd=, =C-x k=; every window showing it moves to its alternate, the next buffer, or a fresh scratch; unsaved changes are refused without =!=), and buffer-name completion after =:b=. Switching back to a buffer returns to where you left it.
-- A jump list per window: =jump-back= / =jump-forward= (vim =C-o= / =C-i=, emacs =C-u C-SPC= pops the mark ring) walk the positions that a window left through a buffer switch, an accepted search, =:N=, or an emacs =C-SPC=. Entries follow edits, entries for a closed buffer are skipped, and the newest hundred are kept. =iota.jumps.push= / =back= / =forward= / =list= are there for packages; vim =C-^= is =buffer-alternate=.
-- A state change made by a demoted command's resumed segment used to show only on the next keystroke; the server now fires those hooks and the mode mirror in that segment.
+** Language servers
+- Register a server with =iota.lsp.register= and it starts when you open a file in one of its languages. No servers are bundled. =lsp-status= lists the running ones and =lsp-restart= restarts one.
+- Diagnostics are underlined in the text. =lsp-next-diagnostic= and =lsp-prev-diagnostic= step through them, and =lsp-diagnostics= lists them.
+- =lsp-hover= and =lsp-signature= show a panel at the caret. =lsp-definition=, =lsp-references= and =lsp-symbols= navigate, into other files too.
+- =lsp-format= formats the buffer, =lsp-rename= renames a symbol across files, and =lsp-code-action= offers the available actions in a list you pick from with the arrows, a digit or the mouse.
+- A rename or code action that reaches another file lists the files with their edit counts and asks before it applies. =lsp.confirm_edits= is =multi= (the default), =always= or =never=. If a file changed in the meantime, nothing is applied.
+- A file that cannot be saved after such an edit stays open with its changes and is named in the message.
 
-** Saving (plan item 79)
-- A save no longer overwrites a file another program changed since the
-  buffer read it: the buffer records the file's identity (mtime, size,
-  and on Unix the inode) at load and after each write, the atomic write
-  compares before it renames, and a mismatch is refused with nothing
-  written. =save= (=:w=, =C-x C-s=) then asks "overwrite? (y/n)"; vim's
-  =:w!= overwrites without asking. Saving as a path that already exists
-  (=:w other.txt=, =C-x C-w=) asks the same question. A file deleted
-  since it was read is recreated silently. Batch saves from an LSP
-  workspace edit keep a conflicting buffer open and report it, as they
-  do any other failed write.
-- emacs =C-x C-w= now runs the shared =save= command, so it fires the
-  =buffer-save= hook (LSP =didSave=) like =C-x C-s= does.
+** vim package
+- Motions: =W B E ^ gg G H M L { } %=, and =j= and =k= after an operator. =w=, =b= and =e= stop at punctuation, and so do =iw=, =aw=, =*= and =#=.
+- Text objects: =iW aW ip ap=, bracket pairs (=i(=, =a{=, =ib=, =iB= and the rest, with a count) and quotes. They also select in visual mode.
+- Operators => < = g~ gu gU=, and the commands =~ r R X D C J o O A I gi gv=. =.= repeats them, including inserted text that came from a completion.
+- Visual line mode (=V=), and =I=, =A=, =x=, =s= and a ragged =$= in visual block mode, where you type on every row at once.
+- =:s= takes a range, the flags =g c i I n=, and =&= and =\1= to =\9= in the replacement. The pattern is a Rust regular expression, and an empty one reuses the last search. =:= from a visual mode starts with =:'<,'>=.
+- The command line reaches every iota command by name, and adds =:N=, =:wq=, =:x=, =:q!=, =:w!=, =:e!=, =:noh=, =:ls=, =:b=, =:bn=, =:bp= and =:bd=.
+- Macros: =q{reg}= records, =qA= appends, =@{reg}= and =@@= replay, with a count. A replay ends at the first error or after 10,000 keys.
+- =C-o= and =C-i= walk the jump list, =C-^= shows the alternate buffer, =C-w h j k l= moves between windows, =C-w o= closes the others, and counts work on the resize keys. =K=, =gd=, =gr=, =]d= and =[d= use the language server.
 
-** Text units (plan item 79)
-- One "character" is a grapheme cluster: =<bs>= / =<del>= delete a whole
-  combining sequence (=e= + U+0301) or emoji ZWJ sequence, =<left>= /
-  =<right>= step over one, and =<up>= / =<down>= never land inside one.
-  vim's =h= =l= =x= =X= =r= =d l=, emacs's =C-f= =C-b= =C-d= =<bs>= =C-t=
-  and every motion built on =buffer:next_boundary= follow, as do the
-  =:= and =/= prompts' =<bs>=, vim's =.=-repeat record and replace-mode
-  type-over (=docs/text-units.org=). =\r\n= is one such cluster.
-- The TUI's caret and click column math follow ratatui's painter cluster by cluster: a ZWJ family is two cells, not eight, and a click on either cell lands on the family. A highlight edge that falls inside a cluster no longer splits it into two symbols.
+** emacs package
+- =require("emacs")= loads a modeless package with the emacs motions, =C-x= and =C-h= prefixes, =C-u= and =M-<digit>= arguments, and =<esc>= as Meta.
+- It has the mark and a highlighted region, a kill ring of sixty entries with =M-y=, a mark ring (=C-u C-SPC=), incremental search with =C-s= and =C-r=, =M-%= to replace match by match, and one keyboard macro at a time (=<f3>= and =<f4>=, or =C-x (=, =C-x )= and =C-x e=).
+- Rectangles, named registers and =M-t= are missing.
 
-** Keybinding packages (Phase 10)
-- Explainable keys (=docs/keybinding_packages.org= KS-1): =describe-key [keys…]= shows in the shared results window how a sequence resolves, with a one-line status summary. It lists every candidate map in walk order (the state's, each active mode's by name and category, base), each =when= result, the winner, fallthrough, capture and continuation, and the router's live pending state. With no arguments it reads the sequence live (in a capture state, like emacs =C-h k=) and explains it without running it.
-- Every core command now has a description, and =list-commands [filter]= / =list-settings [filter]= browse the two registries in the results window. =<cr>= runs the command in the window you came from, or prompts for a new setting value.
-- vim's =.= now repeats an insert session that accepted a completion with the accepted text, not the prefix that had been typed before the popup (KS-2). The =".= register does the same.
-- Selections are visible: the server paints every non-collapsed cursor's span in a =selection= theme group, last in the paint order, so cua's shift-selection, vim's visual mode and any future region look the same in every client. Before this, nothing was painted. There is no wire change, and a collapsed caret costs nothing extra (K-10).
-- vim motions and text objects (KS-3): =w b e= are word-class (they stop at punctuation) and =W B E= whitespace-delimited, over a shared scanner that cua now uses too. There are also the motions =^ gg G H M L { } %=. =j=/=k= compose with operators linewise (=dj=, =dk=), and a counted =C-d=/=C-u= sets the view's scroll size. The text objects are =iW aW ip ap=, bracket pairs =( [ { <= with =b=/=B= aliases and a count (=2di(=), and quotes =" ' `=. =viw=/=vi(= select in visual mode. =*= and =#= use the word-class word under the caret.
-- vim's ex line (KS-5): =:[range]s/pattern/replacement/[flags]= with =%=, =N=, =N,M=, =.=, =$=, ='a= and =+N=/=-N= offsets, flags =g c i I n=, =&= and =\1=…=\9= in the replacement, and an empty pattern reusing the last search. =:N= goes to a line, and there are =:wq :x :q! :w! :noh=. Patterns are the engine's regex syntax, not vim's. =C-w h/j/k/l= focus by direction, =C-w o= closes the other windows, and a count scales =C-w +/-/>/<=.
-- An emacs package (KS-6), loaded with =require("emacs")= in =init.lua=: movement (=C-f C-b C-n C-p C-a C-e M-f M-b M-< M-> M-{ M-} C-v M-v M-m=), the universal argument (=C-u=, =M-<digit>=), the mark and region (=C-SPC=, =C-x C-x=, =C-x h=; painted), the kill ring (=C-k C-w M-w M-d M-<bs> C-y M-y=, appending kills), =C-d=, =C-o=, =C-t=, =M-u M-l M-c M-^=, undo =C-/ C-_ C-x u= and redo =C-M-_=, isearch =C-s C-r C-M-s C-M-r= with =C-s= stepping inside it, =M-%= query-replace, files =C-x C-s C-x C-f C-x C-w C-x C-c=, windows =C-x 0 1 2 3 o=, =M-x= with completion, help =C-h k f v=, and an =<esc>= prefix mirroring every =M-= key. =C-x b=/=C-x k=/=C-x C-b= and the mark ring (=C-u C-SPC=) came later, with the navigation contract and jump list. Not yet: keyboard macros, rectangles, =M-t=.
-- vim edits (KS-4): operators => < = g~ gu gU= (doubled linewise forms, visual forms), =~ r X J o O A I gi gv=, visual-line =V=, replace =R=, =p=/=P= landing on the pasted text, and vim's =<esc>= rule (the caret steps back one character leaving insert or replace); =.= repeats each. Simplifications: =<bs>= in =R= does not restore the overwritten character; =<= removes up to one indent unit; =.= takes no fresh count.
-- Fixed: vim's normal, visual and operator-pending states let the base map's editing keys through, so =<bs>= erased a character in normal mode and =<cr>=/=<tab>= inserted. They now behave as vim's keys: =<bs>=/space move (wrapping across lines), =<del>= is =x=, =<cr>= is =+= (new, with =-=), =<tab>= is =C-i=; in the visual states they move the selection or delete it; with an operator pending they are motions or a cancel. A UI mode's own binding of one of these keys (a results window's =<cr>=) still wins.
-- A parity table (KS-7) runs one set of editing scenarios — delete a word, kill to the end of the line, yank and paste, join, replace a character, upcase a word, open a line, substitute on a line, search and jump back, and more — under vim, emacs and cua, asserting the same text and, where the packages agree by design, the same caret. It is the regression test for every later keymap change.
-- Keyboard macros (KS-9): vim's =q{reg}= … =q= records into a register (=qA= appends; ="ap= shows the keys, space-joined), =@{reg}= replays, =@@= repeats, =3@a= takes a count; emacs's =F3=/=C-x (= and =F4=/=C-x )= define one, =F4=/=C-x e= replay it, =C-u 3 F4= repeats. Replay is ordinary input: a command that waits on a server or a prompt parks as usual, and the keys after it are not held. A replay is bounded at 10 000 keys so that a recursive macro ends, and the first command that raises stops it. Both packages use two neutral primitives, =iota.keymap.record(view, armed)= and =iota.keymap.inject(view, tokens)=; a binding's =capture= may now be a predicate.
-- vim's =D= and =C=: =d$= and =c$= as one key, with the same register
-  routing and =.=-repeat as the two-key forms. The parity table's
-  kill-to-the-end-of-the-line row presses =D= now, as the design doc
-  always listed.
+** surround package
+- =require("surround")= adds =surround-add=, =surround-change= and =surround-delete= for brackets, quotes and tags, at every caret. It also defines text objects such as =it= and =at=, and =iota.surround.register= adds pairs of your own.
+- It binds no keys. =docs/manual/extending.org= has bindings to copy for each keybinding package.
 
-** Workspaces and sessions (Phase 11)
-- Foundations for the editor's own state files (=docs/workspaces_sessions.org= PS-1): a state directory resolved from =$IOTA_STATE=, =$XDG_STATE_HOME/iota= or =$HOME/.local/state/iota= and published to Lua as =iota.paths.state= beside =iota.paths.config=; =iota.fs.read=/=write=/=remove= for whole files, parked like every other io effect; and a Lua-literal data codec, =iota.serialize=/=iota.deserialize=, that loads with an empty environment. Nothing writes state yet. Sessions and journals follow.
-- Workspaces are plural (=docs/workspaces_sessions.org= PS-2): a workspace is a project root, detected by walking up for a VCS marker (=workspace.markers=, default =.git=/=.hg=/=.jj=/=.svn=) from the directory iota started in, so launching in =proj/src= searches =proj=. =workspace-open <dir>= opens or switches to another, =workspace-list= shows them, =workspace-close[!]= closes one with its buffers, and =describe-workspace= names the current one. A file joins the workspace whose root contains it; otherwise it joins the one you are in, as a loose file. Settings at the workspace scope (=set-workspace-option=) resolve per buffer through its workspace, and the LSP's fallback root follows the buffer's workspace.
-- Sessions (=docs/workspaces_sessions.org= PS-3): the window layout with every window's cursors, the workspace's open buffers, the positions of files closed earlier and the command and search history are written to one Lua-literal file per workspace root under the state directory — when a client leaves (=:q=, a hangup, a window closing), on =quit=/=shutdown=, before =workspace-close=, and on =session-save= — and read back by =session-restore [file]=, which the binary runs at startup in place of opening the file argument alone: the split, carets and buffers come back, then the file opens. =session.restore= (=auto= | =prompt= | =never=) controls this; a second client on a live server, =--mirror=, a missing state directory and a session whose files moved all get a plain open. The whole cursor set is now remembered when a window leaves a buffer, and restored when the buffer is shown again; =edit= of a file closed earlier reopens it where it was left, while a jump into it keeps its target. A view's first render scrolls a caret placed off-screen into view.
-- Files changed by another program are noticed (=docs/workspaces_sessions.org= PS-4): iota watches the directories of open files, following symlinks, and watches them again after a directory is removed and made again (a branch switch). A buffer without unsaved changes reloads in place with every window's carets kept (=file.autoread=, default on; when off, it only reports the change). A buffer with unsaved changes keeps its text and says so, and saving it then asks before overwriting. A removed file is reported, and saving recreates it. Every client showing the buffer sees the report. Your own saves are not reported.
-- Unsaved changes survive a crash and a quit (=docs/workspaces_sessions.org= PS-5): iota keeps a journal of every buffer with unsaved changes — files, and scratch buffers with text — under the state directory, written three seconds after typing stops (at most thirty seconds apart while it goes on) and removed whenever the buffer is saved, reloaded or closed. Quitting with unsaved changes is allowed and says "N unsaved buffers kept for recovery". At the next start the restore asks once whether to bring back what an earlier session left, and opening a file that has a journal asks for that file, naming the journal's time. Answering yes puts the text back as one undoable change (undo returns the file on disk) with the buffer still unsaved, and answering no keeps the journal. =recover-list= shows the journals (=<cr>= recovers one), =recover-discard [path]= deletes a file's; =recovery.journal= (default on, settable per buffer) turns journaling off. The session is now also saved a few seconds after it changes, not only when a client leaves.
-- A rename or code action that reaches beyond the buffer you are in asks first (=docs/workspaces_sessions.org= PS-6): the files it touches are listed in the results window — each with its edit count and whether it is open or will be loaded and saved — above "Apply N edits in M files? (y/n)"; =n= applies nothing. Afterward each row says what happened to its file (=edited=, =saved=, =kept: <reason>=) and =<cr>= opens it. =lsp.confirm_edits= is =multi= (the default: ask when the edit reaches a second file or one not open), =always= or =never=. A file can change while the question is waiting (edited, opened, or rewritten, created or removed on disk by another program). The edit is then refused as stale, so that it is not applied at positions the server computed for the old text. That now holds for every workspace edit that loads a file not open, whether or not it asked.
-- The debug client prints the server's final message (a quit's report) before it exits.
-- Phase 11 closed 2026-10-12 (=docs/workspaces_sessions.org= PS-7)
-  with no wire change.
+** Terminal client
+- Hover, signature help, completion, code actions and key hints appear in panels. A click on a completion candidate or a code action picks it, and =panel.max_height= and =panel.max_width= limit the size.
+- =S-<tab>= and =<insert>= can be bound.
 
-** Protocol
-- Wire 1.x → 2.0 (GC-P), breaking: the GU-1 =Style= widening (=underline= kind enum, =underline_color=, =strikethrough=). Structs encode positionally, so a field addition breaks the wire.
-- Wire 2.0 → 2.1 (CS-1), additive: the anchored-panel vocabulary
-  (=PanelUpdate=/=PanelClose=, =Panel=/=PanelAnchor=/=PanelRow=) backing
-  completion's popup. Enum arms are name-keyed, so the addition is
-  additive.
-- Wire 2.1 → 3.0 (DS-1), breaking: the display vocabulary. Lines, panel rows and views carry lists of drawing hints, a view can carry a name, and a style has bits for dim and reverse. Every render says where its window is scrolled to, how many lines the buffer has and which of the client's scroll reports it answers. A mouse event names a line of the buffer instead of a row of the window, and there is a message for a click on a panel row. A delta no longer carries a separate line count for the lines to drop, and =AttachView= and =DetachView= no longer name a view, which the server ignored. A (2, x) client is refused when it connects.
-- All three bumps done under the beta interoperability waiver, which ends when 1.0 is tagged, and re-pinned in the golden-message corpus.
+** GUI client (experimental)
+- =iota --gui= opens the editor in a window of its own, with splits, the mouse wheel, the system clipboard, input methods, smooth scrolling, line numbers and the same panels as the terminal. The text, the caret and the panels are exposed to screen readers.
+- =--font= and =--font-size= choose the font. The default is the system's monospace font. =--no-animate= turns off smooth scrolling and caret blinking.
+- On Linux, a desktop entry and an icon ship with the Nix package and the release archives. The window's app ID is =io.github.rfaulhaber.iota=.
 
-** Fixed (2026-11-03 CI — macOS and Windows, round 5)
-- On Windows, a workspace root written with =/= (=ROOT .. "/a/b"= in Lua, as a config builds one) now contains its files: =iota.workspace.create= and =ws:set_root= store the root resolved — absolute, normalized, native separators — the spelling buffer paths are compared in. On every platform a relative root, a =./= segment or a trailing separator no longer leaves a workspace that holds nothing.
-- A buffer pointed at an existing file it never read (=buffer:set_file_path=) no longer reports that file as changed when nothing changed it: the watcher takes a baseline when the watch begins. macOS reported such a file as modified on every rebind, because FSEvents delivers events from just before a watch starts; a rescan did the same everywhere.
-- A crash-recovery journal header with a short nanosecond field (=1.5=) or, on Windows, a trailing field is refused as malformed rather than misread.
-- The repository checks out with LF line endings on every platform (=.gitattributes=), so a Windows build embeds the runtime's Lua as written and the manual's tests read the files they generate.
-- Test-only: Windows paths are passed into Lua test chunks as values or long-bracket literals, path expectations are built with =join=, and the buffer-prompt completion tests widen the panel past macOS's 60-column temp directory. The directory-replacement watcher test does not run on Windows (KNOWN-ISSUES).
+** Daemon and protocol
+- The wire protocol is at version 3.0. It carries panels, soft wrap, line fills and signs, buffer names, and dim, reverse, strikethrough and colored or shaped underlines.
+- A client checks who owns the socket directory before it connects, and a daemon refuses to take over the socket of a running one.
+- =IOTA_STATE= moves the state directory, which holds sessions and journals (=$XDG_STATE_HOME/iota= or =~/.local/state/iota= by default). =IOTA_STATS=1= logs startup times and memory use.
 
-** Fixed (2026-10-16 undo past a load)
-- Undo in a freshly opened file no longer empties it. The load into
-  the editor's starting buffer was recorded as an edit, so the first
-  =u= (or =C-z=) took the whole file away; a load into a fresh buffer
-  is now the base state, with nothing to undo past it. A reload, a
-  recovery and an open over text you typed stay one undo step, so
-  undo still returns the previous text there.
+** Lua API
+These are the additions. =docs/manual/lua_api.org= has their arguments, return values and errors.
+- Buffers: =set_decorations=, =add_decorations= and =clear_decorations= style ranges, fill lines and put signs in the gutter, and move with the text. =set_name=, =name= and =set_cell_grid= are for buffers that show something other than a file. =diagnostics=, =diagnostic_counts=, =disk_state=, =views= and =close= are new, as are the text helpers =is_char_boundary=, =matches_before=, =matches_after=, =snap_to_boundary=, =row_spans= and =find_unmatched=. =examples/display_gallery= shows the display features.
+- Views: =show_from= scrolls to a line, =move= returns whether the caret moved, and =viewport= adds =wraps= and =next_top_line=.
+- =iota.buffer=: open, load, reload, show, kill, find, resolve, list and name buffers, as the buffer commands do. =is_open=, =is_transient= and =alternate_of= ask about one, and =iota.create_buffer= takes a workspace.
+- =iota.command=: =define= takes a description and typed parameters (=desc=, =params=), which the command then asks for. New are =alias=, =describe=, =definitions=, =signature=, =split_args= and =spawn=.
+- =iota.keymap= and =iota.state=: help shows a binding's =desc=, and =capture= can be a function. =explain=, =continuations=, =bindings_for= and =pending= inspect keys, and =record= and =inject= replay them. An =exclusive= state uses only its own keys. =iota.state.keymap= returns a state's keymap, so that you can add to it, and =iota.state.resting= names the state a view returns to after a prompt.
+- =iota.op=, =iota.motion=, =iota.textobject= and =iota.operator=: a motion can be linewise, an operator can say where the caret rests (=rest=), and =collect= also receives the function that finds each region. Definitions take =desc=, and =describe= reads it. New are =iota.op.pending=, =region_lines=, =lines_of= and =page_motion=.
+- =iota.hook=: =declare= and =events=. The new events are =before-quit=, =buffer-save=, =client-detach=, =completion-accepted=, =diagnostics-updated=, =file-changed=, =journal-tick=, =mode-defined=, =setting-changed= and =view-closed=.
+- =iota.settings=: =coerce= and =literal=, settings of more than one type (=integer|boolean=), and values per workspace.
+- =iota.text= (new): splitting text into graphemes, word boundaries, and case conversion.
+- =iota.search= and =iota.project=: =skip_current= for a search, =first_per_line= for a spec, and =results_session= and =results_fill= to show your own lists in the results window.
+- =iota.commandline=, =iota.completion= and =iota.panel=: a parser for each command-line entry, completion sources (=register=) and control of the menu, and panels of your own at the caret or the bottom line, with rows that can be clicked (=on_click=).
+- =iota.lsp= (new): =register=, =ensure=, =instances=, every request behind the =lsp-= commands, and =apply_edit=.
+- =iota.window= and =iota.jumps=: =focused=, =focus_direction=, =close_others= and =views=, and the jump list (=push=, =back=, =forward=, =list=).
+- =iota.workspace=: =list=, =of=, =create=, =open=, =detect=, =for_path=, =place= and =resolve=. Handles have =id=, =name=, =set_name=, =is_default=, =buffers=, =adopt= and =close=, and every command gets =ctx.workspace=.
+- =iota.session=, =iota.recovery=, =iota.paths=, =iota.fs=, =iota.serialize= and =iota.deserialize= (new): sessions and journals, the config and state directories, whole-file reading and writing, and storing Lua values as text. =iota.io= adds =list_dir=, =resolve= and =canonical=.
+- =iota.syntax=: =describe_unit=. The theme has groups for selections, diagnostics, panels and diffs, and a style takes =dim=, =reverse=, =strikethrough=, =underline_color= and a kind of underline.
+- =iota.vim=: =repeatable= makes an extension's change repeat with =.=. =mark_position=, =leave_visual= and the ex-line parser are also available.
+- =iota.log=, =iota.version=, =iota.help= and =iota.introspect= are new. =iota.status= and =iota.message= take a =buffer=, to reach every client that shows it.
 
-** Fixed (2026-10-16 the flake)
-- =nix run github:rfaulhaber/iota -- --gui= opens a window on NixOS: the flake's package wraps the binary with the GUI's runtime libraries (wayland, xkbcommon, the Vulkan loader, GL, X11), which a Nix-built binary could not find before. The package has its metadata (description, homepage, license, main program), and CI builds the flake on every push.
+** Breaking
+- The =edit= command opens the file in a buffer of its own and leaves the current buffer alone. For a load in place, use =iota.io.edit(view, path)= or the =reload= command. After running =edit=, get the buffer from the focused window (=iota.window.focused(ctx):buffer()=), because =ctx.buffer= can still be the earlier one.
+- =iota.io.save= refuses to overwrite a file that changed on disk (=changed_on_disk=) or that you may not write (=read_only=). Pass ={ force = true }= as the third argument to overwrite it, or ={ seen = err.seen }= to overwrite only the version that was refused.
+- =quit=, =shutdown=, =iota.quit= and =iota.shutdown= can ask a question when unsaved text would be lost. A script that must not wait should run =quit!= or =shutdown!=, or call =iota.quit(ctx, { force = true })=.
+- =buffer:next_boundary=, =buffer:prev_boundary=, =view:move=, =view:delete_backward= and =view:delete_forward= step by grapheme cluster. To step by code point, pass ="char"= as the second argument to the two buffer methods, or ={ unit = "char" }= to the view methods.
+- In a regular expression, =^= and =$= match at every line, where they matched only at the start and end of the text. Use =\A= and =\z= for those.
+- The =mouse-click= command takes a line of the buffer and a column, both counted from 0, where it took a row of the window. Add =view:viewport().top_line= to a row.
+- The workspace root is the project root found above the working directory, and =ws:root()= returns it absolute and normalized, whatever was passed to =ws:set_root=. Compare it with =iota.io.resolve(path)=.
+- The command line, a search and an interactive replace use only their own keys, so a binding in =iota.keymap.base= has no effect there. Add it with =iota.state.keymap("command-line")=, ="search"= or ="replace-pending"=.
+- =require= does not look in the working directory. Put modules in the configuration directory.
+- vim's =w=, =b= and =e= motions stop at punctuation. An extension that wants the whitespace-delimited words of 0.1.0 uses the motions =W=, =B= and =E=.
+- The wire protocol's major version is 3, so a client built for 0.1.0 is refused when it connects.
 
-** Fixed (2026-10-16 caret shapes)
-- The caret takes the shape a state declares: an underline while an operator is pending or in vim's replace mode, a bar in a search or on the command line, a block back in normal mode. Every state already declared its shape, but only vim's insert mode sent one.
-
-** Fixed (2026-10-16 debug client)
-- After a multi-key =:key= and after =:bench= the debug client applies every render the server has already pushed before printing, so it shows the current view and a caret check no longer needs a =:refresh=.
-
-** Fixed (2026-10-16 buffer-word completion)
-- The buffer-word completion source now offers whole non-ASCII words: =naïve= is a candidate, not =na= and =ve=. Its scan split on ASCII letters while the prefix it completes used Unicode ones, so on non-ASCII text it produced fragments that no typed prefix could match. The known-issue entry is closed.
-
-** Fixed (2026-10-16 the file argument)
-- =iota notes.txt= opens the file, as other editors do; =-f=/=--file= still work, and the help and the manual show the positional argument instead.
-
-** Fixed (2026-10-16 vim block insert)
-- vim's visual block mode gains =I= and =A=. They put a caret at the block's left edge, or after its right edge, on every row at once; you type into all of them live, and =<esc>= collapses them to one caret. =.= repeats the insert on a same-size block. As in vim, =I= leaves a row that ends before the block alone and =A= pads a short row with spaces out to the edge. =$= now extends the block to the end of every row, so =d=, =c=, =y= and =A= after it are ragged as in vim rather than cut at the head row's length. =x= and =s= are synonyms for =d= and =c=.
-
-** Fixed (2026-10-16 search toggles)
-- Regex, case and whole-word matching can be switched from inside a search: =M-r=, =M-c= and =M-w= in the default keys and under vim, =M-r=, =M-c= and =M-s w= under emacs (isearch's own chords). The three commands existed but no package bound them. The case toggle flips what the search is doing, so under vim's smart case the first press makes a lowercase pattern case-sensitive. Flipping the raw option changed nothing on that first press.
-- The =<enter>= rows beside =<cr>= in the search, results and
-  command-line maps are gone: no client ever named Enter that way, so
-  they were dead rows in the key tables, not aliases.
-
-** Fixed (2026-10-16 ex from visual mode)
-- vim's =:= works in visual, visual line and visual block mode: the selection ends and the command line opens as =:'<,'>=, so =:s= and a bare range apply to the selected lines. ='<= and ='>= address the last selection afterward, both as ex addresses and as mark jumps, and =gv= now reselects a block as well as the other shapes. Before, =:= did nothing in the visual states. A bare =:N,M= goes to line M, as in vim, not N.
-
-** Fixed (2026-10-15 emacs page motions)
-- emacs =C-v= / =M-v= (=scroll-up-command= / =scroll-down-command=) raised an error instead of moving a page. Since the package was added, the wrapper that builds a page motion from the view's height could not tell the builder from an ordinary motion, and it passed the builder to the engine as an offset. RS-3's =M-x scroll-up-command= test found this.
-
-** Fixed (2026-10-15 GUI monospace font)
-- The GUI resolves the generic monospace family the way fontconfig does (every =monospace= alias in configuration order, =<prefer>= ahead of =<accept>= ahead of =<default>=, with the first installed family winning), so =fc-match monospace= and the editor agree. Before, glyphon's font system replaced the system alias with a hard-coded "Noto Sans Mono", and when that family was absent cosmic-text's fallback ranked faces by weight and coverage alone, so a family's italic face could be chosen for upright text because of load order alone. On a host with no fontconfig, or none of its choices installed, the first family with an upright, normal-weight monospaced face is chosen and logged under =font:=.
-
-** Fixed (2026-10-12 Phase 11 closing)
-- vim's =:= line reaches every command by name, hyphens included: =:set-option=, =:workspace-open=, =:lsp-rename=, =:recover-list=. The ex parser cut a name at its first hyphen and ran the prefix (=:lsp-rename= ran =lsp= with =-rename= as its argument: "unknown command: lsp"). =:b2= is still =:b 2=, and =:s-a-b-= is still a substitute with =-= as its delimiter. The parity table's new rename rows found this.
-
-** Fixed (2026-09-08 review remediation)
-- An atomic save now preserves the properties of the file it saves over: an existing file keeps its permission bits (=mode & 0o777=; setuid/setgid/sticky are deliberately dropped), a symlink is followed to its referent instead of being replaced by a regular file, and a new file is created at =0o666= under the umask rather than the =0o600= of a bare temp file. A dangling or looping symlink, a directory, a fifo or a device target is refused with a message, and the parent directory is fsynced after the rename. Hard links are still not preserved (the rename detaches other names sharing the inode), and the contract now says so. All of this is Unix only; other platforms keep the previous behavior. (=docs/async-loop.org= AL2-8; review B1.)
-- An LSP workspace edit (rename, multi-file code action) whose save fails no longer discards the edited buffer. A detached buffer is closed only once its write is confirmed; a refusal, a failed write or a failed commit keeps it, opens a window on it (up to four per apply) and reports the path with its failure code. The rename and code-action echoes name every file that did not save, and do not report a plain "renamed"/"applied" when one did not. (=docs/lsp.org= L-9; review B2.)
-- Completion accept applies *both* ends of a language server's =textEdit= range. A replace-mode item (the kind rust-analyzer sends when the caret is inside a word) used to insert the completion and leave the rest of the word behind; it now replaces the whole range. Ranges the session cannot apply (multi-line, inverted, starting after the anchor, ending before the caret) drop the candidate with a logged warning instead of being silently narrowed. (=docs/completion.org= CP-9, CS-6; review B4.)
-- Eager =additionalTextEdits= (auto-imports that arrive with the completion response) are now applied in the coordinates the server computed them in, and they share the accept's undo node. They were being resolved against the text /after/ the completion was inserted, so an edit elsewhere on the line ended up inside the inserted word. Text typed between the response and the accept is remapped; any other change refuses the extra edits with a message and keeps the main edit. Resolved (=completionItem/resolve=) edits keep their post-insert contract, which is now documented. (Review B3.)
-- Completion accept no longer fails when a secondary cursor sits next to a multi-byte character: the per-cursor text probe returns "no match" instead of raising, so that cursor gets a literal insert and the primary still replaces. (Review B5.)
-- A language mode defining =completion.auto = true= in its own =settings= table now enables auto-completion the moment the mode is (re)defined, instead of only after an unrelated =iota.settings.set= call on that name. (Review B7.)
-- The style table now reaches every connection. Newly interned styles were drained by whichever connection rendered first, so a late-joining client or an observer resynced through a broadcast could receive spans naming style ids it was never sent. Each connection now keeps its own high-water mark into an append-only style log. There is no protocol change. (Review K1; the former =KNOWN-ISSUES.org= entry.)
-- A client that stops reading its socket (=SIGSTOP=, =C-z=, a wedged
-  terminal) no longer freezes every other session. Socket sends are
-  non-blocking: each connection has a writer thread behind a bounded
-  outbound queue, and a peer that lets it overflow is disconnected
-  rather than allowed to stall the editor loop; reconnecting resyncs
-  from scratch. (=docs/protocol.org= Slice F-6; review P2.)
-- A scheduler job aborted before its first poll no longer leaks its
-  slot, and spawning onto a runtime that has already shut down neither
-  deadlocks nor leaks. (Review B8.)
-- The completion candidate store admits by source priority at =CANDIDATE_CAP= instead of by arrival, so a large local batch can no longer fill the store and keep out a higher-priority source that parked on a round trip (the LSP completion the user was waiting for was being refused by the words already in the buffer). The =(clipped)= footer is tracked per source and is accurate whether or not the source was clipped. (=docs/completion.org= §9, CS-7; review B6.)
-- The buffer-word completion source no longer scans the whole buffer in Lua. The scan is one Rust pass that stops at 4 000 distinct words (=WORD_CANDIDATE_LIMIT=). Buffers over 64 KiB (=COMPLETION_WORD_SYNC_MAX=) are scanned in the background and their words arrive when the scan finishes, and no source — shipped or third-party — can make the Lua/Rust crossing convert more than =CANDIDATE_CAP= rows. The review measured 315 ms of synchronous work on a 966 KiB buffer; the synchronous worst case is now single-digit milliseconds, and a scan that stopped short says so in the footer. An oversized =textDocument/completion= response is truncated before conversion, and a response whose session died while waiting on the server is not converted at all. (=docs/completion.org= §6, §12 CS-7; review P1.)
-- Completion sessions no longer leak their per-view Lua state: every way a session can end (the liveness sweep, a superseding re-trigger, the C-g sweep, a dismiss) reaches the policy layer, and destroying a view releases its session, panel epoch, auto-trigger rows and anchor mark. (Review I2.)
-
-** Fixed (2026-09-10 review residue)
-The outstanding items of =docs/code_review_2026_09_08.org= after the
-first remediation — the I2/I3 residue, the P3 measurements and the
-bounds they called for, and I4 — landed as slices RR-1 to RR-6.
-
-- The =view-closed= hook's other subscribers now match completion's. A background whole-buffer search scan is canceled the moment its view closes instead of waiting for the next lazy drain (=search_jobs='s =forget_view=, called from =forget_view_state= ahead of the completion leg), =search.lua='s incremental and replace sessions are dropped, and =project.lua='s results session is shut down with its walker when the results view closes. Closing only the origin view clears the jump target, so =jump= falls back to the results window instead of using a closed handle. (=docs/search.org= §7, §9; RR-1, review I2.)
-- The editor now refuses the whole edit that a malformed LSP =TextEdit= belongs to. Malformed means a missing range or =newText=, a line or character that is not a non-negative integer, or an edit list that is not an array. This covers rename, code action, formatting, and completion's eager and resolved =additionalTextEdits= alike. The editor reports an =lsp: … rejected= message instead of silently applying the readable remainder. Navigation keeps its tolerant conversion. (=docs/lsp.org= L-9; RR-2, review I3.)
-- Project search's walker no longer does unbounded per-file work. Reads are chunked (64 KiB) with the cancellation probe between chunks. A file over =PROJECT_FILE_BYTE_CAP= (32 MiB) is skipped and marks the search =clipped=; this happens after the binary sniff, so an oversized checked-in blob is an ordinary skip. Each result line is clipped to =ENTRY_TEXT_CAP= (1 KiB) before it reaches Lua, and the open-buffer overlay is canonicalized inside the walker's blocking task rather than on the thread about to return to the keystroke loop. (=docs/search.org= §9; RR-3, review P3.)
-- A save no longer materializes and encodes the whole buffer on the interactive segment: =stage_save= (view and buffer handle) stages a rope snapshot, and the background write job slices and encodes it right before the atomic write. This moves 470–490 µs of synchronous work per save of a 1 MiB buffer off the keystroke path. The version-gated =commit_save= contract and the one-writer-per-path refusal are unchanged. (=docs/async-loop.org= AL2-3; RR-4, review P3.)
-- Completion's prefix scan is bounded: =__prefix_start= reads at most =PREFIX_SCAN_MAX= (512 bytes) before the caret and reports no prefix for a longer unbroken word run, and an open session closes rather than re-slicing a pasted run over the cap. On a 1 MiB single-line buffer the scan cost ~2.5 ms per keystroke; it is now ~2 µs regardless of line length. (=docs/completion.org= §12; RR-5, review P3.)
-- Mark remapping over a large batch no longer costs marks × changes: =MarkStore::remap= uses an offset-sorted index for large batches, so a =:replace= at =MATCH_CAP= on a buffer holding a full diagnostic set (two marks per diagnostic at =DIAGNOSTIC_CAP=) costs 21 ms instead of 150–180 ms. The remap itself takes 1.9 ms instead of ~120 ms at 10 000 marks × 10 000 changes, and its undo takes the same path. The result is exact for any batch order, and differential and exhaustive tests compare it with the per-mark walk. (=DESIGN.org= §4.3; RR-6, divergence D4.)
-- Four ignored release harnesses now measure the combined costs that the individual caps did not cover: marks × changes, render fan-out per observing view, and one 64 KiB / 1 MiB logical line through render, prefix detection and save staging. The results and the decisions they settled are in =DESIGN.org= §4.3 and §6.3. (RR-5, review P3.)
-- =DESIGN.org= §6.3 and the protocol's doc comments now state the wire's column unit: Unicode scalar counts from the line start, a documented approximation of grapheme columns. =KNOWN-ISSUES.org= records the gap inside combining and ZWJ sequences. There is no wire change. (Review I4.)
-
-** Fixed (2026-09-22 CI — two load-sensitive tests)
-- Two =iota-lua= tests no longer depend on scheduling order on a loaded two-vCPU runner; test-only, no behavior change. =repeated_sweeps_under_churn_leave_no_residue= (LS-6) failed the KS-7 push's Linux job: a canceled rename gather still has one file-read report to deliver, and the dispatcher's test pump counts a discarded stale report as activity, so the report could arrive inside the test's 50 ms "nothing resumed" window. The test now takes that report deterministically right after the sweep and checks that it resumed nothing. =save_in_flight_refuses_then_succeeds_after_completion= depended on a race with a real write to get its refusal (the in-flight marker clears on the job thread as soon as the bytes are written), and it now holds the marker by hand. (plan #78.)
-
-** Fixed (2026-09-10 CI — Windows path semantics, round 4)
-- LSP works on Windows. =file://= URIs now follow the RFC 8089 form that rust-analyzer and VS Code exchange: =C:\Users\x\a.rs= is =file:///C:/Users/x/a.rs= (backslashes to =/=, the drive colon literal), a UNC path becomes the URI authority (=file://server/share/x=), the =\\?\= verbatim prefix is stripped, and decoding restores native separators (tolerating VS Code's =%3A= colon). A Windows build used to send =file://C%3A%5CUsers…= and decode every location the server returned to a path under the drive root, so definition, references, workspace symbols, rename and code actions were all misdirected there. Unix encoding is byte-for-byte unchanged. (=crates/iota-lsp/uri.rs=; plan #78.)
-- Path completion recognizes Windows paths: the source now accepts backslash separators and a drive-letter colon in the token, splits the directory at either separator, triggers on =\= as well as =/=, labels directories with the separator the user typed, and falls back to =USERPROFILE= for =~= when =HOME= is unset. All of this is derived once from Lua's =package.config=, so the Unix source is unchanged.
-
-** Breaking (Lua surface)
-- The =mouse-click= command takes a line of the buffer and a column, both 0-based, where it took a row of the window and a column. A binding or an extension that runs it with a row has to add the window's first line (=view:viewport().top_line=).
-- =ws:root()= returns the root resolved — absolute, normalized, with the platform's separators — rather than as given to =iota.workspace.create= or =ws:set_root=, so a config comparing it with the string it passed (a relative root, a trailing separator, =/= on Windows) sees the resolved form. Compare against =iota.io.resolve(path)=.
-- =buffer:next_boundary(offset)= / =prev_boundary(offset)=, =view:move=,
-  =view:delete_backward= and =view:delete_forward= step one /grapheme
-  cluster/ where they stepped one Unicode scalar (=docs/text-units.org=
-  TU-2); on ASCII and precomposed text nothing changes. Pass
-  =unit = "char"= — a second argument to the buffer pair, an =opts= table
-  to the view methods — for the scalar step.
-- The =reload= command now asks "discard unsaved changes to <name>? (y/n)" before replacing a modified buffer, and keeps every window's carets. Before, it discarded the changes silently and put the caret at the start of the buffer. =reload!= replaces without asking, and vim's =:e!= now runs it. A =reload= of a buffer whose own file is gone reports "<path> no longer exists" and leaves the buffer as it was; before, it emptied the buffer (=docs/workspaces_sessions.org= WS-17).
-
-** Changed (Lua surface — additive, nothing breaks)
-- =buffer:set_decorations(namespace, items)=, =add_decorations= and =clear_decorations=: styled ranges, line fills and gutter signs that move with the text. The theme groups =diff.added=, =diff.removed= and =diff.changed= are there for them, and a theme spec takes =dim= and =reverse=.
-- =buffer:set_name(name)= and =buffer:name()=. =iota.buffer.name(buf)= returns a name given this way before the path, so use =buffer:file_path()= for a path to open.
-- =buffer:set_cell_grid(on)= lays the text out in cells, without a gutter and without wrapping.
-- The settings =display.line_numbers= (default true) and =display.wrap= (default false), at buffer scope.
-- =view:viewport()= also returns =wraps= and =next_top_line=. It describes the window of the client whose input is running, and in a wrapped view =height= is the number of lines shown and not of rows. =view:show_from(line)= scrolls so that a line is the first. =iota.op.page_motion(ctx, down, opts)= is the page motion of a wrapped view.
-- =iota.panel.show= takes =on_click(ctx, row, col)= and refuses the producer name =completion=. It fills the selected row across the panel. =iota.completion.click(view, row)= accepts a candidate.
-- =iota.project.results_fill= and =results_session= take =opts.name=, what the results window is called.
-- A command's last parameter takes the rest of the line when its type is =buffer=, as it does for =path=. A parameter's =default= function can return the value its text stands for as a second result. =iota.buffer.resolve= accepts a buffer or a path besides an index and a name.
-- =iota.paths.config= / =iota.paths.state= (directories or =nil=) and
-  =iota.paths.key(text)= (a stable sixteen-hex-digit hash);
-  =iota.fs.read(path)=, =iota.fs.write(path, text)= and
-  =iota.fs.remove(path)=, each parking once and returning =nil, { code,
-  message }= on failure (=fs_read=, =not_found=, =fs_write=,
-  =write_in_flight=, =fs_remove=); =iota.serialize(value)= and
-  =iota.deserialize(text)=. Every shim that stages and parks
-  (=iota.fs.*=, =iota.io.save=/=edit=/=list_dir=) raises when called
-  where it cannot park — the top level of =init.lua=, a hook fired
-  from Rust — instead of leaking a write marker.
-- =iota.workspace.list()=, =of(buffer)=, =open(root)=, =create(root)=,
-  =detect(path)=, =for_path(path)=, =place(buffer, path?, fallback?)=,
-  =resolve(name)=; workspace handles gain =id=, =name=, =set_name=,
-  =is_default=, =buffers=, =adopt=, =close= and compare by identity;
-  =ctx.workspace= in every command; =iota.create_buffer(text?, {
-  workspace })=; =iota.settings.set=/=get= take ={ workspace }=, and a
-  workspace-scope =set= naming none writes the default workspace (the
-  old flat layer's meaning); the =setting-changed= payload carries
-  =workspace=; =iota.buffer.is_transient(buffer)=.
-- =iota.window.focused(ctx)=: the view in the client's focused window.
-  The =lsp.confirm_edits= setting.
-- =iota.status(text, opts)= / =iota.message(text, opts)=: with
-  =opts.buffer= the text goes to every client showing that buffer,
-  from any segment. The =file-changed= hook ={ buffer, path, kind =
-  "modified" | "removed" }=; =buffer:disk_state()= (="in_sync"=,
-  ="changed"=, ="removed"=); =iota.buffer.reload(ctx, buf, opts)=
-  (=force=, =path=, =guard=); =buffer:apply_load(token, { must_exist
-  })=; the =file.autoread= setting.
-- =buffer:next_boundary(offset, unit?)= / =prev_boundary(offset, unit?)=
-  and =view:move(direction, opts?)=, =view:delete_backward(opts?)=,
-  =view:delete_forward(opts?)= take a unit — ="grapheme"= (the default)
-  or ="char"=. =iota.text.graphemes(s)= splits a string into clusters;
-  =iota.text.drop_last(s)= trims its last one.
-- =iota.io.save(view, path)= is now =iota.io.save(view, path, opts)=;
-  =opts.force= skips the changed-on-disk check. The same table goes to
-  =view:stage_save(path, opts)= and =buffer:stage_save(opts)=. A failed
-  save can now return the code =changed_on_disk= beside the existing
-  =io_write=; a command yielding the =io= effect directly resumes with
-  that code as a third value after =nil, message= (absent for every
-  other failure). The =save= command reads =ctx.args.force=.
-- =iota.lsp.apply_edit(summary)= is now =iota.lsp.apply_edit(summary,
-  ctx)=; the optional second argument lets the apply put kept buffers
-  on screen through the caller's window tree. Its result gains a
-  =failed= field — always a table, empty on success — of
-  ={ path, code, message }= entries. The existing =applied=,
-  =buffers=, =loaded= and =saved= fields are unchanged.
-- Completion candidate rows accept =replace_after= beside
-  =replace_before=: bytes after the caret that accept's replacement
-  also covers. Sources that set neither are unaffected.
-- Operator defs (=iota.operator.define=) accept an optional =rest(ctx, regions) -> targets= hook: post-edit caret positions per cursor, run once the batch has been applied, for an operator whose caret does not rest at the region start. Defs without it are unchanged.
-- =buffer:is_char_boundary(offset)=, =buffer:matches_before(offset,
-  text)= and =buffer:matches_after(offset, text)= are new predicates on
-  the buffer handle; they answer =false= for an out-of-range,
-  underflowing or off-boundary span instead of raising.
-- A new hook event =mode-defined= (payload ={ name, spec }=) fires from
-  =iota.mode.define= on first definition and on redefinition
-  (=docs/hooks-modes-settings.org=).
-- A new hook event =view-closed= (payload ={ view }=) fires from the
-  server's two view-destruction sites; modules that key tables on
-  =view:id()= should subscribe (=runtime/core/commandline.lua= does).
-- =iota.command.define(name, fn, opts)= accepts an optional third argument, ={ desc = "…" }=; =iota.command.describe(name)= returns ={ desc }= or =nil= and =iota.command.definitions()= the sorted registry. =iota.command.__defs= still holds bare functions.
-- =iota.keymap.explain(ctx, tokens)= is the counterpart of =walk= that produces a trace; =iota.keymap.pending(view)= reads the router's live pending state (=nil= when idle, else ={ tokens, count?, register?, awaiting? }=). A binding's =desc= field, reserved since Slice B, is now read by the trace.
-- A state definition may set =exclusive = true=: the walk consults only
-  that state's own keymap, so every unbound key reaches its =fallback=.
-- =iota.project.results_session(ctx, opts)= takes an optional
-  =opts.on_select(ctx, session, line)= that replaces the =<cr>= location
-  jump for that fill; callers passing nothing are unchanged.
-- A new hook event =completion-accepted= (payload ={ view, replaced,
-  text }=) fires from =iota.completion.accept= once per buffer-site
-  accept, after the accept's undo group closes and before the LSP
-  resolve tail.
-- A new theme group, =selection= (=iota.syntax.theme=), styles the
-  painted region; a theme that omits it paints no region.
-- A new core module, =iota.text= (=runtime/core/text.lua=): the word
-  scanner every package shares — =is_space=, =class=,
-  =next_word_start=, =next_word_end=, =prev_word_start=, =word_at=,
-  =first_non_blank=. The start scanners take =opts.stop_at_empty_line=
-  (vim's "an empty line is a word"; off by default).
-- =iota.search.start= takes =opts.skip_current=: a forward search never
-  lands on a match that starts at the caret (vim's =/= passes it;
-  emacs's isearch and cua's Find keep the inclusive default).
-- A motion may return a third value, the string ="linewise"=;
-  =iota.op.region_motion= then covers whole lines. Motions returning
-  anything else as a third value are unaffected.
-- =require("emacs")= registers the emacs package (=install_emacs= on
-  the server); the neutral install is unchanged.
-- =iota.buffer= (=runtime/core/window.lua=): =open(ctx, path)= [yields], returning =view, status, kind=; =show(ctx, buf)=; =find(path)=; =list()=; =resolve(what)=; =alternate_of(ctx)=; =kill(ctx, buf, force)=; =name(buf)=; =is_open(buf)=. =iota.io.resolve(path)= is the absolute, lexically normalized form of a path. The =edit= command's semantics changed as above (=iota.io.edit(view, path)=, the primitive, is unchanged and remains the in-place load).
-- =iota.commandline.enter(ctx, prefix, opts)= takes an optional
-  =opts.parse(line) -> name, args= replacing the whitespace split for
-  that entry; a search spec accepts =first_per_line = true= (one match
-  per line); new window helpers =iota.window.close_others(ctx)= and
-  =iota.window.focus_direction(ctx, dir)= with the =close-others= and
-  =focus-direction= commands.
+** Fixed
+- Undo in a file you just opened no longer empties the buffer. Undoing past a load also restores the earlier text's encoding, and its protection against saving text that could not be decoded.
+- A failed save-as leaves the buffer on its old file. On Unix, a save keeps the file's permissions, owner and group, and writes through a symbolic link instead of replacing it.
+- Opening a directory, a pipe or a device is refused with a message.
+- A file opened in the results window is not cleared by the next search.
+- Tabs in a file no longer garble the terminal display.
+- Control characters in a file, a file name or a message are shown (=^[=) instead of being sent to the terminal.
+- The terminal is restored after SIGTERM and SIGINT. Losing the server is reported, and failures exit with a nonzero status.
+- Typing in one window no longer scrolls another one on the same buffer, and all windows on a buffer keep up with typing. Two clients that show the same view each page by the height of their own window. Scrolling past the end of a buffer stops at its last line.
+- Editing keys pressed at the command line, in a search or in an interactive replace no longer change the document.
+- vim: =<bs>=, =<cr>= and =<tab>= no longer edit the text in normal and visual mode. =cc=, =x=, =dw=, =p=, =dd= and the visual operators keep to their line and leave the caret where vim does, and registers keep empty lines.
+- Default keys: =<cr>= and =<tab>= replace the selection.
+- A very large count no longer freezes the editor.
+- A command that changes the state after it has waited shows the change at once, not at the next key.
+- A binding whose =when= function raises an error no longer leaves the window dead to keys.
+- Daemon: a client that stops reading, such as a suspended terminal, no longer freezes the others. A client that connects later gets its colors. Running out of file descriptors no longer makes the daemon unreachable.
 
 * [0.1.0] — first public alpha (2026-07-29, never tagged)
-The initial release: a usable client/server terminal editor for brave early adopters. It has syntax highlighting, structural navigation and search, but no LSP or completion yet. Known gaps ship documented in =KNOWN-ISSUES.org=.
+The initial release: a usable client/server terminal editor for early adopters. It has syntax highlighting, structural navigation and search, but no language servers or completion yet.
 
 ** Editor core
-- Rope-backed buffers with a tree-structured undo history (per-command
-  boundaries, insert coalescing), multiple cursors from day one, marks
-  that remap across edits, UTF-8 internal encoding with lossy-load
-  protection (a lossily-loaded buffer refuses to save until
-  acknowledged).
-- Client/server architecture over MessagePack-RPC: the terminal UI is a client of the same frozen protocol that any other client would use. In-process by default; =--mode daemon= / =--mode connect= for a separate server process, including tmux-style shared-view mirroring (=--mirror=).
-- Async two-domain execution: keystrokes never wait on background work.
-  Commands that yield demote to the background; =C-g= globally cancels
-  everything pending.
+- Buffers with a tree-structured undo history, one step per command, with typed text grouped into one step.
+- Multiple cursors.
+- Text is UTF-8 internally. A buffer whose file could not be decoded without loss refuses to save until you acknowledge it.
+- The terminal UI is a client of a MessagePack-RPC protocol that any other client could use. Client and server run in one process by default; =--mode daemon= and =--mode connect= separate them, and =--mirror= shares one view between terminals, as in tmux.
+- Keystrokes do not wait for background work. A command that has to wait moves to the background, and =C-g= cancels everything pending.
 
 ** Scripting
-- Lua 5.4 all the way down: cursor movement, keybindings, states, operators, motions, and text objects are Lua, driven from =init.lua=. Configuration is pure Lua, with no TOML/YAML layer.
-- Coroutine-based async for scripts (no callbacks): yielding commands
-  park while file IO, project searches, and prompts run off-thread.
-- Window scripting tools: ratio splits, a resize primitive, and layout
-  save/restore as plain Lua tables; buffer enumeration via
-  =iota.buffers()=.
+- Cursor movement, keybindings, states, operators, motions and text objects are written in Lua 5.4. Configuration is an =init.lua=, with no TOML or YAML.
+- Scripts wait for file IO, project searches and prompts in coroutines, without callbacks.
+- Window scripting: splits by ratio, resizing, and saving and restoring a layout as a Lua table. =iota.buffers()= lists the open buffers.
 
 ** Editing model
-- Paradigm-neutral engine: states, operators, motions, text objects,
-  counts, and registers as first-class primitives. A modeless CUA-style
-  keymap is the no-config default; the vim package (=require("vim")=)
-  ships with normal/visual/operator-pending modes, counts, registers,
-  and the classic window/search/ex-command bindings. No emacs package
-  yet.
+- States, operators, motions, text objects, counts and registers are engine primitives that favor no particular editor.
+- The default keymap is modeless, in the style of desktop editors.
+- =require("vim")= loads the vim package, with normal, visual and operator-pending modes, counts, registers, and the usual window, search and ex commands. There is no emacs package yet.
 
 ** Syntax, search, windows
-- Tree-sitter as the primary structural model: incremental parsing
-  (background for large buffers), highlighting, language injections
-  (markdown fences highlight in their own language), syntax-aware
-  indentation, structural describe commands. Bundled grammars: rust,
-  lua, markdown, toml, json.
-- Incremental search with live overlays, project-wide streaming search, and buffer and project replace, all of them cancelable and none blocking a keystroke.
-- Splits and windows with fractional layouts, focus-follows-click,
-  mouse click-to-caret, bracketed paste, system-clipboard integration.
+- Tree-sitter parsing is incremental, and runs in the background for large buffers. It drives highlighting, syntax-aware indentation, and highlighting of embedded languages such as markdown fences. The bundled grammars are rust, lua, markdown, toml and json.
+- Incremental search, streaming project search, and replace in a buffer or a project. All of them can be canceled, and none blocks a keystroke.
+- Splits, focus by mouse click, click to place the caret, bracketed paste and the system clipboard.
 
 ** Licensing
-- AGPL-3.0-or-later across the workspace, including the bundled Lua runtime, because extensions to iota are meant to stay open.
+- AGPL-3.0-or-later, including the bundled Lua runtime, because extensions to iota are meant to stay open.

@@ -1,0 +1,107 @@
+#+TITLE: Manual, measurement and releases
+#+AUTHOR: iota
+#+STARTUP: overview
+
+This document covers how the manual is kept in step with the code, the surround package that serves as its worked example, how startup time, memory and latency are measured, and how a release is built. The code is =crates/iota-lua/manual.rs=, =crates/iota-lua/surround.rs=, =crates/iota-server/stats.rs=, =.github/workflows/release.yml= and =flake.nix=.
+
+* The manual
+The manual is the set of org files in =docs/manual/=: =README.org= (the index), =getting_started.org=, =configuration.org=, =extending.org=, =keys_default.org=, =keys_vim.org=, =keys_emacs.org= and =lua_api.org=. They are read as they are in the repository, so there is no site generator. Each page has a =#+SUBTITLE:= line naming the version it describes, and a test compares it with the workspace version.
+
+=crates/iota-lua/manual.rs= is a test-only module that checks the manual against the editor, so these checks run in an ordinary =cargo test=.
+
+** Generated blocks
+The key, settings and hook tables are generated from the running registries. Each sits between =# begin generated: <name>= and =# end generated= lines, with hand-written text around it. The test fails with a diff when a block is stale, and this rewrites the stale blocks and nothing else:
+
+#+begin_src sh
+IOTA_UPDATE_MANUAL=1 cargo test -p iota-lua manual
+#+end_src
+
+The block names are =keys:<package>:state:<state>=, =keys:mode:<mode>= (all mode tables are in =keys_default.org=, since a mode's keymap is the same under every package), =settings= and =hooks= (both in =configuration.org=, read with =cua= loaded). A state or mode with no block, or a block with no state or mode, fails with or without the variable; the failure names them and prints the marker lines to add. The generator never adds a table on its own.
+
+A state's key table is its keymap laid over the base keymap (an =exclusive= state shows only its own), with the first binding for each key sequence winning, as dispatch does. =when= predicates are not evaluated: a conditional binding is taken as holding and marked =(conditional)=, because the generator's scratch buffer is not a user's context. A test checks this merge against =iota.keymap.continuations= at the first key, wherever no predicate is involved. A binding that takes the next key shows ={char}= after its keys, the space key shows as =<space>=, and a binding to a Lua function has an empty command cell.
+
+A second test requires every binding in =cua=, =vim= and =emacs= to have a description, its own or its command's, and to name a registered command.
+
+** API inventory
+=lua_api.org= is written by hand. A test collects every function under =iota.*= at run time (with each package in turn, =surround=, and the parts that need the scheduler or an LSP transport installed), the methods of =Query= and =Ring=, and the userdata methods found by scanning the sources for =impl UserData for=. Each name must appear exactly once as a =- ~name(...)~ ::= entry, and every entry must name something that exists. Names beginning with =__= are internal and are skipped. A userdata type has to be listed in =USERDATA_TYPES= with the name the page uses for it. The page states which entries are stable.
+
+** Checks on the text
+Further tests read the manual and the documents at the repository root (=README.org=, =ARCHITECTURE.org=, =CONTRIBUTING.org=, =KNOWN-ISSUES.org=, =CHANGELOG.org=, =CODE_OF_CONDUCT.org=). Links and repository paths must resolve. =IOTA_*= variables and command-line flags that are named must exist. A hyphenated name set as code must be a registered command, state, mode, setting or hook, a crate, a name the page's own Lua defines, or one of a short list of outside programs and libraries. No public document may refer to the agent instructions file. The changelog and code of conduct are held to fewer of these. The design documents in =docs/= are not checked.
+
+* The surround package
+=require("surround")= loads =runtime/surround/init.lua=, which adds, changes and deletes the pair around text. It is the worked example of =docs/manual/extending.org=, so the tests hold it to what an extension author can do: it uses only functions that have an entry in the API reference, and it binds no keys.
+
+It provides the commands =surround-add=, =surround-change= and =surround-delete=, the functions behind them in =iota.surround=, and text objects =i<key>= and =a<key>= for each registered pair where nothing else has defined that object. The built-in pairs are the four kinds of bracket (=()=, =[]=, ={}=, =<>=), the three quotes (="=, ='= and =`=) and =t= for tags, whose name is read with =iota.prompt=. =iota.surround.register= adds a pair. Adding works on each cursor's selection, or the word at a collapsed cursor. Changing and deleting find the innermost pair around each cursor, and a quote is matched on the current line only. All cursors edit as one undo step, and a missing pair is reported without changing anything.
+
+The guide gives key recipes for =vim=, =emacs= and =cua= as named source blocks. =crates/iota-lua/surround.rs= loads those blocks from the page and drives them, and another test compiles every Lua block in the guide.
+
+* Measurement
+** Startup statistics
+With =IOTA_STATS= set (to anything but empty or =0=) the binary logs how long each startup phase took and the resident set size, without needing =RUST_LOG=. The phases are =tokio=, =lua runtime=, =engine=, =core lua=, =config= or =default package=, and =workspace=. The first render logs them with their sum, the time since start and the resident set. =connect= and =restore= are logged as they happen, and exit logs the time and resident set again. A =--mode connect= client has no server phases. Unset, the recorder does nothing. The GUI's frame statistics are separate, under =IOTA_GUI_STATS=.
+
+** Measurement tests
+Timings are =measure_*= tests, marked ignored. Run one in release mode:
+
+#+begin_src sh
+cargo test -p iota-server --release measure_startup -- --ignored --nocapture
+#+end_src
+
+| Crate         | Tests                                                                                                                                                                                         |
+|---------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| =iota-server= | =measure_startup=, =measure_render_observers=, =measure_long_line=, =measure_highlight_worst=, =measure_decorations=                                                                          |
+| =iota-lua=    | =measure_highlight_phases=, =measure_completion=, =measure_lsp=, =measure_position_conversion_on_a_long_line=, =measure_scans=, =measure_long_line_prefix_scan=, =measure_long_line_stage_save=, =measure_replace_all_with_diagnostics= |
+| =iota-core=   | =measure_search=, =measure_marks=                                                                                                                                                             |
+| =iota-gui=    | =measure_wrapped_long_line=                                                                                                                                                                   |
+
+Keystroke latency is measured from the debug client (=iota --debug=): =:bench <n> [key]= sends the key =n= times, waits for each render and reports the percentiles.
+
+** Budgets
+A release has to stay inside these, measured with a release build and a warm cache. Each is at least four times the reference figure below, so that machine noise does not trip it.
+
+| Measure                                                         | Budget |
+|-----------------------------------------------------------------+--------|
+| first render, terminal client                                   | 50 ms  |
+| idle resident set, a 300 KB Rust file open and highlighted      | 50 MiB |
+| keystroke, p50, one cursor                                      | 200 µs |
+| keystroke, p50, fifty cursors                                   | 1 ms   |
+| =Server::new=, headless (=measure_startup=)                     | 25 ms  |
+
+** Reference numbers
+From a desktop Linux machine, release build, warm cache.
+
+- Startup phases with no config: =tokio= 1.0 ms, =lua runtime= 0.2 ms, =engine= 0.5 ms, =core lua= 7.3 ms, =default package= 0.3 ms, =workspace= 0.1 ms. =connect= 9.5 ms, =restore= 0.2 ms.
+- First render: 9.6 to 10.0 ms at 12.1 to 12.5 MiB. With =require("vim")= in the config (3.0 ms), 12.3 to 13.2 ms at 12.6 to 12.8 MiB.
+- With a 332 KB Rust file (=crates/iota-server/lib.rs=) in a 120 by 40 terminal: first render 10.0 ms, and 17.8 to 24.6 MiB after three idle seconds with the file highlighted.
+- =measure_startup=, 10 rounds: =Server::new= median 8.2 ms (7.6 to 9.2). Loading =cua= takes 0.22 ms, =vim= 2.64 ms, =emacs= 0.71 ms and =surround= 0.33 ms, detecting the workspace root 0.07 ms. Resident set 12.1 MiB.
+- Keystrokes (=:bench 500 x= in vim's insert state on a copy of that file, grammar loaded, journal and file watcher active), one cursor: p50 22 to 23 µs, p90 28 to 29 µs, p99 63 to 152 µs, maximum 1.1 ms.
+- The same with fifty cursors (made with =0=, =C-v=, =49j=, =c=): p50 154 to 167 µs, p90 168 to 193 µs, p99 270 to 308 µs, maximum 2.7 to 17.5 ms, the worst cases being ticks that included a background parse or a journal write.
+
+* Building and releasing
+** Continuous integration
+=.github/workflows/ci.yml= runs on pushes and pull requests for =main= and =dev=: formatting, the client crates' dependency boundary, license metadata, clippy with warnings denied, a cross-target check of the client crates, the tests on Linux, and a =nix build= with a smoke test. The tests also run on macOS and Windows for =main=.
+
+** The release workflow
+=.github/workflows/release.yml= runs when a =v*= tag is pushed.
+
+1. It builds with =cargo build --release --locked= for Linux (x86_64 and aarch64, glibc), macOS (x86_64 and arm64) and Windows (x86_64).
+2. Each build is packed into a =tar.gz= (=zip= on Windows) with =LICENSE=, =README.org= and =CHANGELOG.org=, plus the desktop entry and icon on Linux.
+3. Every binary except the cross-built Intel macOS one is run: =--version= must print the tag's version without any pre-release suffix, and =--help= must print the usage line.
+4. A draft GitHub release is created with the archives and =SHA256SUMS=. Its body is the =CHANGELOG.org= section for the version, converted to Markdown. A tag with a suffix (=v1.0.0-rc1=) makes a pre-release, and takes the =[Unreleased]= section if its version has none. Without a section the draft step fails, after the builds.
+
+The release stays a draft until a person publishes it.
+
+** The Nix package
+=flake.nix= builds the =iota= package for x86_64-linux, aarch64-linux and aarch64-darwin, with the version taken from =Cargo.toml=. On Linux it installs the desktop entry and icon and wraps the binary so that =--gui= finds the Wayland, X11 and Vulkan libraries.
+
+** What a release promises
+=CHANGELOG.org= opens with what 1.x holds stable: the wire protocol, the stable Lua API, the command-line flags, environment variables and directory layouts, the session and journal files, and the shipped packages. Anything that breaks a working =init.lua= or extension is listed under a *Breaking* subsection. Linux and macOS are supported. Windows is built and tested in CI but not used daily. The GUI is experimental and outside the promise.
+
+** Making a release
+1. Set the version in =[workspace.package]= in =Cargo.toml= and let Cargo update =Cargo.lock=, since the workflow builds with =--locked=.
+2. Give the release its =CHANGELOG.org= section, headed =* [x.y.z] — <date>=, with breaking changes under *Breaking*.
+3. Update the =#+SUBTITLE:= line of each manual page (the version test fails until all match) and bring =KNOWN-ISSUES.org= up to date.
+4. Check the measurements against the budgets.
+5. Make sure CI is green on =main=, including the macOS, Windows and Nix jobs.
+6. Dry run: push a =vX.Y.Z-rc1= tag, check the draft, then delete the draft and the tag.
+7. Push the =vX.Y.Z= tag, check the draft the workflow makes and publish it.
+8. Try =nix run= and one downloaded archive: open a file, press =<f1>= for help, quit.

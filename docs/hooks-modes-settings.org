@@ -1,220 +1,192 @@
-#+TITLE: Phase 3 — Settings, Modes, Hooks (design)
+#+TITLE: Hooks, modes, settings and configuration
 #+STARTUP: overview
 
-Status: drafted 2026-07-07. Phase 3 is the layer that makes the now-playable editor /pleasant and configurable/: open =foo.rs= and it highlights/indents itself, =.md= files get markdown behavior, and users configure all of it from =init.lua=. Three subsystems, built bottom-up:
+This document describes the hook bus, the mode framework, the settings hierarchy and configuration loading. The mechanisms are in =runtime/core/hook.lua=, =mode.lua= and =settings.lua=, the bundled modes in =runtime/base/modes.lua=, and configuration loading in =crates/iota-server/lib.rs= and =main.rs=; =docs/manual/configuration.org= and =docs/manual/extending.org= explain how to use them.
 
-- *E-1 (this doc's focus)* — Typed hook system :: Ordered, error-isolated,
-  multi-handler named events; the =buffer-open= event fired on file load.
+* Hooks
 
-- *E-2* — Mode system :: =iota.mode.define= + file-type detection
-  (extension/shebang); a =rust=/=lua=/=markdown= mode. *Payoff:* opening a
-  file auto-attaches its language (tree-sitter highlight + indent) with no
-  =:set-language=.
+** The bus
 
-- *E-3* — Settings hierarchy :: =settings.define=/resolve (global → workspace
-  → mode → buffer-local, DESIGN §10); buffer-local settings a mode
-  contributes.
+An event is a string key, and any number of handlers can subscribe to it.
 
-Bottom-up because modes /are/ hook subscribers that contribute settings: E-2
-needs E-1's =buffer-open=, and modes carry settings from E-3.
+- ~iota.hook.add(event, handler, opts)~ :: registers ~handler(payload)~. ~opts~ may give an =id= and =after= or =before=, each an id or a list of ids. Returns the id, generated as =event#n= when none is given.
+- ~iota.hook.remove(event, id)~ :: removes every handler of the event with that id.
+- ~iota.hook.run(event, payload)~ :: calls the handlers in order with =payload= (default ={}=). Returns nothing.
+- ~iota.hook.handlers(event)~ :: the handler ids in calling order.
+- ~iota.hook.declare(event, { desc, payload })~ :: documents an event and the names of its payload fields. =list-hooks= and the manual's table read this.
+- ~iota.hook.events()~ :: the declared events, sorted by name.
 
-* Slice E-1: the typed hook system
-The neutral event bus. It generalizes the §4.1 single-handler state hooks (=on_enter=/=on_exit=) into named events with /many/ ordered, isolated handlers; the state-hook doc explicitly deferred "multi-handler ordering/dependencies/error-isolation" to this slice. State hooks stay as they are (a view-transition convenience); this is the general system modes and user config subscribe to.
+The order respects =after= and =before=, which order handlers within one event, and is otherwise the order of registration. A dependency on an id nobody registered is ignored. If the dependencies form a cycle, =run= reports it and uses registration order.
 
-*Module (=runtime/core/hook.lua=, a neutral tool like =command=/=keymap=):*
+Each handler runs under =pcall=. A failure is logged and shown with the handler's id, and the remaining handlers still run.
 
-- =iota.hook.add(event, handler, opts?)= — register =handler(event_table)= for a named =event=. =opts=: ={ id = "name", after = id|{ids}, before = id|{ids} }= for ordering; returns an id (defaulting to an auto-id) for removal. Unknown event names are fine, since an event is just a string key; =add= creates the list.
-- =iota.hook.run(event, payload?)= — fire every handler for =event= in
-  dependency order, passing =payload= (a table, default ={}=). *Error-isolated:*
-  each handler runs under =pcall=; a failing handler is reported
-  (=iota.message= / logged) and its siblings still run (DESIGN §8.3: "a failing
-  hook handler never prevents sibling handlers"). Returns nothing (fire-and-forget).
-- =iota.hook.remove(event, id)= — unregister one handler.
-- =iota.hook.handlers(event)= — introspection: the ordered id list.
+Declaring an event is optional, and an extension can add handlers for an event of its own. Once the core has loaded, adding a handler for an undeclared event logs a warning, once per event.
 
-*Ordering:* handlers carry optional =after=/=before= id dependencies; =run=
-resolves a stable topological order (registration order as the tiebreaker, and
-when there are no deps at all). A cycle is reported once and falls back to
-registration order rather than raising.
+** Yielding
 
-*Handlers are synchronous Lua* run inside =run=, which itself runs inside whatever command fired the event, so a handler that yields demotes that command (the §4.2 two-domain rule), with no special machinery. Async handlers are a later concern; v1 handlers do quick synchronous work (attach a language, set a setting, add a keymap).
+Handlers are plain synchronous Lua that runs inside whatever fired the event. A handler that yields demotes the firing command (=DESIGN.org= §4) and delays the handlers after it. The events marked "no" below are fired from Rust outside any coroutine, so their handlers cannot yield; they use =iota.command.spawn= to start asynchronous work.
 
-*The =buffer-open= event (wired in E-1):* fired by the neutral =edit= command after a successful load, with ={ view, buffer, path }=. E-2's modes activate from this event. (The initial empty buffer fires nothing because it has no path/type; a mode attaches when a real file is opened.) Firing is pure Lua in the =edit= command, with no Rust change. Other typed events (=buffer-save=, =mode-enter=/=mode-exit=) arrive with the subsystems that need them.
+** Events
 
-*Verification:* =hook.run= fires handlers in dependency order; a throwing
-handler is isolated and siblings still run; =after=/=before= order; =remove=
-works; a cycle degrades gracefully; and =:e <file>= fires =buffer-open= with the
-right payload (a test handler records the path). Tests in =iota-lua/keymap.rs=
-using the existing =runtime_define=/=feed_command= harness.
+The payload fields are listed in =docs/manual/configuration.org=.
 
-*Deferred (E-1 gaps):* async handlers, =before=/=after= across /events/
-(only intra-event ordering), priority classes beyond explicit deps, and routing
-the §4.1 state hooks through this system (they stay standalone for now).
+| Event                   | Fired by                                                                                        | Handlers may yield                   |
+|-------------------------+-------------------------------------------------------------------------------------------------+--------------------------------------|
+| =buffer-open=           | loading a file: =edit=, a jump to a file not yet open, reload, session restore, crash recovery  | yes                                  |
+| =buffer-save=           | the =save= command and vim's =:wq= and =:x=, after a successful write                           | yes                                  |
+| =before-quit=           | =iota.quit= and =iota.shutdown=                                                                 | if the caller can                    |
+| =client-detach=         | the server, when a connection goes                                                              | yes                                  |
+| =setting-changed=       | =iota.settings.set=                                                                             | if the caller can                    |
+| =mode-defined=          | =iota.mode.define=                                                                              | if the caller can                    |
+| =mode-enter=, =mode-exit= | =iota.mode.enter= and =iota.mode.exit=                                                        | if the caller can                    |
+| =completion-accepted=   | accepting a completion in a buffer                                                              | if the caller can                    |
+| =view-closed=           | the server, when it closes a view                                                               | no                                   |
+| =diagnostics-updated=   | the language server client                                                                      | no                                   |
+| =file-changed=          | the file watcher                                                                                | no                                   |
+| =journal-tick=          | the crash-recovery journal's timer                                                              | no                                   |
 
-* Slice E-2: modes (design, expands DESIGN §8.3)
-Status: drafted 2026-07-07. This is the visible result of Phase 3: open =foo.rs= and it highlights and indents itself with no =:set-language=. A mode is a named bundle =iota.mode.define(name, { category, activate, settings, keybindings, hooks })= (DESIGN §8.3); the framework detects a buffer's type on the E-1 =buffer-open= event and activates matching modes, each contributing a keymap (at its category priority) and running its =enter= hook.
+Notes on particular events:
 
-** Decisions
-- *M-1 (framework vs. content).* The neutral /framework/ is a core tool, =runtime/core/mode.lua= (=iota.mode.*=, detection, activation, the walk contribution, categories, the =mode-enter=/=mode-exit= events). It is a sibling of =hook.lua=/=command.lua= and is loaded after =CORE_HOOK= (it registers a =buffer-open= handler and fires typed events). The /bundled/ =rust=/=lua= language modes are *defaults*, =runtime/base/modes.lua=, loaded after =BASE=. So a minimal embedder can load core (get the framework) and define its own modes; base ships the auto-attach defaults. This mirrors the existing split: =syntax.lua= holds neutral per-language /data/ in core, while the /decision to auto-attach rust for =.rs=/ is a default in base.
+- =iota.quit= and =iota.shutdown= act only after every =before-quit= handler has finished, including one that yields, so a handler can write a file first.
+- =buffer-open= does not fire for the initial empty buffer or when a command switches to a file that is already open. Its =view= is =nil= when session restore or recovery loads a file no window shows.
+- =view-closed= carries a handle to a view that is gone. =view:id()= still answers, and any method that reaches the editor raises =view closed=. View ids are never reused, so a module that keys a table by view id subscribes to drop its entry. Completion releases its own session for the view before the event fires. The =snapshot= field (path and cursors) is present when the view's last position is known.
+- =completion-accepted= fires once per accept, after its undo group closes and before the language server's follow-up edits. Accepting on the command line fires nothing.
+- A =client-detach= handler runs with limits on what it may do (=docs/async-loop.org=).
+- A status message from a =file-changed= or =journal-tick= handler has no client to go to. Name a buffer (=iota.status(text, { buffer = buf })=) to reach the clients showing it. What a =diagnostics-updated= handler queues is delivered with the next segment of the server loop (=docs/async-loop.org=).
 
-- *M-2 (active modes keyed by buffer, ordered).* =iota.mode.__active[buf_id]=
-  is an array of active mode names, ordered by *descending category priority,
-  then registration order* (DESIGN §8.3). Buffer-keyed because a mode reflects
-  the file's /type/: two views on one buffer share its modes (like vim's
-  named-mark table, §9.5). Categories are data — =iota.mode.categories = { language = 1, service = 2, completion = 3, ui = 4 }= (higher wins,
-  UI > completion > service > language) — user-extensible. The array is stored only
-  through =iota.mode.__set_active=, because a change to it can change what a
-  buffer's settings resolve to, and the renderer keeps those (docs/display.org
-  DV-18).
+States have their own =on_enter= and =on_exit= functions, given to =iota.state.define=. They are not hook events: each state has one of each, run after the command that changed the state.
 
-- *M-3 (detection).* =activate= is either a *table*
-  ={ extensions = {...}, shebang = "<lua pattern>" }= (declarative: exact match
-  on the lowercased path extension; the shebang pattern matched against a =#!=
-  first line) or a *function* =activate(info) -> bool= (the escape hatch for
-  filename globs, modelines, content sniffing). =info = { path, extension, first_line, buffer }=, computed once per open.
+* Modes
 
-- *M-4 (activation diff on =buffer-open=).* One framework handler (id
-  =mode-activation=) recomputes the desired set and *diffs* it against
-  =__active=: exits modes no longer desired (their =exit= hook, then the
-  =mode-exit= event), enters newly desired ones (their =enter= hook, then
-  =mode-enter=), and stores the new ordered set. Re-opening the same type does
-  not churn (=rust=→=rust= leaves rust active and its grammar attached);
-  switching type swaps (=rust=→=lua=). Each per-mode hook runs under =pcall=
-  (framework-level isolation mirroring the hook bus) so one broken mode never
-  blocks the others; the =mode-enter=/=mode-exit= events are isolated by the bus
-  itself.
+A mode is a named bundle of a keymap, settings and hooks that is active on a buffer. The framework in =runtime/core/mode.lua= defines no modes of its own.
 
-- *M-5 (keymap contribution, zero Rust).* =iota.keymap.walk= inserts each active mode's =keybindings= as a candidate map, between the state map and base in =__active= order (already priority-sorted, DESIGN §8.1 step 2). Guarded so a runtime with no mode system still walks. This is the /only/ edit outside the new files. The Rust router is untouched because the walk =ctx= already carries =buffer= (Slice B).
+** Definition
 
-- *M-6 (language modes: enter attaches, exit detaches).* The bundled =rust=/=lua= modes' =enter= calls =buffer:set_language(name)= and =exit= calls =buffer:set_language(nil)=, so switching a buffer's file type leaves no stale grammar. Highlighting/indent then use the existing TS-3/TS-5 machinery unchanged: attaching via a mode is identical to a manual =:set-language=.
+~iota.mode.define(name, spec)~ takes these fields, all optional:
 
-- *M-7 (settings inert until E-3).* =spec.settings= is accepted and stored but not resolved, because the settings hierarchy is E-3. It is documented now so that the mode definition's fields are stable.
+| Field         | Meaning                                                                       |
+|---------------+-------------------------------------------------------------------------------|
+| =category=    | =language= (the default), =service=, =completion= or =ui=                     |
+| =activate=    | ={ extensions = {...}, shebang = pattern }= or ~function(info)~ -> boolean    |
+| =keybindings= | a keymap                                                                      |
+| =settings=    | a table of setting names and values                                           |
+| =hooks=       | ={ enter = function(payload), exit = function(payload) }=                     |
+| =desc=        | a line shown by =list-modes=                                                  |
 
-*Deferred to E-3:* a =markdown= mode (no bundled grammar, so
-=set_language("markdown")= would raise; markdown demonstrates buffer-local
-settings + keybindings, which need E-3 and no grammar); =spec.settings=
-resolution; =when=-predicate conflict resolution between same-category modes
-(the pipeline already falls through on a false =when=, but no bundled mode uses
-it yet); a =buffer-save= typed event; and routing the §4.1 state =on_enter=/
-=on_exit= through this system.
+Defining a name again replaces the whole spec and moves the mode to the end of its category's order. A mode that is active keeps its activation, and its new keymap and settings apply at once, but its =enter= hook does not run again.
 
-** As-built (2026-07-07)
-Shipped as designed. =runtime/core/mode.lua= is the framework (loaded after =CORE_HOOK=); =runtime/base/modes.lua= bundles the =rust=/=lua= language modes (loaded after =BASE=/=CORE_SYNTAX=). The only edit outside the two new files is the =iota.keymap.walk= candidate-map insertion (M-5). The Rust router is untouched, as M-5 predicted, because the walk =ctx= already carried =buffer=. =iota.mode.active(buffer)= and =iota.mode.candidate_keymaps(buffer)= are for introspection and the keymap walk. Detection lowercases the path extension so =Foo.RS= matches =rs=. Live smoke over the debug client: =iota --debug main.rs= highlights =fn=/=let= purple, =main= blue, =42= orange with no =:set-language=; =.lua= files (or a =#!…lua= shebang) attach lua; =:e other.lua= on a rust buffer swaps grammars (rust exits/detaches, lua enters/attaches). 7 tests in =iota-lua/keymap.rs=: extension attach, shebang-without-extension, type swap, mode keybinding through the walk, higher-category-wins, =mode-enter=/=mode-exit= events, and broken-hook isolation.
+** Categories and order
 
-*Addendum (2026-09-08, review B7): =mode-defined=.* =iota.mode.define= fires =mode-defined= (={ name, spec }=) after writing the def, on both first definition and redefinition. =mode-enter=/=mode-exit= bracket a mode's /activation/ on a buffer; =mode-defined= is the earlier event, for a consumer that only cares about the /definition/ existing, regardless of whether or where it is ever activated. Completion's auto-trigger cache (M-7's =spec.settings=) is the first subscriber. This closes a gap where a mode carrying =completion.auto = true= only took effect on the next unrelated =settings.set=. Tests in =iota-lua/completion.rs=.
+=iota.mode.categories= maps a category to a priority: =language= 1, =service= 2, =completion= 3, =ui= 4. It is ordinary data, so more categories can be added; a category missing from it has priority 0. Active modes are ordered by priority, highest first, and then by definition order.
 
-*Addendum (2026-09-08, review I2): =view-closed=.* The server fires =view-closed= (={ view }=) from both =Editor::close_view= sites — the G3-4 orphaned-window teardown and the F-4 session removal — after the editor borrow drops, carrying a =ViewHandle= for the view that has just closed. A view id keys per-view tables all over the Lua layer (the command line's entry state, completion's gather metas) and ids are never reused, so without an event those tables only ever grow; every module that keys on =view:id()= is expected to subscribe. The handle is a tombstone: =view:id()= still answers, every method that reaches the editor raises =view closed=, so a subscriber may key on it and nothing else. Completion's own session state is released by the same server entry through =completion::forget_view= rather than through the hook, because it must be gone before any subscriber observes the view. Subscribers: =runtime/core/commandline.lua=. Tests in =iota-lua/completion.rs=.
+** Activation
 
-*Addendum (2026-09-10, KS-2): =completion-accepted=.* =iota.completion.accept=
-fires =completion-accepted= (={ view, replaced, text }=: the text deleted
-behind each caret and the candidate inserted) once per buffer-site accept,
-after its undo group closes and before the LSP resolve tail; the command-line
-site fires nothing. Named past-tense to stay distinct from the
-=completion-accept= /command/. vim's =.=-repeat recorder is the first
-consumer (=docs/keybinding_packages.org= K-6).
+The =buffer-open= handler with id =mode-activation= asks every mode whether it matches. =info= holds the =path=, the =extension= (lowercased, after the last dot of the file name), the =first_line= and the =buffer=. A table =activate= matches an extension without regard to case, or a Lua pattern against a first line that begins with =#!=.
 
-* Slice E-3: settings (design, expands DESIGN §10)
-Status: drafted 2026-07-07. The settings hierarchy —
-=iota.settings.define{ name, type, default, doc, scope }= and a get/resolve over
-=global → workspace → mode → buffer-local= (DESIGN §10) — plus the E-2-deferred
-=markdown= mode as the Phase 3 milestone (buffer-local settings + keybindings +
-enter/exit hooks).
+The handler compares the matching modes with the active ones. It exits the active modes that do not match, enters the new ones and stores the new set, so reloading a file of the same type does nothing. Entering runs the mode's =enter= hook and then =mode-enter=; exiting does the same with =exit= and =mode-exit=. A mode's hooks run under =pcall=, so a broken mode does not stop the others. Language servers attach after mode activation.
 
-** Decisions
-- *S-1 (Lua-owned store, Rust provides identity).* Settings resolution is a
-  Lua responsibility (CLAUDE.md); =runtime/core/settings.lua= is a neutral tool
-  (like =hook.lua=/=mode.lua=) holding the store keyed by scope instance —
-  buffer id, a single implicit workspace, global — and resolving. Rust provides
-  only scope identity (=buffer:id()=; workspace ids in Phase 11). One =install=
-  load line, no Rust core change. Framework/content split as in E-1/E-2:
-  =settings.lua= defines /no concrete settings/; the indent settings live with
-  their consumer (=syntax.lua=), and bundled modes carry their own =settings=.
+** The active set
 
-- *S-2 (resolution order).* buffer-local → active modes (highest category first, reusing E-2's =iota.mode.active= order) → workspace → global → definition default. *Mode scope is not a separate store:* a mode's =settings= table in its def /is/ the mode-scope layer (E-2's inert M-7 field goes live), so activation/deactivation needs no settings bookkeeping, because resolution just reads the active modes.
+=iota.mode.__active= holds the active mode names per buffer, so two views of a buffer share its modes. =iota.mode.active(buffer)= returns them. It is written only through =iota.mode.__set_active=, which also tells the renderer to resolve its settings again.
 
-- *S-3 (define before use, type-checked).* =type ∈ { number, integer, boolean, string }= (Lua 5.4 =math.type= distinguishes integer). =define=/=set= type-check and *raise* on mismatch (programmer error, §9 convention); =get=/=set= on an undefined name raise. =default= is *optional*: omitting it (nil) lets a consumer layer its own fallback, which indentation relies on so the language default still shows through when nothing is set.
+=iota.mode.enter(view, buffer, name)= and =iota.mode.exit= run a mode's hook and event and do not change the active set. Two core modes are put in the set by hand:
 
-- *S-4 (set scopes; mode scope read-only).* =iota.settings.set(name, value, { scope, buffer, workspace })= writes global / workspace / buffer-local; mode-scope values live in the mode def and are not settable through =set=. Scope inferred: a =buffer= opt → buffer, else =scope=, else global. Workspace is a single implicit instance here (decision #9); *Phase 11* keys it by workspace id and resolves the active workspace from the view/client context; the =#[ignore]=d two-workspace core test remains the check for this.
+- =completion= :: added to a buffer the first time completion is used on it.
+- =search-results= :: set on the project search results buffer. Saving that buffer to a file runs detection again, which exits the mode.
 
-- *S-5 (first consumer: indentation width).* =iota.syntax.indent_unit= now
-  takes the /buffer/ and resolves =indent_width= *over* the language default
-  =indent_units[lang]=: with nothing set the nil default falls through to the
-  language table (so the neutral =:set-language= path is unchanged), while an
-  explicit =set-option indent_width N= (buffer/workspace/global) or a mode's
-  =settings.indent_width= overrides it. Neutral =set-option=/=describe-setting=
-  commands are the user/live-smoke surface (value coerced by the setting's type;
-  a type error becomes a message, not a crash, since it is command-line input).
+Detection replaces the whole set with the matching modes, so it also removes a mode added by hand.
 
-- *S-6 (markdown mode, the milestone).* The E-2-deferred =markdown= mode ships here: activates on =.md=/=.markdown=, contributes buffer-local =settings = { indent_width = 2 }=, a =<tab>= soft-tab keybinding that reads that setting, and =enter=/=exit= hooks (a =-- markdown --= indicator). These are all three milestone features, in a grammar-less mode so that it exercises the framework rather than tree-sitter.
+** Keymaps
 
-- *S-7 (memoization deferred).* Resolution is direct: a buffer-table lookup plus O(active modes) reads. DESIGN §10's memoization/invalidation is deferred as an optimization: the reads are cheap, and correct invalidation (on every set and every mode change) is error-prone, so it is best added when a profile shows a need.
+A key is looked up in the current state's keymap, then in each active mode's =keybindings= in order, then in =iota.keymap.base= (=docs/keymap-state-mode.org=). A state marked =exclusive= looks only in its own map.
 
-*Deferred:* memoization; multi-workspace keying + active-workspace resolution
-(Phase 11); =scope=-field /enforcement/ (which scopes may set a given setting —
-stored for introspection, not enforced); non-scalar setting types (tables /
-enums); an =indent_style=/tabs-vs-spaces setting; and settings-change
-events/observers.
+A mode's keymap therefore applies in every other state, and a state's binding for the same key hides it unless that binding passes the key on. cua's =<tab>= and =<cr>= pass to the mode. vim's and emacs's =<tab>= do not.
 
-** As-built (2026-07-07)
-Shipped as designed. =runtime/core/settings.lua= (loaded after =CORE_MODE=,
-before =CORE_SYNTAX=) is the framework; =indent_width= is defined in
-=syntax.lua=; the =markdown= mode is in =base/modes.lua=. Resolution is direct
-(no memo). =iota.syntax.indent_unit= took the buffer instead of a language name
-(two call sites updated); with =indent_width= unset the nil default falls
-through to =indent_units[lang]=, so the =:set-language= indent tests pass
-unchanged. =set-option=/=describe-setting= are the neutral command surface.
-5 tests in =iota-lua/keymap.rs=: default→global→workspace precedence,
-type-mismatch/unknown-name raise, buffer>mode>default, =set-option= dropping a
-rust buffer's indent 4→2 through =indent_unit=, and the markdown mode
-(active + =indent_width = 2= + its =<tab>= soft-tab). Live smoke over
-=iota --debug=: =describe-setting indent_width= reports =2= on a =.md= buffer;
-=set-option indent_width 2= reindents a rust line from 4 spaces to 2.
+** Bundled modes
 
-*As-built gap (mode keybindings are not state-scoped).* A mode's =keybindings= are one candidate map consulted in /every/ state (below the state map, above base). So markdown's =<tab>= soft-tab is shadowed by a package that binds =<tab>= in the insert /state/ (vim does), and it fires in states where nothing else binds =<tab>= (vim normal). It behaves correctly in the neutral base runtime (base's =<tab>= lives in the base map, which the mode overrides). State-scoped mode keymaps (=keybindings = { insert = {...}, normal = {...} }=) are the fix, deferred until a mode needs them.
+=runtime/base/modes.lua= defines these, so every package gets highlighting and indentation when a recognized file is opened. Each attaches its grammar with =buffer:set_language= on entry and detaches it on exit, so a buffer that changes type keeps no old grammar.
 
-* Slice E-4: config loading (design)
-Status: drafted 2026-07-07. =init.lua= as the entry point with =require= paths,
-so a user's config /is/ the same hook/mode/settings/keymap API the editor ships
-with. Closes Phase 3. Grounded in the existing =Server::load_config= seam.
+| Mode       | Files                                   | Also                                                                                                             |
+|------------+-----------------------------------------+------------------------------------------------------------------------------------------------------------------|
+| =rust=     | =.rs=                                   |                                                                                                                  |
+| =lua=      | =.lua=, or a =#!= line containing =lua= |                                                                                                                  |
+| =toml=     | =.toml=                                 |                                                                                                                  |
+| =json=     | =.json=                                 |                                                                                                                  |
+| =markdown= | =.md=, =.markdown=                      | =indent_width= 2, =<tab>= inserts that many spaces, and the status shows =-- markdown --= on entry |
 
-** Decisions
-- *C-1 (init.lua is executed Lua, not data).* The config is =init.lua=, a Lua chunk run against the /same/ runtime the editor is built from (via the existing =Server::load_config=), so a user's config uses the identical =iota.hook=/=iota.mode=/=iota.settings=/=iota.keymap=/=iota.command= API the packages do (decision 13: configuration is pure Lua; no TOML/YAML).
+** Limits
 
-- *C-2 (packages are =require=-able).* Shipped packages (vim, cua, emacs)
-  register as =package.preload["vim"]= loaders wrapping the compiled-in
-  source, so =require("vim")= loads the package once (cached, idempotent —
-  re-running the chunk only re-=define=s the same states/bindings). This is what
-  lets the /config/ choose paradigms rather than the binary. =install_vim=/
-  =enable_vim_bindings= stay as the direct Rust API (tests, the no-config
-  fallback). Verified: mlua's safe =Lua::new()= has =package=, =require=,
-  =preload=, and a working =.lua= file searcher.
+- Detection runs only on =buffer-open=. Saving under a new name does not change a buffer's modes (the search results buffer excepted), and a mode defined after a file was opened does not apply to it until the next =buffer-open=.
+- Closing a buffer runs no =exit= hook and fires no =mode-exit=.
+- A mode has one keymap for all states.
+- The =markdown= mode's =<tab>= has no effect under the vim and emacs packages.
 
-- *C-3 (discovery: XDG + override).* The config dir is =$IOTA_CONFIG= (explicit override) else =$XDG_CONFIG_HOME/iota= else =$HOME/.config/iota=; =init.lua= is =<dir>/init.lua=. =resolve_config_dir(iota_config, xdg, home)= is a pure function over the three env values (testable without touching process env). The dir is prepended to =package.path= (=<dir>/?.lua=, =<dir>/?/init.lua=) so a config can =require("my_module")= from beside =init.lua=; these are the "require paths". Lua's own relative entries (=./?.lua=, =./?.so=) are removed: the working directory is the project being edited, and nothing in it should run because a =require= missed.
+* Settings
 
-- *C-4 (server mechanism, binary policy).* =iota-server= owns the mechanism: =Server::new= registers the package loaders; =Server::load_user_config(dir)= extends =package.path= and runs =<dir>/init.lua= if it exists (returning whether one was loaded). The binary owns policy: resolve the dir, call =load_user_config=, and on /no/ config fall back to =enable_vim_bindings()=, the demo binary's zero-config default, usable out of the box. The library (=Server= with no config) stays paradigm-neutral; the vim fallback is the /binary's/ convenience, replaced the moment a user writes an =init.lua=. A config that errors is logged and the editor still starts on the neutral base (decision 12 extended to config: no config error crashes the editor).
+** Defining
 
-- *C-5 (load order).* Config runs after the neutral base + packages are installable, before the client attaches, so =init.lua= sees the full =iota.*= surface, and requiring a package layers it over base exactly as =enable_vim_bindings= did.
+~iota.settings.define{ name, type, default, doc, scope }~ registers a setting, or replaces its definition. =type= is =number=, =integer=, =boolean=, =string= or a union joined with =|=, such as ="integer|boolean"=. A setting with no type accepts any value. A =default= must satisfy the type. Leaving it out means the setting has no opinion, so the code that reads it can supply its own fallback. =scope= (default =buffer=) records the narrowest scope the setting is meant for and is not enforced.
 
-*Deferred:* =require=-ing packages from a search path on disk (only compiled-in
-packages are preloaded; user modules load from the config dir); config
-hot-reload; a =buffer-save=-style =config-loaded= hook; multi-file package
-layout for the shipped packages (they stay single =init.lua= chunks); and a
-sandboxed config environment (init.lua runs with full =iota.*= and stdlib
-access, which is fine for a local single-user editor).
+Each setting is defined by the module that uses it. =iota.settings.describe(name)= and =iota.settings.definitions()= give the registry, and =docs/manual/configuration.org= has the list of built-in settings.
 
-** As-built (2026-07-07)
-Shipped as designed. =keymap::register_packages= sets =package.preload["vim"]=
-(called from =Server::new=); =iota-server= gained =camino=/=fs-err= deps,
-=resolve_config_dir= (pure), =Server::load_user_config= (extends =package.path=,
-runs =<dir>/init.lua= via =fs_err=, =Ok(false)= on =NotFound=), and a
-=ServerError::Config= variant. The binary resolves the dir from
-=IOTA_CONFIG=/=XDG_CONFIG_HOME=/=HOME= before spawning the server thread and
-falls back to =enable_vim_bindings()= when no config loaded. Verified up front
-that mlua's safe =Lua::new()= has working =package.preload= /and/ a =.lua= file
-searcher, so no custom searcher was needed. 5 tests (=iota-server=):
-=resolve_config_dir= precedence, =require("vim")= loading the package,
-=load_user_config= running init.lua + returning true, absent → false, and an
-init.lua =require=-ing a sibling module (the require path). Live smoke: an
-=IOTA_CONFIG= init.lua that =require("vim")= + binds =C-g= runs the user command
-(=C-g= inserts its text); =require("vim")= makes normal-mode =x= work; an empty
-config dir falls back to vim. *This completes Phase 3.*
+** Resolution
+
+~iota.settings.get(name, opts)~ takes ={ buffer = b }=, ={ workspace = w }= or nothing, and returns the first value found in:
+
+1. the buffer's own value;
+2. the =settings= of its active modes, highest category first;
+3. the workspace's value;
+4. the global value;
+5. the definition's default.
+
+The values are kept in Lua, keyed by buffer and workspace ids, and reading an unknown name raises. The workspace is =opts.workspace=, else the buffer's workspace, else the default workspace. Without a buffer, steps 1 and 2 are skipped. =docs/workspaces_sessions.org= describes workspaces and the settings kept per root.
+
+** Setting
+
+~iota.settings.set(name, value, opts)~ writes one layer. =opts= takes =scope= (=global=, =workspace= or =buffer=), =buffer= and =workspace=. With no =scope=, a =buffer= option means the buffer layer and otherwise the value is global. A =nil= value clears the layer. An unknown name or a value of the wrong type raises an error. A mode's values are part of its definition and cannot be set this way. After writing, =set= fires =setting-changed=.
+
+** Caching
+
+=get= is a direct lookup and keeps no cache. The renderer does keep the display settings it resolved, and =iota.display.__touch()= tells it to resolve them again. =set=, =define=, =iota.mode.define= and =iota.mode.__set_active= call it. Code that caches a setting of its own subscribes to =setting-changed=, and to =mode-defined= if a mode's value matters to it; completion's automatic trigger does both.
+
+** Commands
+
+=set-option <name> <value>= sets the current buffer's layer, =set-workspace-option= the current workspace's, =describe-setting <name>= shows the resolved value and the definition, and =list-settings= browses them all. A typed value is read according to the setting's type: an integer is rounded down, a boolean is =true= or =false=, and a union takes the first member that parses. =iota.settings.coerce(name, raw)= does the same from Lua. A bad value becomes a message.
+
+** Indentation
+
+=iota.syntax.indent_unit(buf)= returns the text of one indent level: a tab if =indent.use_tabs= is set, else =indent_width= spaces if that has a value at any layer, else the language's unit (four spaces for rust, two for lua), else four spaces. =indent_width= has no default, so that the language's unit applies when the user has set nothing.
+
+* Configuration loading
+
+The configuration is Lua and has the same API as the editor's own code. It is not sandboxed: it has the whole Lua standard library. It is read once, at startup, by the process that runs the server: a client started with =--mode connect= loads none. There is no reload.
+
+** Order
+
+1. =Server::new= loads the core Lua and =runtime/base=, and registers the shipped packages (=vim=, =cua=, =emacs=, =surround=) in =package.preload=. The core modules load in a fixed order, because later ones declare settings and subscribe to hooks as they load.
+2. The binary sets =iota.paths.config= and =iota.paths.state=, so that the configuration can read them.
+3. The configuration runs.
+4. If none was loaded, the binary loads the =cua= package.
+5. The workspace root is detected, with the =workspace.markers= the configuration may have changed.
+
+A configuration that loads gets only the packages it requires. With none, it has the core and base bindings.
+
+** Where it is found
+
+The file is the one named by =-c= (=--config=), else =init.lua= in the configuration directory. That directory is =$IOTA_CONFIG= if set, else =$XDG_CONFIG_HOME/iota=, else =$HOME/.config/iota=, and an empty variable counts as unset. A missing =init.lua= is not an error. A missing =-c= file is one, so that a mistyped name does not silently start the default. With =-c=, the file's directory is the configuration directory.
+
+The state directory is =$IOTA_STATE=, else =$XDG_STATE_HOME/iota=, else =$HOME/.local/state/iota=. With none of these, sessions and crash-recovery journals are off.
+
+** require
+
+The configuration directory's =?.lua= and =?/init.lua= are put at the front of =package.path=. Lua's relative entries, such as =./?.lua=, are removed from =package.path= and =package.cpath=: the working directory is the project being edited, and a =require= that finds nothing elsewhere must not run a file from it. The shipped packages are preloaded, which =require= checks first, so a file of the same name does not replace them. =require= runs each module once.
+
+** Errors
+
+An error in the configuration does not stop the editor. The log gets the full error, and the message area shows =init.lua: <location and message> (falling back to the default keymap)=. The =cua= package is then loaded over whatever the file had set up before it failed.
+
+The configuration chunk is named by its path, so errors read =<path>:<line>: ...=, and commands defined in it report the file as their source.
+
+* Tests
+
+The hook, mode and settings behavior is tested from Lua through a runtime in =crates/iota-lua/= (mostly =keymap.rs= and =completion.rs=). Configuration directory resolution and loading are tested in =crates/iota-server/lib.rs=.
