@@ -321,10 +321,15 @@ impl View {
 
         let mut i = 1;
         while i < self.cursors.len() {
-            let same = self.cursors[i].head_offset(buffer)
-                == self.cursors[i - 1].head_offset(buffer)
-                && self.cursors[i].anchor_offset(buffer)
-                    == self.cursors[i - 1].anchor_offset(buffer);
+            // Cursors that share a caret are next to each other but in no order
+            // among themselves, so the twin may be further back than one.
+            let head = self.cursors[i].head_offset(buffer);
+            let anchor = self.cursors[i].anchor_offset(buffer);
+            let same = self.cursors[..i]
+                .iter()
+                .rev()
+                .take_while(|cursor| cursor.head_offset(buffer) == head)
+                .any(|cursor| cursor.anchor_offset(buffer) == anchor);
             if same {
                 let removed = self.cursors.remove(i);
                 free_marks(buffer, &removed);
@@ -631,6 +636,29 @@ mod tests {
         assert_eq!(offsets, vec![0, 6, 12]);
         // the duplicate's marks were freed: 3 cursors × 2 marks, and one more
         assert_eq!(buffer.mark_count(), 7);
+    }
+
+    /// The twins share their caret with a third cursor, which the sort by caret
+    /// leaves between them.
+    #[test]
+    fn normalize_merges_twins_that_another_cursor_separates() {
+        let (mut ed, _b, v) = view_on("abcdefgh");
+        let (view, buffer) = ed.view_and_buffer_mut(v).unwrap();
+        let mut snapshot = view.snapshot(buffer);
+        let row = |anchor| ResolvedCursor {
+            anchor,
+            head: 5,
+            ..snapshot.cursors[0]
+        };
+        snapshot.cursors = vec![row(0), row(3), row(0)];
+        view.restore(buffer, &snapshot).unwrap();
+        view.normalize(buffer);
+        let anchors: Vec<usize> = view
+            .resolved_cursors(buffer)
+            .iter()
+            .map(|cursor| cursor.anchor)
+            .collect();
+        assert_eq!(anchors, [0, 3]);
     }
 
     #[test]
