@@ -7219,6 +7219,49 @@ pub(crate) mod tests {
         assert_eq!(rt.eval::<String>("ACTIVE").unwrap(), "lua");
     }
 
+    /// A save under a new name gives the buffer that name's modes and drops the
+    /// old name's, but not a mode something else made active.
+    #[tokio::test]
+    async fn saving_under_a_new_name_swaps_the_detected_modes() {
+        let (rt, mut d, mut r, v) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| format!("{}/{name}", dir.path().display());
+        runtime_define(&rt, PROBE_MODE);
+        runtime_define(
+            &rt,
+            r#"
+            ENTERS = 0
+            iota.hook.add("mode-enter", function() ENTERS = ENTERS + 1 end)
+            iota.mode.define("by-hand", { category = "ui" })
+            iota.command.define("hand", function(ctx)
+              iota.mode.__set_active(ctx.buffer:id(), { "by-hand" })
+            end)
+            iota.command.define("type", function(ctx) ctx.view:insert("x") end)
+        "#,
+        );
+        cmd(&mut r, &rt, &mut d, v, "hand", &[]);
+        for (name, active, lang, enters) in [
+            ("new.rs", "by-hand,rust", "rust", 1),
+            ("new.rs", "by-hand,rust", "rust", 1),
+            ("new.md", "by-hand,markdown", "markdown", 2),
+            ("new.txt", "by-hand", "nil", 2),
+        ] {
+            cmd(&mut r, &rt, &mut d, v, "type", &[]);
+            ui_effects(&rt);
+            cmd(&mut r, &rt, &mut d, v, "save", &[&at(name)]);
+            drive_io(&rt, &mut d).await;
+            let status = ui_effects(&rt).into_iter().rev().find_map(|e| match e {
+                ui::UiEffect::Status(text) => Some(text),
+                _ => None,
+            });
+            assert!(status.is_some_and(|s| s.contains(name)), "{name}");
+            cmd(&mut r, &rt, &mut d, v, "probe_mode", &[]);
+            assert_eq!(rt.eval::<String>("return tostring(LANG)").unwrap(), lang);
+            assert_eq!(rt.eval::<String>("return ACTIVE").unwrap(), active);
+            assert_eq!(rt.eval::<i64>("return ENTERS").unwrap(), enters, "{name}");
+        }
+    }
+
     #[tokio::test]
     async fn a_mode_keybinding_reaches_the_walk() {
         // An active mode's `keybindings` become a candidate map, so a key

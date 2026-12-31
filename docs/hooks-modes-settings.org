@@ -83,7 +83,9 @@ Defining a name again replaces the whole spec and moves the mode to the end of i
 
 The =buffer-open= handler with id =mode-activation= asks every mode whether it matches. =info= holds the =path=, the =extension= (lowercased, after the last dot of the file name), the =first_line= and the =buffer=. A table =activate= matches an extension without regard to case, or a Lua pattern against a first line that begins with =#!=.
 
-The handler compares the matching modes with the active ones. It exits the active modes that do not match, enters the new ones and stores the new set, so reloading a file of the same type does nothing. Entering runs the mode's =enter= hook and then =mode-enter=; exiting does the same with =exit= and =mode-exit=. A mode's hooks run under =pcall=, so a broken mode does not stop the others. Language servers attach after mode activation.
+The handler compares the matching modes with those that detection chose before. It exits the ones that no longer match, enters the new ones and stores the new set, so reloading a file of the same type does nothing. A mode that something else made active stays. Entering runs the mode's =enter= hook and then =mode-enter=; exiting does the same with =exit= and =mode-exit=. A mode's hooks run under =pcall=, so a broken mode does not stop the others. Language servers attach after mode activation.
+
+The =buffer-save= handler with id =mode-save= does the same when the buffer has another file name than at the last detection, as after a save under a new name or the first save of a new buffer. Saving under the same name detects nothing, so a =#!= line typed into an open file takes effect when the file is next loaded.
 
 ** The active set
 
@@ -92,9 +94,7 @@ The handler compares the matching modes with the active ones. It exits the activ
 =iota.mode.enter(view, buffer, name)= and =iota.mode.exit= run a mode's hook and event and do not change the active set. Two core modes are put in the set by hand:
 
 - =completion= :: added to a buffer the first time completion is used on it.
-- =search-results= :: set on the project search results buffer. Saving that buffer to a file runs detection again, which exits the mode.
-
-Detection replaces the whole set with the matching modes, so it also removes a mode added by hand.
+- =search-results= :: set on the project search results buffer. Saving that buffer to a file exits the mode.
 
 ** Keymaps
 
@@ -116,7 +116,7 @@ A mode's keymap therefore applies in every other state, and a state's binding fo
 
 ** Limits
 
-- Detection runs only on =buffer-open=. Saving under a new name does not change a buffer's modes (the search results buffer excepted), and a mode defined after a file was opened does not apply to it until the next =buffer-open=.
+- A mode defined after a file was opened does not apply to it until the file is loaded again or saved under a new name.
 - Closing a buffer runs no =exit= hook and fires no =mode-exit=.
 - A mode has one keymap for all states.
 

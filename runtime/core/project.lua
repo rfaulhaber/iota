@@ -300,13 +300,11 @@ iota.mode.define("search-results", {
   },
 })
 
--- Once results are saved to a file, the buffer is that file: it takes the
--- modes its name calls for and leaves `search-results`, along with that
--- mode's keys and session.
+-- Once results are saved to a file, the buffer is that file: it leaves
+-- `search-results`, along with that mode's keys and session.
 iota.hook.add("buffer-save", function(ev)
-  if not (ev and ev.buffer and ev.path) then return end
-  for _, name in ipairs(iota.mode.active(ev.buffer)) do
-    if name == "search-results" then return iota.mode.__redetect(ev) end
+  if ev and ev.buffer and ev.path then
+    iota.mode.__drop(ev.view, ev.buffer, "search-results")
   end
 end, { id = "project.buffer-save" })
 

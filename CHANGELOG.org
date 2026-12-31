@@ -34,6 +34,7 @@ The first tagged release. The 0.1.0 alpha was never tagged, so this section list
 - When another program changes an open file, a buffer without unsaved changes reloads and keeps its carets (=file.autoread=, on by default). A buffer with unsaved changes keeps them and tells you. You are also told when an open file is removed, and saving writes it again.
 - =reload= loads the file again in place, as one step you can undo, and asks before it discards unsaved changes. =reload!= does not ask.
 - File names with spaces work on the command line, as in =:w my file.txt=.
+- Saving a buffer under a new name gives it that name's highlighting, indentation and language server.
 
 ** Workspaces and sessions
 - A workspace is a project root. iota finds it by walking up from the directory you start in to one that holds =.git=, =.hg=, =.jj= or =.svn= (=workspace.markers=), so starting in =proj/src= searches all of =proj=. A file joins the workspace whose root contains it, and =set-workspace-option= changes a setting for one workspace.

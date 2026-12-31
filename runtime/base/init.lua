@@ -42,7 +42,6 @@ iota.command.define("save", function(ctx, path)
   if err then
     iota.status(err.message)
   else
-    iota.status(status)
     -- A real write completed. LSP's didSave and any user
     -- save hooks attach here (docs/lsp.org).
     iota.hook.run("buffer-save", {
@@ -50,6 +49,8 @@ iota.command.define("save", function(ctx, path)
       buffer = ctx.buffer,
       path = ctx.buffer:file_path(),
     })
+    -- After the hook, because a mode that the new name brings may set a status.
+    iota.status(status)
   end
 end, {
   desc = "Save the buffer, asking for a path if it has none",
