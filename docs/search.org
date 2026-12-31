@@ -218,7 +218,7 @@ end
 
 - The walk uses the =ignore= crate with its default filters: hidden files are skipped, and =.gitignore=, =.ignore= and git's exclude files are respected. =.gitignore= and the exclude files count only inside a git repository. Symbolic links are not followed.
 - A file that is open in a buffer is searched as the buffer has it, including unsaved changes. A buffer whose file does not exist on disk is not searched.
-- A file on disk is matched to a buffer by canonical path. When the workspace root is reached through a symbolic link the paths do not match, and open files are read from disk.
+- A file on disk is matched to a buffer by canonical path, so symbolic links in the root or in the buffer's path make no difference.
 - A file with a NUL byte in its first 64 KiB is taken to be binary and skipped.
 - Bytes that are not UTF-8 are read as U+FFFD.
 

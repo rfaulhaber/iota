@@ -2835,6 +2835,54 @@ pub(crate) mod tests {
         assert!(text.contains("b.txt:1:9: another cat"), "got: {text}");
     }
 
+    /// `workspace-open` a project by `root_name`, type unsaved text into one
+    /// of its files and search for it. Returns the results buffer's text.
+    #[cfg(unix)]
+    async fn search_for_typed_text(root_name: &str) -> String {
+        let (rt, mut d, mut r, v) = setup_cua();
+        crate::project_search::install(rt.lua(), Arc::new(Scheduler::new(Handle::current())));
+        let dir = tempfile::tempdir().unwrap();
+        let base = fixture_root(&dir);
+        fs_err::create_dir_all(base.join("real/.git")).unwrap();
+        fs_err::os::unix::fs::symlink(
+            base.join("real").as_std_path(),
+            base.join("link").as_std_path(),
+        )
+        .unwrap();
+        let root = base.join(root_name);
+        cmd(&mut r, &rt, &mut d, v, "workspace-open", &[root.as_str()]);
+        let (_c, scratch, _w) = last_layout(&rt);
+        let file = root.join("a.txt");
+        // The untouched scratch loads the file in place, so the view stands.
+        edit(&mut r, &rt, &mut d, scratch, file.as_str(), "stale\n").await;
+        let on_a = scratch;
+        // Type `needle` in the buffer only.
+        for token in ["n", "e", "e", "d", "l", "e"] {
+            key(&mut r, &rt, &mut d, on_a, token);
+        }
+        assert_eq!(
+            view_text(&rt, on_a),
+            "needlestale\n",
+            "control: typed, unsaved"
+        );
+        cmd(&mut r, &rt, &mut d, on_a, "project-search", &["needle"]);
+        drive_io(&rt, &mut d).await;
+        rt.eval(
+            r#"for _, b in ipairs(iota.buffers()) do
+                 if iota.buffer.is_transient(b) then return b:text() end
+               end
+               return "(no results buffer)""#,
+        )
+        .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn project_search_reads_open_buffers_under_a_symlinked_root() {
+        let link = search_for_typed_text("link").await;
+        assert!(link.contains("a.txt:1:1: needlestale"), "{link}");
+    }
+
     /// A search whose results buffer becomes a file's before the walk is done
     /// stops there, whether through a save or a script binding the path: what
     /// it finds later does not go into the file's buffer.
