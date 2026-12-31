@@ -32,7 +32,7 @@ iota --gui --mode connect --mirror
 The first form runs the server and the window in one process. The second attaches to a running =iota --mode daemon=, and =--mirror= makes it share the daemon's view instead of opening its own.
 
 - =--font <family>= :: The font family. The default is the system's monospace font.
-- =--font-size <px>= :: The size in logical pixels. The default is 16.
+- =--font-size <px>= :: The size in logical pixels, from 4 to 256. The default is 16.
 - =--no-animate= :: Scrolling snaps and the caret never blinks, so the client repaints only for state changes and timeouts.
 - =--tab-width <n>= :: Cells per tab stop, 1 to 16, default 8. The terminal client takes it too.
 
@@ -131,7 +131,8 @@ While an animation runs, painting a frame requests the next one, and =Fifo= back
 |-----------------------+-----------------------------------------------------------|
 | =Success=             | Presents                                                  |
 | =Suboptimal=          | Presents, since the frame is usable                       |
-| =Timeout=, =Occluded= | Skips the frame and requests another                      |
+| =Timeout=             | Skips the frame and requests another                      |
+| =Occluded=            | Skips the frame; the window redraws when it is shown again |
 | =Outdated=, =Lost=    | Reconfigures the surface, then requests another frame     |
 | =Validation=          | Logs an error and skips, without requesting another frame |
 

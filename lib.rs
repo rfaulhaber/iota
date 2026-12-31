@@ -27,7 +27,7 @@ pub struct Args {
     #[arg(long, value_name = "FAMILY", requires = "gui")]
     pub font: Option<String>,
 
-    /// GUI font size in logical pixels
+    /// GUI font size in logical pixels, 4 to 256
     #[arg(long, value_name = "PX", requires = "gui")]
     pub font_size: Option<f32>,
 
