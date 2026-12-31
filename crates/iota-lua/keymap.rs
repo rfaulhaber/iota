@@ -15427,6 +15427,183 @@ pub(crate) mod tests {
         );
     }
 
+    /// Project roots `a` (the default workspace) and `b`, each holding a
+    /// `shared.txt` that names its own root. Returns `b`'s root and the
+    /// view of the window showing workspace `b`.
+    fn two_workspaces(
+        rt: &LuaRuntime,
+        d: &mut Dispatcher,
+        r: &mut InputRouter,
+        v: ViewId,
+        base: &camino::Utf8Path,
+    ) -> (camino::Utf8PathBuf, ViewId) {
+        let (a, b) = (base.join("a"), base.join("b"));
+        for (root, text) in [(&a, "needle in A"), (&b, "needle in B")] {
+            fs_err::create_dir_all(root.join(".git")).unwrap();
+            fs_err::write(root.join("shared.txt"), text).unwrap();
+        }
+        install_project_search(rt, v, &a);
+        cmd(r, rt, d, v, "workspace-open", &[b.as_str()]);
+        let (_, w, _) = last_layout(rt);
+        set_state(rt, w, "normal");
+        (b, w)
+    }
+
+    #[tokio::test]
+    async fn project_search_from_list_commands_searches_the_acting_workspace() {
+        for via_list in [false, true] {
+            let (rt, mut d, mut r, v) = setup();
+            let dir = tempfile::tempdir().unwrap();
+            let base = fixture_root(&dir);
+            let (_b, w) = two_workspaces(&rt, &mut d, &mut r, v, &base);
+            if via_list {
+                cmd(&mut r, &rt, &mut d, w, "list-commands", &["project-search"]);
+                let (results, _, text) = results_window(&rt);
+                assert!(text.starts_with("project-search <pattern>"), "{text}");
+                key(&mut r, &rt, &mut d, results, "<cr>");
+            } else {
+                cmd(&mut r, &rt, &mut d, w, "project-search", &[]);
+            }
+            type_line(&mut r, &rt, &mut d, w, "needle");
+            drive_io(&rt, &mut d).await;
+            let (_, _, text) = results_window(&rt);
+            assert!(text.contains("needle in B"), "via_list={via_list}: {text}");
+        }
+    }
+
+    /// Run the `list-commands` row of `name` from the window `w`.
+    fn run_row(
+        rt: &LuaRuntime,
+        d: &mut Dispatcher,
+        r: &mut InputRouter,
+        w: ViewId,
+        name: &str,
+    ) -> mlua::Result<()> {
+        cmd(r, rt, d, w, "list-commands", &[name]);
+        let (results, _, text) = results_window(rt);
+        assert!(text.starts_with(name), "{text}");
+        r.feed_key(rt.lua(), d, TEST_CLIENT, results, "<cr>", None)
+            .map(|_| ())
+    }
+
+    #[tokio::test]
+    async fn describe_workspace_from_list_commands_describes_the_acting_one() {
+        let (rt, mut d, mut r, v) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let (_b, w) = two_workspaces(&rt, &mut d, &mut r, v, &fixture_root(&dir));
+        cmd(&mut r, &rt, &mut d, w, "describe-workspace", &[]);
+        assert!(
+            statuses(&rt).iter().any(|s| s.starts_with("b: ")),
+            "control"
+        );
+        let outcome = run_row(&rt, &mut d, &mut r, w, "describe-workspace");
+        assert!(outcome.is_ok(), "{outcome:?}");
+    }
+
+    #[tokio::test]
+    async fn workspace_close_from_list_commands_closes_the_acting_one() {
+        let (rt, mut d, mut r, v) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let (_b, w) = two_workspaces(&rt, &mut d, &mut r, v, &fixture_root(&dir));
+        let outcome = run_row(&rt, &mut d, &mut r, w, "workspace-close");
+        assert!(outcome.is_ok(), "{outcome:?}");
+    }
+
+    #[tokio::test]
+    async fn set_workspace_option_from_list_commands_sets_the_acting_workspace() {
+        let (rt, mut d, mut r, v) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let (_b, w) = two_workspaces(&rt, &mut d, &mut r, v, &fixture_root(&dir));
+        let _ = ui_effects(&rt);
+        run_row(&rt, &mut d, &mut r, w, "set-workspace-option").unwrap();
+        type_line(&mut r, &rt, &mut d, w, "indent_width");
+        type_line(&mut r, &rt, &mut d, w, "7");
+        let seen = messages(&rt);
+        assert!(
+            seen.iter().any(|m| m == "indent_width = 7 (workspace b)"),
+            "{seen:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_save_from_list_commands_saves_the_acting_workspace() {
+        let (rt, mut d, mut r, v) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let base = fixture_root(&dir);
+        rt.lua()
+            .globals()
+            .set("STATE", base.join("state").as_str())
+            .unwrap();
+        rt.exec("iota.paths.state = STATE").unwrap();
+        let (_b, w) = two_workspaces(&rt, &mut d, &mut r, v, &base);
+        let _ = ui_effects(&rt);
+        run_row(&rt, &mut d, &mut r, w, "session-save").unwrap();
+        drive_io(&rt, &mut d).await;
+        let seen = messages(&rt);
+        assert!(
+            seen.iter()
+                .any(|m| m.starts_with("saved ") && m.contains("sessions/b-")),
+            "{seen:?}"
+        );
+    }
+
+    /// The results window is reused across workspaces and its buffer stays
+    /// in the workspace it was first opened from, which is the root `<cr>`
+    /// resolves the relative path against.
+    #[tokio::test]
+    async fn a_reused_results_window_jumps_into_the_workspace_searched() {
+        let (rt, mut d, mut r, v) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let base = fixture_root(&dir);
+        let (a, b) = (base.join("a"), base.join("b"));
+        for (root, text) in [(&a, "needle in A"), (&b, "needle in B")] {
+            fs_err::create_dir_all(root.join(".git")).unwrap();
+            fs_err::write(root.join("shared.txt"), text).unwrap();
+        }
+        install_project_search(&rt, v, &a);
+        cmd(&mut r, &rt, &mut d, v, "project-search", &["needle"]);
+        drive_io(&rt, &mut d).await;
+        let (results, _, text) = results_window(&rt);
+        assert!(text.contains("needle in A"), "{text}");
+
+        // Back to the file window, as a user would.
+        press(&mut r, &rt, &mut d, results, &["C-w", "w"]);
+        let (_, back, _) = last_layout(&rt);
+        assert_eq!(back, v, "control: the origin window has focus");
+        cmd(&mut r, &rt, &mut d, v, "workspace-open", &[b.as_str()]);
+        let (_, w, _) = last_layout(&rt);
+        set_state(&rt, w, "normal");
+        cmd(&mut r, &rt, &mut d, w, "project-search", &["needle"]);
+        drive_io(&rt, &mut d).await;
+        let shown = view_text(&rt, results);
+        assert!(shown.contains("needle in B"), "control: {shown:?}");
+
+        let _ = ui_effects(&rt);
+        key(&mut r, &rt, &mut d, results, "<cr>");
+        drive_io(&rt, &mut d).await;
+        let (_, focused, _) = last_layout(&rt);
+        assert_eq!(view_text(&rt, focused), "needle in B");
+    }
+
+    /// The same stale workspace reached through `list-commands`: the rows
+    /// come from the default root and `<cr>` resolves them against the
+    /// root of the window the search was asked from.
+    #[tokio::test]
+    async fn a_search_from_list_commands_opens_the_file_its_row_shows() {
+        let (rt, mut d, mut r, v) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let (_b, w) = two_workspaces(&rt, &mut d, &mut r, v, &fixture_root(&dir));
+        run_row(&rt, &mut d, &mut r, w, "project-search").unwrap();
+        type_line(&mut r, &rt, &mut d, w, "needle");
+        drive_io(&rt, &mut d).await;
+        let (results, _, row) = results_window(&rt);
+        key(&mut r, &rt, &mut d, results, "<cr>");
+        drive_io(&rt, &mut d).await;
+        let (_, focused, _) = last_layout(&rt);
+        let opened = view_text(&rt, focused);
+        assert!(row.contains(&opened), "row {row:?} opened {opened:?}");
+    }
+
     #[tokio::test]
     async fn list_commands_enter_on_a_parameterised_row_reads_in_the_origin_view() {
         let (rt, mut d, mut r, v) = setup();
