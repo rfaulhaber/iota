@@ -6507,7 +6507,6 @@ mod tests {
         let mut stage = Stage::new(&[10, 40]);
         stage.send(1, execute_with("edit", &["/nonexistent/own.txt"]));
         stage.background_until(|stage| stage.conn(1).own_view.is_none());
-        stage.attach(1);
         assert_detach_stays(&mut stage);
     }
 
