@@ -388,6 +388,19 @@ fn router_state(lua: &Lua) -> mlua::Result<mlua::AppDataRefMut<'_, RouterState>>
         .ok_or_else(|| mlua::Error::external("router state not installed"))
 }
 
+/// The view whose pending sequence has the earliest deadline of those past at
+/// `now`, and the connection that armed it.
+fn next_due(lua: &Lua, now: Instant) -> mlua::Result<Option<(ViewId, u64)>> {
+    let router = router_state(lua)?;
+    let due = router
+        .pending
+        .iter()
+        .filter(|(_, p)| p.deadline.is_some_and(|d| d <= now))
+        .min_by_key(|(_, p)| p.deadline)
+        .map(|(&view, p)| (view, p.client));
+    Ok(due)
+}
+
 /// The panel producer which-key paints as (DP-7, DP-12).
 const WHICH_KEY: &str = "which-key";
 
@@ -1015,6 +1028,12 @@ impl InputRouter {
         })
     }
 
+    /// The connection [`Self::fire_next_due`] would fire for as of `now`, for a
+    /// caller that has to prepare what the binding sees.
+    pub fn next_due_client(&self, lua: &Lua, now: Instant) -> Option<u64> {
+        next_due(lua, now).ok().flatten().map(|(_, client)| client)
+    }
+
     /// Fire the single earliest-due pending sequence as of `now`, returning the
     /// connection that armed it. `None` when nothing is due. A binding that
     /// raises is reported to that connection here; `Err` is a sequence whose
@@ -1028,16 +1047,7 @@ impl InputRouter {
         dispatcher: &mut Dispatcher,
         now: Instant,
     ) -> mlua::Result<Option<u64>> {
-        let next = {
-            let router = router_state(lua)?;
-            router
-                .pending
-                .iter()
-                .filter(|(_, p)| p.deadline.is_some_and(|d| d <= now))
-                .min_by_key(|(_, p)| p.deadline)
-                .map(|(&view, p)| (view, p.client))
-        };
-        let Some((view, client)) = next else {
+        let Some((view, client)) = next_due(lua, now)? else {
             return Ok(None);
         };
         if let Err(err) = self.resolve_on_timeout(lua, dispatcher, view) {

@@ -15,9 +15,10 @@ use crate::width;
 /// visibly jump.
 const WHEEL_ROWS: i64 = 3;
 
-/// The rows a crossterm mouse event scrolls by as a turn of the wheel, down when
-/// positive, or `None` for every other kind — release/drag/move and horizontal wheel are all deferred (the
-/// horizontal scroll follows the caret, DP-16; a wheel for it is not bound).
+/// The rows a crossterm mouse event scrolls by as a turn of the wheel, down
+/// when positive, or `None` for every other kind — release/drag/move and
+/// horizontal wheel are all deferred (the horizontal scroll follows the caret,
+/// DP-16; a wheel for it is not bound).
 pub fn wheel_rows(kind: MouseEventKind) -> Option<i64> {
     match kind {
         MouseEventKind::ScrollUp => Some(-WHEEL_ROWS),

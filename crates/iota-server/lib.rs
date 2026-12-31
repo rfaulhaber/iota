@@ -649,9 +649,15 @@ impl ServeLoop {
                     runtime,
                     dispatcher,
                     input,
+                    sessions,
                     ..
                 } = &mut *self;
-                input.fire_next_due(runtime.lua(), dispatcher, Instant::now())
+                let now = Instant::now();
+                let typed = input.next_due_client(runtime.lua(), now);
+                if let Some(session) = typed.and_then(|client| sessions.get(&(client as ConnId))) {
+                    show_viewports(runtime, &session.conn);
+                }
+                input.fire_next_due(runtime.lua(), dispatcher, now)
             };
             let (owner, failed) = match fired {
                 Ok(Some(client)) => (Some(client as ConnId), false),
@@ -1480,9 +1486,10 @@ impl ServeLoop {
     /// same buffer whose version advanced (P4-10, it re-syncs with a snapshot
     /// since the acting delta drained the damage). A user's scroll of the acting
     /// session is handed on first, to hidden windows too. Only stale windows
-    /// render, so no unchanged sibling emits an empty delta. A send failure tears down that
-    /// session. `acting` is `None` for an owner-less wake segment (AL1-5):
-    /// nobody is skipped, and everything stays behind the staleness gate.
+    /// render, so no unchanged sibling emits an empty delta. A send failure
+    /// tears down that session. `acting` is `None` for an owner-less wake
+    /// segment (AL1-5): nobody is skipped, and everything stays behind the
+    /// staleness gate.
     fn broadcast_to_observers(&mut self, acting: Option<ConnId>, acting_core: Option<CoreViewId>) {
         let mut disconnected = Vec::new();
         {
@@ -2196,6 +2203,8 @@ fn handle_request(
             }
             let wire_view = conn.register_view(core_view);
             conn.focused = Some(wire_view);
+            // The client shows the mirror alone, whatever it was split into.
+            conn.layout = None;
             iota_lua::view::seed_windows(runtime.lua(), client, core_view);
             show_viewport(runtime, conn, wire_view, core_view);
             transport.send(FromServer::Response {
@@ -2286,7 +2295,8 @@ fn compute_cells(
 
 /// Reflow a split connection's cached fractions to the current cell size (G3-3):
 /// re-multiply and re-emit `LayoutUpdate`. Visibility does not change on a
-/// resize, so no diff runs. A never-split connection (`layout` is `None`) is handled by [`layout_notification`] instead.
+/// resize, so no diff runs. A never-split connection (`layout` is `None`) is
+/// handled by [`layout_notification`] instead.
 fn reflow(conn: &Connection, transport: &ServerTransport) -> Result<(), Disconnected> {
     let Some(layout) = conn.layout.clone() else {
         return Ok(());
@@ -2461,6 +2471,7 @@ fn handle_notification(
                     conn.forget_view(runtime, focused);
                 }
                 conn.focused = Some(own);
+                conn.layout = None;
             }
         }
         ClientNotification::Goodbye => return Ok(Flow::Quit),
@@ -2599,7 +2610,7 @@ fn jump_windows(
 /// Have `view:viewport()` answer for `conn`, the client whose input is about to
 /// run or has just moved or sized its windows (docs/display.org DV-16).
 fn show_viewports(runtime: &LuaRuntime, conn: &Connection) {
-    for (wire, core) in visible_views(conn).into_iter().chain(conn.focused_core()) {
+    for (wire, core) in visible_views(conn) {
         show_viewport(runtime, conn, wire, core);
     }
 }
@@ -6001,6 +6012,17 @@ mod tests {
                 self.look();
             }
         }
+
+        /// Type nothing until no chord is pending.
+        fn wait_out_the_chord(&mut self) {
+            while let Some(due) = self.serve.input.next_deadline(self.serve.runtime.lua()) {
+                if self.events.recv_deadline(due).is_err() {
+                    self.serve.fire_due_segments();
+                    self.serve.fire_which_key();
+                }
+            }
+            self.look();
+        }
     }
 
     #[test]
@@ -6117,6 +6139,58 @@ mod tests {
         assert_eq!(looked(&stage), [60, 10, 61]);
         stage.send(1, execute("look"));
         assert_eq!(looked(&stage), [61, 40, 62]);
+    }
+
+    /// A binding that waited out its chord moves by the window of the client
+    /// that typed it, whoever was heard from since.
+    #[test]
+    fn viewport_answers_for_the_client_whose_chord_timed_out() {
+        let mut stage = Stage::mirrors(&[10, 40]);
+        stage
+            .serve
+            .runtime
+            .exec(
+                r#"iota.state.define("chords", {
+                     fallback = function(_ctx) end,
+                     keymaps = { ["g"] = {
+                       run = function(ctx) HEIGHT = ctx.view:viewport().height end,
+                       ["g"] = { run = function() end },
+                     } },
+                   })
+                   iota.command.define("chords", function(ctx) ctx.view:set_state("chords") end)"#,
+            )
+            .unwrap();
+        stage.send(0, execute("chords"));
+        stage.send(0, char_key('g'));
+        stage.send(1, resize_to(38));
+        stage.wait_out_the_chord();
+        let globals = stage.serve.runtime.lua().globals();
+        assert_eq!(globals.get::<u64>("HEIGHT").unwrap(), 10);
+    }
+
+    /// Attaching puts one window in front of the client, whatever it was split
+    /// into, and so does going back to its own view.
+    #[test]
+    fn a_client_that_attaches_leaves_its_split_behind() {
+        let mut stage = Stage::new(&[10, 40]);
+        stage.send(1, execute("split"));
+        assert_eq!(stage.conn(1).rows_of(stage.focused(1)), 19);
+        stage.attach(1);
+        assert_eq!(stage.conn(1).rows_of(stage.focused(1)), 40);
+
+        stage.send(1, execute("split"));
+        stage.attach(1);
+        let mirror = stage.focused(1);
+        assert_eq!(stage.conn(1).rows_of(mirror), 40);
+        assert_eq!(visible_views(stage.conn(1)).len(), 1);
+
+        stage.send(1, execute("split"));
+        let detach = ClientNotification::DetachView { view: mirror };
+        stage.send(1, FromClient::Notification(detach));
+        let own = stage.focused(1);
+        assert_eq!(Some(own), stage.conn(1).own_view);
+        assert_eq!(stage.conn(1).rows_of(own), 40);
+        assert_eq!(visible_views(stage.conn(1))[0].0, own);
     }
 
     /// One wire view shown twice has one place, and what is in sight in the

@@ -3,7 +3,12 @@
 //! injected clocks — no `Instant::now()` here — so the §6 headless tests can
 //! feed viewport states and ticks and assert offsets, clamp, and settle.
 
+use std::collections::{BTreeMap, HashSet};
+use std::ops::RangeInclusive;
 use std::time::Duration;
+
+use iota_client::ViewState;
+use iota_protocol::{LineHint, StyledSpan, ViewSnapshot};
 
 /// Exponential-decay time constant for the scroll offset. ~150 ms to settle
 /// from a one-line scroll, ~370 ms from a full page — snappy for line moves,
@@ -26,11 +31,40 @@ pub(crate) const MAX_FRAME_DT: Duration = Duration::from_millis(50);
 /// scroll starts with the screen unmoved and slides it to rest.
 pub(crate) struct ScrollAnim {
     offset_px: f32,
+    /// Lines a snapshot left out while they still slide out of the window, by
+    /// logical index. [`ViewState::lines`] stays what the server sent, because
+    /// layout, clicks and readers go by it; these are for [`PaintedLines`].
+    kept: BTreeMap<u64, (Vec<StyledSpan>, Vec<LineHint>)>,
 }
 
 impl ScrollAnim {
     pub fn new() -> Self {
-        ScrollAnim { offset_px: 0.0 }
+        ScrollAnim {
+            offset_px: 0.0,
+            kept: BTreeMap::new(),
+        }
+    }
+
+    /// Take over the lines of `view` that `snapshot`, about to be applied to
+    /// it, leaves out and an animation can still show in a window of `rows`:
+    /// the offset is at most one window either way.
+    pub fn keep(&mut self, view: &ViewState, snapshot: &ViewSnapshot, rows: u64) {
+        let top = snapshot.place.top_line;
+        let last = top.saturating_add(rows.saturating_mul(2));
+        let near: RangeInclusive<u64> = top.saturating_sub(rows)..=last;
+        self.kept.retain(|line, _| near.contains(line));
+        let sent: HashSet<u64> = snapshot.lines.iter().map(|update| update.line).collect();
+        for (&line, spans) in view.lines.range(near) {
+            if !sent.contains(&line) {
+                let hints = view.line_hints.get(&line).cloned().unwrap_or_default();
+                self.kept.insert(line, (spans.clone(), hints));
+            }
+        }
+    }
+
+    /// Let go of the kept lines.
+    pub fn forget(&mut self) {
+        self.kept.clear();
     }
 
     /// The viewport moved by `delta` lines (positive = toward the end of the
@@ -62,6 +96,7 @@ impl ScrollAnim {
         self.offset_px *= (-dt.as_secs_f32() / TAU.as_secs_f32()).exp();
         if self.offset_px.abs() < SETTLE_PX {
             self.offset_px = 0.0;
+            self.forget();
         }
         self.offset_px != 0.0
     }
@@ -73,6 +108,35 @@ impl ScrollAnim {
 
     pub fn active(&self) -> bool {
         self.offset_px != 0.0
+    }
+}
+
+/// The lines a frame paints for a view: those it holds, and beside them the
+/// ones only its animation still shows.
+#[derive(Clone, Copy)]
+pub(crate) struct PaintedLines<'a> {
+    pub view: &'a ViewState,
+    pub anim: Option<&'a ScrollAnim>,
+}
+
+impl<'a> PaintedLines<'a> {
+    pub fn spans(self, line: u64) -> Option<&'a [StyledSpan]> {
+        let held = self.view.lines.get(&line);
+        held.or_else(|| self.kept(line).map(|(spans, _)| spans))
+            .map(Vec::as_slice)
+    }
+
+    pub fn hints(self, line: u64) -> &'a [LineHint] {
+        let hints = if self.view.lines.contains_key(&line) {
+            self.view.line_hints.get(&line)
+        } else {
+            self.kept(line).map(|(_, hints)| hints)
+        };
+        hints.map_or(&[], Vec::as_slice)
+    }
+
+    fn kept(self, line: u64) -> Option<&'a (Vec<StyledSpan>, Vec<LineHint>)> {
+        self.anim?.kept.get(&line)
     }
 }
 

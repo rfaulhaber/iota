@@ -739,9 +739,9 @@ pub(crate) struct PaintedPanel {
 }
 
 impl PaintedPanel {
-    /// Lay `panel` out in `win`: `anchor_x` maps the anchor's line and column to px from the text's left
-    /// edge, `shape` shapes one row. `None` when the anchor is off screen
-    /// or there is no room for a row.
+    /// Lay `panel` out in `win`: `anchor_x` maps the anchor's line and column
+    /// to px from the text's left edge, `shape` shapes one row. `None` when the
+    /// anchor is off screen or there is no room for a row.
     pub fn lay_out(
         panel: &Panel,
         win: &WinRect,
@@ -1000,11 +1000,11 @@ pub(crate) fn number_x(win: &WinRect, m: CellMetrics, width: f32) -> Option<f32>
     (x > win.x - 0.5).then_some(x)
 }
 
-/// The sign beside `line`, cut to its first grapheme cluster. A cluster that
+/// The sign beside a line with these `hints`, cut to its first grapheme cluster. A cluster that
 /// is not one cell wide leaves the cell blank, as in the TUI: half of it says
 /// nothing.
-pub(crate) fn sign_cell(view: &ViewState, line: u64) -> Option<StyledSpan> {
-    let sign = sign_of(view.line_hints.get(&line)?)?;
+pub(crate) fn sign_cell(hints: &[LineHint]) -> Option<StyledSpan> {
+    let sign = sign_of(hints)?;
     let first = sign.text.graphemes(true).next()?;
     (first.width() == 1).then(|| StyledSpan {
         text: first.to_owned(),
@@ -1652,7 +1652,6 @@ mod tests {
 
     #[test]
     fn a_sign_is_cut_to_its_first_cluster() {
-        let mut view = end_of(9, 12);
         for (text, shown) in [
             ("~>", Some("~")),
             ("e\u{301}x", Some("e\u{301}")),
@@ -1662,15 +1661,13 @@ mod tests {
             ("漢", None),
             ("\u{1f44d}\u{1f3fb}", None),
         ] {
-            view.line_hints
-                .insert(3, vec![LineHint::Sign(span(text, 1))]);
             assert_eq!(
-                sign_cell(&view, 3),
+                sign_cell(&[LineHint::Sign(span(text, 1))]),
                 shown.map(|text| span(text, 1)),
                 "{text:?}"
             );
         }
-        assert_eq!(sign_cell(&view, 4), None);
+        assert_eq!(sign_cell(&[]), None);
     }
 
     #[test]

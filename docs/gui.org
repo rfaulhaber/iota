@@ -341,7 +341,11 @@ background for the few frames it is passing through. Content quads
 and text bounds clip to the text region so sliding lines never bleed
 into the status bar. During a mirror's concurrent edit an off-viewport
 cached line can be transiently stale mid-animation; accepted (sub-200
-ms exposure, corrected by the next delta touching it).
+ms exposure, corrected by the next delta touching it). /Superseded
+2026-12-31: a snapshot replaces the view's lines, so it takes the ones
+sliding out with it. The view's =ScrollAnim= keeps those, up to a window
+either side, and only paint reads them. They go with the next version of
+the text and when the animation ends./
 
 *Caret blink* (GU-11) is deadline-driven, not frame-driven: a
 blinking caret costs two repaints per second, not a frame stream. The

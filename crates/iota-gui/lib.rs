@@ -49,7 +49,7 @@ use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{Window, WindowId};
 
-use anim::ScrollAnim;
+use anim::{PaintedLines, ScrollAnim};
 use gfx::Gfx;
 use paint::LineCache;
 use prompt::{PromptOutcome, PromptOverlay};
@@ -446,6 +446,94 @@ fn lay_out(
     Ok(())
 }
 
+/// A window as it was before a message, to tell what the message did to it.
+struct WindowBefore {
+    top_line: u64,
+    version: u64,
+    /// The view's window height, the larger one's when two show it: how far an
+    /// animation reaches.
+    rows: u64,
+}
+
+/// The windows of `wins` ahead of `message`, by view. The lines a snapshot drops
+/// go to the animation of their view, which may start with this message.
+fn windows_before(
+    client: &Client,
+    anims: &mut HashMap<ViewId, ScrollAnim>,
+    wins: &[paint::WinRect],
+    line_h: f32,
+    message: &FromServer,
+) -> HashMap<ViewId, WindowBefore> {
+    let mut before: HashMap<ViewId, WindowBefore> = HashMap::new();
+    for win in wins {
+        if let Some(view) = client.view(win.view) {
+            let rows = (win.text_h / line_h) as u64;
+            let entry = before.entry(win.view).or_insert(WindowBefore {
+                top_line: win.top_line,
+                version: view.version,
+                rows: 0,
+            });
+            entry.rows = entry.rows.max(rows);
+        }
+    }
+    if let FromServer::Notification(ServerNotification::ViewSnapshot(snapshot)) = message
+        && let Some(view) = client.view(snapshot.view)
+        && let Some(window) = before.get(&snapshot.view)
+        && window.version == snapshot.version
+    {
+        anims
+            .entry(snapshot.view)
+            .or_insert_with(ScrollAnim::new)
+            .keep(view, snapshot, window.rows);
+    }
+    before
+}
+
+/// Set every window that moved since `before` sliding. Lines kept from another
+/// version of the text may be numbered otherwise, and at rest none are needed.
+fn slide_windows(
+    client: &Client,
+    anims: &mut HashMap<ViewId, ScrollAnim>,
+    before: &HashMap<ViewId, WindowBefore>,
+    line_h: f32,
+) {
+    for (view_id, window) in before {
+        let top_line = client.top_line(*view_id);
+        if top_line != window.top_line {
+            let delta = (i128::from(top_line) - i128::from(window.top_line))
+                .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+            anims
+                .entry(*view_id)
+                .or_insert_with(ScrollAnim::new)
+                .scrolled(delta, line_h, window.rows);
+        }
+        let version = client.view(*view_id).map(|view| view.version);
+        if let Some(anim) = anims.get_mut(view_id)
+            && (!anim.active() || version != Some(window.version))
+        {
+            anim.forget();
+        }
+    }
+}
+
+/// The lines in sight in `win`, each with the y of its row. Mid-animation the
+/// range extends past the window's edges; a line nobody has is left out and
+/// paints as background.
+fn rows_in_sight(
+    win: &paint::WinRect,
+    lines: PaintedLines,
+    offset: f32,
+    line_h: f32,
+) -> Vec<(u64, f32)> {
+    paint::visible_range(offset, line_h, win.text_h)
+        .filter_map(|i| {
+            let line = win.top_line.checked_add_signed(i)?;
+            lines.spans(line)?;
+            Some((line, win.y + i as f32 * line_h + offset))
+        })
+        .collect()
+}
+
 /// The line and char column under pixel `(px, py)` of `win`, whose text is
 /// scrolled `left` px: `column_at` maps a line and a px from its start to a
 /// column. The gutter and a row past the buffer's cached end are column 0 (TUI
@@ -817,21 +905,14 @@ impl App<'_> {
         // window's `top_line` before applying, diff after — any
         // movement (delta scroll, snapshot re-sync, a mirror's scroll, in any
         // window) feeds that view's interpolator through this one
-        // observation point. Rows come from the view's window (the anim's
-        // snap threshold and clamp bound); a view in two windows takes the
-        // larger.
-        let mut before: HashMap<ViewId, (u64, u64)> = HashMap::new();
+        // observation point.
+        let mut before = HashMap::new();
         if self.options.animate
             && let Some(gfx) = self.gfx.as_ref()
         {
             let line_h = gfx.metrics.line_h;
-            for win in self.win_rects() {
-                if self.client.view(win.view).is_some() {
-                    let rows = (win.text_h / line_h) as u64;
-                    let entry = before.entry(win.view).or_insert((win.top_line, 0));
-                    entry.1 = entry.1.max(rows);
-                }
-            }
+            let wins = self.win_rects();
+            before = windows_before(self.client, &mut self.scroll_anims, &wins, line_h, &message);
         }
 
         if let Err(err) = self.client.apply_message(message) {
@@ -852,18 +933,7 @@ impl App<'_> {
         {
             let line_h = gfx.metrics.line_h;
             let was_active = self.scroll_anims.values().any(ScrollAnim::active);
-            for (view_id, (top0, rows)) in &before {
-                let top_line = self.client.top_line(*view_id);
-                if top_line != *top0 {
-                    let delta = (i128::from(top_line) - i128::from(*top0))
-                        .clamp(i128::from(i64::MIN), i128::from(i64::MAX))
-                        as i64;
-                    self.scroll_anims
-                        .entry(*view_id)
-                        .or_insert_with(ScrollAnim::new)
-                        .scrolled(delta, line_h, *rows);
-                }
-            }
+            slide_windows(self.client, &mut self.scroll_anims, &before, line_h);
             // Views that left the layout (window closed, view replaced) drop
             // their interpolator — and a view *new* to the layout starts at
             // rest (no before entry), so fresh splits never slide in stale.
@@ -1042,28 +1112,29 @@ impl App<'_> {
             .collect();
 
         // Pass 1: shape everything this frame needs (mutates the caches).
-        // Mid-animation a window's row range extends past its edges; lines
-        // that scrolled out a frame ago are still in the sparse cache, and a
-        // genuinely absent line paints as background while passing through.
+        let anims = &self.scroll_anims;
+        let painted_lines = |view_id: ViewId| {
+            client.view(view_id).map(|view| PaintedLines {
+                view,
+                anim: anims.get(&view_id),
+            })
+        };
         let mut visible: Vec<Vec<(u64, f32)>> = Vec::with_capacity(wins.len());
         for (win, offset) in wins.iter().zip(&offsets) {
-            let mut win_visible: Vec<(u64, f32)> = Vec::new();
-            if let Some(view) = client.view(win.view) {
-                for i in paint::visible_range(*offset, m.line_h, win.text_h) {
-                    let Some(line) = win.top_line.checked_add_signed(i) else {
-                        continue;
-                    };
-                    if let Some(spans) = view.lines.get(&line) {
-                        ensure_shaped(cache, gfx, client, win.view, line, spans);
-                        if win.gutter_w > 0.0 {
-                            if has_line_numbers(view) {
-                                ensure_number(numbers, gfx, win.view, line);
-                            }
-                            if let Some(sign) = paint::sign_cell(view, line) {
-                                ensure_shaped(signs, gfx, client, win.view, line, &[sign]);
-                            }
-                        }
-                        win_visible.push((line, win.y + i as f32 * m.line_h + offset));
+            let Some(lines) = painted_lines(win.view) else {
+                visible.push(Vec::new());
+                continue;
+            };
+            let win_visible = rows_in_sight(win, lines, *offset, m.line_h);
+            for &(line, _) in &win_visible {
+                let spans = lines.spans(line).unwrap_or_default();
+                ensure_shaped(cache, gfx, client, win.view, line, spans);
+                if win.gutter_w > 0.0 {
+                    if has_line_numbers(lines.view) {
+                        ensure_number(numbers, gfx, win.view, line);
+                    }
+                    if let Some(sign) = paint::sign_cell(lines.hints(line)) {
+                        ensure_shaped(signs, gfx, client, win.view, line, &[sign]);
                     }
                 }
             }
@@ -1349,19 +1420,17 @@ impl App<'_> {
         let mut caret_overlays: Vec<(f32, f32, glyphon::Buffer, glyphon::TextBounds)> = Vec::new();
 
         for (wi, win) in wins.iter().enumerate() {
-            let Some(view) = client.view(win.view) else {
+            let Some(lines) = painted_lines(win.view) else {
                 continue;
             };
+            let view = lines.view;
             let offset = offsets[wi];
             // Where the line's column 0 sits: the gutter's edge less the
             // scroll. Quads clip to the text's rect below; glyphs to their
             // text bounds.
             let origin_x = win.origin_x(lefts[wi]);
             let text_bottom = win.y + win.text_h;
-            let hinted = visible[wi].iter().map(|(line, y)| {
-                let hints = view.line_hints.get(line).map_or(&[][..], Vec::as_slice);
-                (*y, hints)
-            });
+            let hinted = visible[wi].iter().map(|(line, y)| (*y, lines.hints(*line)));
             under.extend(paint::fill_quads(
                 win,
                 hinted,
@@ -1390,7 +1459,7 @@ impl App<'_> {
                     );
                     continue;
                 }
-                let Some(spans) = view.lines.get(line) else {
+                let Some(spans) = lines.spans(*line) else {
                     continue;
                 };
                 let Some(buffer) = cache.get(win.view, *line, spans) else {
@@ -1511,7 +1580,7 @@ impl App<'_> {
             let mut g_over: Vec<gfx::Quad> = Vec::new();
             if win.gutter_w > 0.0 {
                 for (line, y) in &visible[wi] {
-                    if let Some(sign) = paint::sign_cell(view, *line) {
+                    if let Some(sign) = paint::sign_cell(lines.hints(*line)) {
                         let style = client.style(sign.style);
                         paint::sign_quads(win, *y, m, &style, &mut g_under, &mut g_over);
                     }
@@ -1620,7 +1689,7 @@ impl App<'_> {
         // or a status row, and a line longer than a vertical split trims at
         // the split boundary; chrome itself clips at the window edge.
         for (wi, win) in wins.iter().enumerate() {
-            let Some(view) = client.view(win.view) else {
+            let Some(lines) = painted_lines(win.view) else {
                 continue;
             };
             let origin_x = win.origin_x(lefts[wi]);
@@ -1646,7 +1715,7 @@ impl App<'_> {
                         custom_glyphs: &[],
                     });
                 }
-                let sign = paint::sign_cell(view, *line);
+                let sign = paint::sign_cell(lines.hints(*line));
                 if let Some(sign) = sign.and_then(|sign| signs.get(win.view, *line, &[sign])) {
                     text_areas.push(glyphon::TextArea {
                         buffer: sign,
@@ -1666,8 +1735,8 @@ impl App<'_> {
                 {
                     Some(&shaped.buffer)
                 } else {
-                    view.lines
-                        .get(line)
+                    lines
+                        .spans(*line)
                         .and_then(|s| cache.get(win.view, *line, s))
                 };
                 let Some(buffer) = buffer else {
@@ -2362,6 +2431,177 @@ mod tests {
             .apply_message(FromServer::Notification(answer))
             .unwrap();
         assert_eq!(at_top(&client), (4, 4, false));
+    }
+
+    /// The gallery's view on a long text, every line filled, as the messages of
+    /// a server scroll it.
+    struct Slide {
+        client: Client,
+        _server: ServerTransport,
+        anims: HashMap<ViewId, ScrollAnim>,
+    }
+
+    impl Slide {
+        /// At rest on line 40, twelve lines high.
+        fn new() -> Self {
+            let (client, server) = gallery_client();
+            let mut slide = Slide {
+                client,
+                _server: server,
+                anims: HashMap::new(),
+            };
+            slide.show(5, 40);
+            slide.anims.clear();
+            slide
+        }
+
+        /// A snapshot of `version` from line `top` on, applied as the window
+        /// applies one.
+        fn show(&mut self, version: u64, top: u64) {
+            let line = |line: u64| iota_protocol::LineUpdate {
+                line,
+                spans: vec![StyledSpan {
+                    text: format!("line {line} of {version}"),
+                    style: StyleId(0),
+                }],
+                hints: vec![iota_protocol::LineHint::Fill(StyleId(1))],
+            };
+            let snapshot = iota_protocol::ViewSnapshot {
+                view: gallery::VIEW,
+                version,
+                place: iota_protocol::Place {
+                    top_line: top,
+                    ..self.client.view(gallery::VIEW).unwrap().place
+                },
+                lines: (top..top + 12).map(line).collect(),
+                cursors: Vec::new(),
+            };
+            let message = FromServer::Notification(ServerNotification::ViewSnapshot(snapshot));
+            let wins = [gallery_win(&self.client)];
+            let (client, anims) = (&mut self.client, &mut self.anims);
+            let before = windows_before(client, anims, &wins, M.line_h, &message);
+            client.apply_message(message).unwrap();
+            slide_windows(client, anims, &before, M.line_h);
+        }
+
+        fn lines(&self) -> PaintedLines<'_> {
+            PaintedLines {
+                view: self.client.view(gallery::VIEW).unwrap(),
+                anim: self.anims.get(&gallery::VIEW),
+            }
+        }
+
+        /// The rows of the next frame.
+        fn rows(&self) -> Vec<(u64, f32)> {
+            let win = gallery_win(&self.client);
+            let offset = self.lines().anim.map_or(0.0, ScrollAnim::offset);
+            rows_in_sight(&win, self.lines(), offset, M.line_h)
+        }
+
+        /// The lines of the next frame, which has no blank row.
+        fn painted(&self) -> std::ops::RangeInclusive<u64> {
+            let rows = self.rows();
+            let (first, last) = (rows[0], rows[rows.len() - 1]);
+            assert!(first.1 <= 0.0 && last.1 + M.line_h >= 240.0, "{rows:?}");
+            for pair in rows.windows(2) {
+                assert_eq!(pair[1].0, pair[0].0 + 1, "{rows:?}");
+            }
+            for &(line, _) in &rows {
+                assert!(!self.lines().hints(line).is_empty());
+            }
+            first.0..=last.0
+        }
+
+        fn tick(&mut self, ms: u64) {
+            for anim in self.anims.values_mut() {
+                anim.tick(Duration::from_millis(ms));
+            }
+        }
+    }
+
+    #[test]
+    fn a_window_that_is_scrolled_faster_than_it_slides_has_no_blank_row() {
+        for step in [3_i64, -3] {
+            let mut slide = Slide::new();
+            for turn in 1..=4 {
+                slide.show(5, 40_u64.saturating_add_signed(turn * step));
+            }
+            assert_eq!(slide.painted(), 40..=51, "still where it was");
+            // Four more on the way: the lines of the first are out of reach.
+            slide.tick(20);
+            for turn in 5..=8 {
+                slide.show(5, 40_u64.saturating_add_signed(turn * step));
+                slide.painted();
+                slide.tick(5);
+            }
+            slide.painted();
+            slide.tick(5_000);
+            let top = 40_u64.saturating_add_signed(8 * step);
+            assert_eq!(slide.painted(), top..=top + 11);
+        }
+    }
+
+    #[test]
+    fn lines_that_slide_out_are_only_painted() {
+        let mut slide = Slide::new();
+        slide.show(5, 46);
+        assert_eq!(slide.painted(), 40..=51);
+        let view = slide.client.view(gallery::VIEW).unwrap();
+        assert_eq!(view.line_text(40), "");
+        assert!(view.lines.keys().copied().eq(46..58));
+        assert_eq!(view.line_hints.len(), 12);
+        let count = iota_client::layout::unwrapped_rows(view, 12);
+        assert!((30..70).all(|line| count(line) == Some(1)));
+        let win = gallery_win(&slide.client);
+        let click = text_cell(&win, view, 0.0, (0.0, 0.0), M.line_h, |_, _, _| 0);
+        assert_eq!(click, Some((46, 0)));
+    }
+
+    /// An edit may number the lines otherwise, and a window at rest or one that
+    /// jumped shows none.
+    #[test]
+    fn kept_lines_go_with_their_text_and_their_animation() {
+        let lacks = |slide: &Slide| (34..46).all(|line| slide.lines().spans(line).is_none());
+        let mut slide = Slide::new();
+        slide.show(5, 46);
+        assert!(!lacks(&slide));
+        slide.show(6, 46);
+        assert!(slide.anims[&gallery::VIEW].active());
+        assert!(lacks(&slide), "an edit");
+
+        let mut slide = Slide::new();
+        slide.show(5, 46);
+        slide.tick(5_000);
+        assert!(lacks(&slide), "settled");
+
+        slide.show(5, 100);
+        assert!((40..100).all(|line| slide.lines().spans(line).is_none()));
+    }
+
+    /// The shaped lines the cache holds for sliding rows survive its trimming.
+    #[test]
+    fn a_kept_line_is_shaped_once() {
+        let mut slide = Slide::new();
+        let mut cache = LineCache::new();
+        for line in 1_000..2_000 {
+            cache.insert(gallery::VIEW, line, Vec::new(), ());
+        }
+        for turn in 1..=4 {
+            slide.show(5, 40 + turn * 3);
+        }
+        let mut shaped = 0;
+        for _ in 0..5 {
+            for (line, _) in slide.rows() {
+                let spans = slide.lines().spans(line).unwrap();
+                if cache.get(gallery::VIEW, line, spans).is_none() {
+                    cache.insert(gallery::VIEW, line, spans.to_vec(), ());
+                    shaped += 1;
+                }
+            }
+            cache.evict_distant(&[(gallery::VIEW, 52)], 12);
+            assert!(cache.get(gallery::VIEW, 1_000, &[]).is_none());
+        }
+        assert_eq!(shaped, 12);
     }
 
     #[test]

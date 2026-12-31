@@ -308,10 +308,11 @@ pub fn draw_view(
 }
 
 /// Paint one window's text area — the part `draw_view` and `draw_window`
-/// share, from line `top_line` on: settle the view's horizontal scroll on the primary caret (DP-16),
-/// then the text from that scroll, the panel over it, and return the caret's
-/// screen position. The scroll settles before anything paints so the text,
-/// the panel anchor and the caret all read the one value this frame.
+/// share, from line `top_line` on: settle the view's horizontal scroll on the
+/// primary caret (DP-16), then the text from that scroll, the panel over it,
+/// and return the caret's screen position. The scroll settles before anything
+/// paints so the text, the panel anchor and the caret all read the one value
+/// this frame.
 #[allow(clippy::too_many_arguments)]
 fn paint_text_area(
     frame: &mut Frame,
