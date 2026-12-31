@@ -79,6 +79,17 @@ pub fn printable(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// `text` on one line, for a place that has only one: [`printable`], with a
+/// blank for every line break and tab.
+pub fn printable_line(text: &str) -> Cow<'_, str> {
+    let lays_out = |c: char| matches!(c, '\n' | '\t' | '\u{2028}' | '\u{2029}');
+    if !text.contains(lays_out) {
+        return printable(text);
+    }
+    let joined = text.replace("\r\n", "\n").replace(lays_out, " ");
+    Cow::Owned(printable(&joined).into_owned())
+}
+
 /// The client's read model of one view, rebuilt from server render messages.
 #[derive(Debug, Clone, Default)]
 pub struct ViewState {
@@ -793,6 +804,16 @@ mod tests {
             assert_eq!(out.chars().any(char::is_control), passes, "{c:?}");
         }
         assert!(matches!(printable("日本 text\t\n"), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn printable_line_is_one_line_of_what_printable_leaves() {
+        assert_eq!(
+            printable_line("one\r\ntwo\n\tthree\u{1b}\r"),
+            "one two  three^[^M"
+        );
+        assert_eq!(printable_line("a\u{2028}b\u{2029}c\u{85}"), "a b c<85>");
+        assert!(matches!(printable_line("日本 text"), Cow::Borrowed(_)));
     }
 
     #[test]

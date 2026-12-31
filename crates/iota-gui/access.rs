@@ -61,7 +61,7 @@ fn option_id(win: u64, row: usize) -> NodeId {
 pub(crate) struct AccessWin {
     /// Layout window id, or [`FALLBACK_WIN`] pre-layout.
     pub key: u64,
-    /// The GC-4 basename policy at its third display site.
+    /// The window's label, the one its status row shows in a split.
     pub label: String,
     /// Text rect in physical px: x, y, w, text height (status row excluded).
     pub rect: (f32, f32, f32, f32),

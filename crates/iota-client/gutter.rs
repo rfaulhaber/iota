@@ -1,22 +1,46 @@
-//! The gutter beside a window's text, and what a line's hints draw in it and
-//! beneath the text (docs/display.org DV-5, DV-6). Decided once, in cells, so
-//! every client leaves the same room and draws the same hint of several.
+//! What is around a window's text: the gutter beside it, what a line's hints
+//! draw there and beneath the text, and the window's label (docs/display.org
+//! DV-5 to DV-7, DV-10). Decided once, in cells, so every client leaves the
+//! same room, draws the same hint of several and calls a window the same.
 
-use iota_protocol::{LineHint, StyleId, StyledSpan};
+use std::borrow::Cow;
 
-use crate::ViewState;
+use iota_protocol::{LineHint, StyleId, StyledSpan, ViewHint};
+
+use crate::{ViewState, printable_line};
 
 /// The gutter's width in a window of `rows` rows from line `first_line`, each
 /// `width` cells: the line numbers, right-aligned, and one last cell for signs.
-/// At least 4 cells (vim's `numberwidth=4` look), more only when a line in the
-/// window has a number that needs them, and none in a window that would be left
-/// without a cell of text.
+/// With numbers at least 4 cells (vim's `numberwidth=4` look), more only when a
+/// line in the window has a number that needs them; without, the signs' cell
+/// alone. None in a window that would be left without a cell of text.
 pub fn gutter_cells(view: &ViewState, first_line: u64, rows: u16, width: u16) -> u16 {
-    let end = first_line.saturating_add(u64::from(rows));
-    let last_present = view.lines.range(first_line..end).next_back();
-    let digits = last_present.map_or(1, |(&line, _)| digit_count(line + 1));
-    let gutter = (digits + 1).max(4);
+    let gutter = if has_line_numbers(view) {
+        let end = first_line.saturating_add(u64::from(rows));
+        let last_present = view.lines.range(first_line..end).next_back();
+        let digits = last_present.map_or(1, |(&line, _)| digit_count(line + 1));
+        (digits + 1).max(4)
+    } else {
+        1
+    };
     if width > gutter { gutter } else { 0 }
+}
+
+/// Whether the gutter shows line numbers.
+pub fn has_line_numbers(view: &ViewState) -> bool {
+    !view.hints.contains(&ViewHint::NoLineNumbers)
+}
+
+/// What to call a window that shows `view`: the name its content was given,
+/// else the last component of its path, else `[scratch]`. On one line and with
+/// no control character, whatever named it.
+pub fn view_label(view: &ViewState) -> Cow<'_, str> {
+    let file_name = || {
+        let path = view.path.as_deref()?;
+        path.rsplit('/').next().filter(|name| !name.is_empty())
+    };
+    let label = view.name.as_deref().or_else(file_name);
+    printable_line(label.unwrap_or("[scratch]"))
 }
 
 /// The number of decimal digits in `n` (`n >= 1`: line numbers are 1-based).
@@ -78,6 +102,38 @@ mod tests {
             assert_eq!(gutter_cells(&view(0..1), 0, 24, width), 0, "{width}");
         }
         assert_eq!(gutter_cells(&view(0..1000), 990, 24, 5), 0);
+    }
+
+    #[test]
+    fn without_line_numbers_only_the_signs_cell_is_left() {
+        let mut view = view(0..10_000);
+        view.hints = vec![ViewHint::NoLineNumbers];
+        assert_eq!(gutter_cells(&view, 9_990, 24, 80), 1);
+        assert_eq!(gutter_cells(&view, 9_990, 24, 2), 1);
+        assert_eq!(gutter_cells(&view, 9_990, 24, 1), 0);
+        assert_eq!(gutter_cells(&view, 9_990, 24, 0), 0);
+    }
+
+    #[test]
+    fn a_window_is_labeled_by_its_name_then_its_path() {
+        let label = |name: Option<&str>, path: Option<&str>| {
+            let view = ViewState {
+                name: name.map(str::to_owned),
+                path: path.map(str::to_owned),
+                ..ViewState::default()
+            };
+            view_label(&view).into_owned()
+        };
+        assert_eq!(label(None, Some("/tmp/example.txt")), "example.txt");
+        assert_eq!(label(None, Some("relative/name.lua")), "name.lua");
+        assert_eq!(label(None, Some("no_slashes.rs")), "no_slashes.rs");
+        assert_eq!(label(None, Some("trailing/")), "[scratch]");
+        assert_eq!(label(None, None), "[scratch]");
+        // A name is not a path: all of it shows.
+        assert_eq!(label(Some("git: iota"), Some("/tmp/a.txt")), "git: iota");
+        assert_eq!(label(Some("log: src/lib.rs"), None), "log: src/lib.rs");
+        assert_eq!(label(Some("a\nb\u{1b}"), None), "a b^[");
+        assert_eq!(label(None, Some("/tmp/a\nb\u{1b}")), "a b^[");
     }
 
     #[test]

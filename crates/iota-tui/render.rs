@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 
-use iota_client::gutter::{fill_of, gutter_cells, sign_of};
+use iota_client::gutter::{fill_of, gutter_cells, has_line_numbers, sign_of, view_label};
 use iota_client::panel::{PanelSpot, place_panel};
 use iota_client::{Client, ViewState};
 use iota_protocol::{
@@ -259,26 +259,13 @@ fn draw_window(
         if focused {
             status_style = status_style.add_modifier(Modifier::REVERSED);
         }
-        let label = window_status_label(view.path.as_deref());
         frame.render_widget(
-            chrome(&label, display.tab_width()).style(status_style),
+            chrome(&view_label(view), display.tab_width()).style(status_style),
             status_area,
         );
     }
 
     caret
-}
-
-/// The label painted on a window's status row (G3-6): the buffer's basename —
-/// its final `/`-separated path component (G5-3) — or `[scratch]` when the
-/// view has no path. `path` is the view's cached [`ViewState::path`], a read
-/// model over `ServerNotification::ViewInfo`; how to display buffer identity
-/// is client policy (a GUI could show the full path in a title bar instead).
-fn window_status_label(path: Option<&str>) -> String {
-    let basename = path
-        .and_then(|p| p.rsplit('/').next())
-        .filter(|name| !name.is_empty());
-    basename.unwrap_or("[scratch]").to_owned()
 }
 
 /// A status line, message or window label as a widget, on the one row it has:
@@ -358,7 +345,8 @@ pub(crate) fn gutter_in(view: &ViewState, text_area: Rect) -> u16 {
 /// cache is past the buffer's end — the server's snapshot sends a `LineUpdate`
 /// for every existing line in the viewport, including empty ones, so within the
 /// rendered viewport an absent row can only mean past-EOF — and gets a dim
-/// `~` at the gutter's left edge instead, with no text after it. A window too
+/// `~` at the gutter's left edge instead, with no text after it. A view without
+/// line numbers has neither, only the signs' column. A window too
 /// narrow for the gutter plus one text cell drops the gutter entirely rather
 /// than squeezing text into nothing. Text paints from display column
 /// `left_col` to the window's right edge with tabs at stops of `tab_width`
@@ -385,7 +373,9 @@ fn render_text(
         fills.push(fill_color(hints, &style_of));
         let mut spans: Vec<Span> = Vec::new();
         if gutter > 0 {
-            spans.push(gutter_span(index, present.is_some(), gutter - 1));
+            if has_line_numbers(view) {
+                spans.push(gutter_span(index, present.is_some(), gutter - 1));
+            }
             spans.push(match sign_of(hints) {
                 Some(sign) => sign_span(sign, &style_of, tab_width),
                 None => Span::styled(" ", GUTTER),
@@ -1655,11 +1645,37 @@ mod tests {
     // ── Window status labels (G5-3) ─────────────────────────────────────
 
     #[test]
-    fn window_status_label_is_the_path_basename_or_scratch() {
-        assert_eq!(window_status_label(Some("/tmp/example.txt")), "example.txt");
-        assert_eq!(window_status_label(Some("relative/name.lua")), "name.lua");
-        assert_eq!(window_status_label(Some("no_slashes.rs")), "no_slashes.rs");
-        assert_eq!(window_status_label(None), "[scratch]");
+    fn a_window_of_a_split_is_labeled_by_its_name() {
+        let named = |view, name: &str| {
+            ServerNotification::ViewInfo(ViewInfo {
+                view,
+                path: Some("/tmp/a.txt".to_owned()),
+                name: Some(name.to_owned()),
+                hints: vec![],
+            })
+        };
+        let client = client_with(
+            vec![
+                snapshot(ViewId(1), "one", 0),
+                snapshot(ViewId(2), "two", 0),
+                named(ViewId(1), "log: src/lib.rs"),
+                named(ViewId(2), "a\nb\u{1b}"),
+            ],
+            Some(Layout {
+                windows: vec![
+                    window(1, ViewId(1), 0, 0, 20, 3),
+                    window(2, ViewId(2), 0, 3, 20, 3),
+                ],
+                focused: ViewId(1),
+            }),
+        );
+        let mut terminal = Terminal::new(TestBackend::new(20, 7)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &client, &mut Display::new(8)))
+            .unwrap();
+        let row = |y| row_text(terminal.backend(), y, 20).trim_end().to_owned();
+        assert_eq!(row(2), "log: src/lib.rs");
+        assert_eq!(row(5), "a b^[");
     }
 
     // ── Line-number gutter and past-EOF markers (G4-3) ─────────────────

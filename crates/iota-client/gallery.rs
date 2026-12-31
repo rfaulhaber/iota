@@ -8,7 +8,7 @@
 
 use iota_protocol::{
     CursorMarker, Layout, LineHint, LineUpdate, Panel, PanelAnchor, PanelRow, Place, Rgb,
-    ServerNotification, Style, StyleId, StyleTableUpdate, StyledSpan, ViewId, ViewInfo,
+    ServerNotification, Style, StyleId, StyleTableUpdate, StyledSpan, ViewHint, ViewId, ViewInfo,
     ViewSnapshot, Window, WindowId,
 };
 
@@ -17,6 +17,10 @@ pub const VIEW: ViewId = ViewId(1);
 
 /// The cells of that window: columns, then rows.
 pub const SIZE: (u32, u32) = (80, 12);
+
+/// What the window is called, a slash and a line break included. The gallery
+/// has no line numbers.
+const NAME: &str = "Display gallery: a/b\nc";
 
 const PLAIN: StyleId = StyleId(0);
 const PANEL_TEXT: StyleId = StyleId(1);
@@ -159,8 +163,8 @@ pub fn messages() -> Vec<ServerNotification> {
         ServerNotification::ViewInfo(ViewInfo {
             view: VIEW,
             path: None,
-            name: None,
-            hints: vec![],
+            name: Some(NAME.to_owned()),
+            hints: vec![ViewHint::NoLineNumbers],
         }),
         ServerNotification::ViewSnapshot(ViewSnapshot {
             view: VIEW,
@@ -199,6 +203,18 @@ pub fn messages() -> Vec<ServerNotification> {
             selected: Some(SELECTED as u32),
         }),
     ]
+}
+
+/// The same with line numbers beside the text, as in a file.
+pub fn numbered_messages() -> Vec<ServerNotification> {
+    let mut messages = messages();
+    messages.push(ServerNotification::ViewInfo(ViewInfo {
+        view: VIEW,
+        path: None,
+        name: None,
+        hints: vec![],
+    }));
+    messages
 }
 
 fn span(text: &str, style: StyleId) -> StyledSpan {

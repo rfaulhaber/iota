@@ -17,7 +17,7 @@ use std::io::{self, BufRead, Write};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use iota_client::{Client, ViewState, printable};
+use iota_client::{Client, ViewState, printable, printable_line};
 use iota_protocol::{
     CursorShape, KeyCode, KeyEvent, LineHint, Modifiers, PanelAnchor, Style, StyledSpan,
     UnderlineKind, ViewHint,
@@ -577,7 +577,7 @@ fn render<W: Write>(client: &Client, output: &mut W) -> io::Result<()> {
                 writeln!(
                     output,
                     "  {marker} {}{}",
-                    printable(&text),
+                    printable_line(&text),
                     hint_marks(&row.hints)
                 )?;
             }
@@ -601,7 +601,7 @@ fn hint_marks(hints: &[LineHint]) -> String {
         .iter()
         .map(|hint| match hint {
             LineHint::Fill(style) => format!(" fill({})", style.0),
-            LineHint::Sign(sign) => format!(" sign({})", printable(&sign.text)),
+            LineHint::Sign(sign) => format!(" sign({})", printable_line(&sign.text)),
         })
         .collect()
 }
@@ -611,7 +611,7 @@ fn view_marks(view: &ViewState) -> String {
     let name = view
         .name
         .iter()
-        .map(|name| format!(" · {}", printable(name)));
+        .map(|name| format!(" · {}", printable_line(name)));
     let hints = view.hints.iter().map(|hint| {
         let hint = match hint {
             ViewHint::NoLineNumbers => "no-line-numbers",
@@ -1049,7 +1049,7 @@ mod tests {
             ServerNotification::ViewInfo(ViewInfo {
                 view: ViewId(1),
                 path: None,
-                name: Some("results".to_owned()),
+                name: Some("results\nof a".to_owned()),
                 hints: vec![ViewHint::NoLineNumbers, ViewHint::Wrap, ViewHint::CellGrid],
             }),
             ServerNotification::PanelUpdate(Panel {
@@ -1057,7 +1057,7 @@ mod tests {
                 serial: 1,
                 anchor: PanelAnchor::EchoArea,
                 rows: vec![PanelRow {
-                    spans: spans("row"),
+                    spans: spans("a\nrow"),
                     hints: vec![LineHint::Fill(StyleId(2))],
                 }],
                 selected: None,
@@ -1072,7 +1072,7 @@ mod tests {
                         spans: spans("added"),
                         hints: vec![
                             LineHint::Fill(StyleId(7)),
-                            LineHint::Sign(spans("+").remove(0)),
+                            LineHint::Sign(spans("+\n-").remove(0)),
                         ],
                     },
                     LineUpdate {
@@ -1097,11 +1097,11 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "── test · protocol 3.0 · results · no-line-numbers · wrap · cell-grid ──",
-                "   0 │ added fill(7) sign(+)",
+                "── test · protocol 3.0 · results of a · no-line-numbers · wrap · cell-grid ──",
+                "   0 │ added fill(7) sign(+ -)",
                 "   1 │ plain",
                 "panel (echo):",
-                "    row fill(2)",
+                "    a row fill(2)",
             ]
         );
     }

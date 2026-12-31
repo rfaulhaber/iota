@@ -36,6 +36,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use iota_client::gutter::{has_line_numbers, view_label};
 use iota_client::{Client, ClientError, ViewState};
 use iota_protocol::{
     ClientResponse, CursorShape, FromServer, KeyEvent, Modifiers, PanelAnchor, Rgb,
@@ -334,7 +335,7 @@ struct App<'a> {
     last_message: String,
     message_shown: Option<Instant>,
     /// The OS window title last set (GC-4, G5-3): the focused view's
-    /// basename — deduplicated, `set_title` is the expensive call.
+    /// label — deduplicated, `set_title` is the expensive call.
     last_title: String,
     /// Smooth-scroll interpolators (GC-2), per view since GC-4; fed by
     /// `top_line` movement observed across applied server messages, ticked
@@ -482,7 +483,7 @@ fn access_win(
     let cursor = view.primary_cursor().filter(|_| win.focused);
     access::AccessWin {
         key: win.id.unwrap_or(access::FALLBACK_WIN),
-        label: paint::basename_label(view.path.as_deref()).to_owned(),
+        label: view_label(view).into_owned(),
         rect: win.text_rect(),
         left_px,
         focused: win.focused,
@@ -842,17 +843,12 @@ impl App<'_> {
             }
         }
 
-        // Window title (GC-4, G5-3): the focused view's basename, deduped —
+        // Window title (GC-4, G5-3): the focused view's label, deduped —
         // `set_title` is the expensive call, the derivation is a compare.
-        let title = format!(
-            "{} — iota",
-            paint::basename_label(
-                self.client
-                    .primary_view()
-                    .and_then(|(_, view)| view.path.as_deref()),
-            )
-        );
-        if title != self.last_title
+        let focused = self.client.primary_view();
+        let title = focused.map(|(_, view)| format!("{} — iota", view_label(view)));
+        if let Some(title) = title
+            && title != self.last_title
             && let Some(window) = &self.window
         {
             window.set_title(&title);
@@ -1029,7 +1025,9 @@ impl App<'_> {
                     if let Some(spans) = view.lines.get(&line) {
                         ensure_shaped(cache, gfx, client, win.view, line, spans);
                         if win.gutter_w > 0.0 {
-                            ensure_number(numbers, gfx, win.view, line);
+                            if has_line_numbers(view) {
+                                ensure_number(numbers, gfx, win.view, line);
+                            }
                             if let Some(sign) = paint::sign_cell(view, line) {
                                 ensure_shaped(signs, gfx, client, win.view, line, &[sign]);
                             }
@@ -1050,11 +1048,11 @@ impl App<'_> {
             if win.text_h >= win.h {
                 continue;
             }
-            let label = paint::basename_label(view.path.as_deref());
+            let label = view_label(view);
             if self
                 .label_cache
                 .get(&win_id)
-                .is_none_or(|(cached, _)| cached != label)
+                .is_none_or(|(cached, _)| *cached != label)
             {
                 let buffer = paint::shape_plain(
                     &mut gfx.font_system,
@@ -1062,10 +1060,11 @@ impl App<'_> {
                     gfx.font_size,
                     m.line_h,
                     gfx.tab_width,
-                    label,
+                    &label,
                     gfx::DEFAULT_FG,
                 );
-                self.label_cache.insert(win_id, (label.to_owned(), buffer));
+                self.label_cache
+                    .insert(win_id, (label.into_owned(), buffer));
             }
         }
         let live_ids: HashSet<u64> = wins.iter().filter_map(|win| win.id).collect();
@@ -2195,9 +2194,13 @@ mod tests {
         line_h: 20.0,
     };
 
-    /// A client showing the gallery, and the server end, which holds nothing
-    /// the client has sent since.
+    /// A client showing the gallery with line numbers, and the server end,
+    /// which holds nothing the client has sent since.
     fn gallery_client() -> (Client, ServerTransport) {
+        client_showing(gallery::numbered_messages())
+    }
+
+    fn client_showing(messages: Vec<ServerNotification>) -> (Client, ServerTransport) {
         let (client_t, server_t) = in_process();
         server_t
             .send(FromServer::Response {
@@ -2208,7 +2211,7 @@ mod tests {
                 })),
             })
             .unwrap();
-        for message in gallery::messages() {
+        for message in messages {
             server_t.send(FromServer::Notification(message)).unwrap();
         }
         let mut client = Client::connect(client_t, "test").unwrap();
@@ -2313,6 +2316,20 @@ mod tests {
         assert_eq!(shown.panel.unwrap().selected, Some(1));
         let prompted = access_win(&client, &win, view, 30.0, Vec::new(), false, M);
         assert!(prompted.panel.is_none());
+    }
+
+    #[test]
+    fn the_gallery_has_a_name_and_only_the_signs_cell_beside_its_text() {
+        let (client, _server) = client_showing(gallery::messages());
+        let win = gallery_win(&client);
+        assert_eq!(
+            (win.gutter_w, win.text_x(), win.text_w()),
+            (10.0, 10.0, 790.0)
+        );
+        assert_eq!(paint::number_x(&win, M, M.cell_w), None);
+        let view = client.view(gallery::VIEW).unwrap();
+        let shown = access_win(&client, &win, view, 0.0, Vec::new(), true, M);
+        assert_eq!(shown.label, "Display gallery: a/b c");
     }
 
     #[test]

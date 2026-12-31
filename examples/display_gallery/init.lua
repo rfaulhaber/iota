@@ -11,6 +11,10 @@
 
 require("vim")
 
+-- What the window is called, a slash and a line break included. It shows once
+-- there are two windows, and in the title of the GUI.
+local NAME = "Display gallery: a/b\nc"
+
 local LINES = {
   "The display gallery",
   "",
@@ -71,6 +75,8 @@ local PANEL = {
 
 iota.command.define("gallery", function(ctx)
   local buf = iota.create_buffer(table.concat(LINES, "\n"), { workspace = ctx.workspace })
+  buf:set_name(NAME)
+  iota.settings.set("display.line_numbers", false, { buffer = buf })
   buf:set_decorations("gallery", decorations(buf))
   local view = iota.buffer.show(ctx, buf)
   local col = LINES[PANEL_LINE + 1]:find(PANEL_WORD, 1, true) - 1

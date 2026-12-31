@@ -7832,6 +7832,8 @@ mod tests {
     /// are the sender's own.
     #[derive(Debug, PartialEq)]
     struct Shown {
+        name: Option<String>,
+        hints: Vec<ViewHint>,
         lines: Vec<(u64, ShownRow)>,
         cursors: Vec<iota_protocol::CursorMarker>,
         panel: Option<(iota_protocol::PanelAnchor, Vec<ShownRow>, Option<u32>)>,
@@ -7868,6 +7870,8 @@ mod tests {
             hints.iter().map(hint).collect()
         };
         Shown {
+            name: view.name.clone(),
+            hints: view.hints.clone(),
             lines: view
                 .lines
                 .iter()

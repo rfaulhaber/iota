@@ -884,7 +884,7 @@ mod tests {
     fn the_gallery_panel_covers_the_text_below_its_word() {
         let (columns, rows) = gallery::SIZE;
         let size = (columns as u16, rows as u16 + 1);
-        let painted = Painted::showing(gallery::messages(), size);
+        let painted = Painted::showing(gallery::numbered_messages(), size);
         let rect = painted.display.panel(gallery::VIEW).unwrap().rect;
         // The gutter's 4 cells, then column 25; on the rows below line 2.
         assert_eq!(rect, Rect::new(29, 3, 43, 4));
@@ -904,10 +904,57 @@ mod tests {
         assert_eq!(painted.cells(4, 7, 25), "This line is not covered.");
     }
 
-    /// The gallery in a terminal `columns` wide.
+    /// The gallery with line numbers in a terminal `columns` wide.
     fn painted_gallery(columns: u16) -> Painted {
         let rows = gallery::SIZE.1 as u16 + 1;
-        Painted::showing(gallery::messages(), (columns, rows))
+        Painted::showing(gallery::numbered_messages(), (columns, rows))
+    }
+
+    #[test]
+    fn the_gallery_has_signs_and_no_line_numbers() {
+        let (columns, rows) = gallery::SIZE;
+        let size = (columns as u16, rows as u16 + 1);
+        let painted = Painted::showing(gallery::messages(), size);
+        assert_eq!(painted.cells(0, 0, 5), " The ");
+        assert_eq!(painted.cells(0, 8, 5), "-A re");
+        assert_eq!(painted.cells(0, 9, 5), "+An a");
+        assert_eq!(painted.cells(0, 11, 5), "~The ");
+        // The text, its fill and the panel start after that one cell.
+        let buffer = painted.terminal.backend().buffer();
+        assert_eq!(buffer[(0, 10)].bg, ratatui::style::Color::Reset);
+        assert_eq!(buffer[(1, 10)].bg, color(0x3b3727));
+        let rect = painted.display.panel(gallery::VIEW).unwrap().rect;
+        assert_eq!(rect, Rect::new(26, 3, 43, 4));
+    }
+
+    #[test]
+    fn an_unnumbered_buffer_marks_no_row_past_its_end() {
+        let mut painted = Painted::new(&["one", "two"], 0, vec![]);
+        assert_eq!(painted.cells(0, 2, 5), "~    ");
+        painted.apply(vec![
+            ServerNotification::ViewInfo(iota_protocol::ViewInfo {
+                view: ViewId(1),
+                path: None,
+                name: None,
+                hints: vec![iota_protocol::ViewHint::NoLineNumbers],
+            }),
+            ServerNotification::ViewDelta(ViewDelta {
+                view: ViewId(1),
+                version: 1,
+                place: Place::default(),
+                truncate: None,
+                lines: vec![LineUpdate {
+                    line: 1,
+                    spans: vec![span("two")],
+                    hints: vec![iota_protocol::LineHint::Sign(span("+"))],
+                }],
+                cursors: vec![],
+            }),
+        ]);
+        painted.repaint();
+        assert_eq!(painted.cells(0, 0, 5), " one ");
+        assert_eq!(painted.cells(0, 1, 5), "+two ");
+        assert_eq!(painted.cells(0, 2, 5), "     ");
     }
 
     /// A change to the gallery's lines and its caret's line and column.

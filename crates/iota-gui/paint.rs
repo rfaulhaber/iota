@@ -699,15 +699,6 @@ pub(crate) fn win_at(wins: &[WinRect], px: f32, py: f32) -> Option<&WinRect> {
         .find(|win| px >= win.x && px < win.x + win.w && py >= win.y && py < win.y + win.h)
 }
 
-/// Buffer identity for display (G5-3): the path's basename, or `[scratch]`
-/// for a pathless view — the TUI's per-window label policy, reused here for
-/// both the per-window status rows and the OS window title.
-pub(crate) fn basename_label(path: Option<&str>) -> &str {
-    path.and_then(|p| p.rsplit('/').next())
-        .filter(|name| !name.is_empty())
-        .unwrap_or("[scratch]")
-}
-
 // ── Panels (docs/display.org DV-11) ─────────────────────────────────────
 
 /// A floating panel as one frame paints it. The last frame's are kept, so the
@@ -986,9 +977,10 @@ pub(crate) fn fill_quads<'a>(
 }
 
 /// Where a line number `width` px wide starts, right-aligned before the signs'
-/// cell. `None` when the gutter has no room for all of its digits: it is as
-/// wide as the lines at rest need, and one with more may be sliding out of the
-/// window. A part of a number would name another line.
+/// cell. `None` when the gutter has no room for all of its digits, since a part
+/// of a number would name another line: it is as wide as the lines at rest
+/// need, and one with more may be sliding out of the window. Without line
+/// numbers it has room for none.
 pub(crate) fn number_x(win: &WinRect, m: CellMetrics, width: f32) -> Option<f32> {
     let x = win.text_x() - m.cell_w - width;
     (x > win.x - 0.5).then_some(x)
@@ -1446,15 +1438,6 @@ mod tests {
         assert!(win_at(&wins, 1001.0, 50.0).is_none());
     }
 
-    #[test]
-    fn basename_label_is_the_path_basename_or_scratch() {
-        assert_eq!(basename_label(Some("/tmp/example.txt")), "example.txt");
-        assert_eq!(basename_label(Some("relative/name.lua")), "name.lua");
-        assert_eq!(basename_label(Some("no_slashes.rs")), "no_slashes.rs");
-        assert_eq!(basename_label(Some("trailing/")), "[scratch]");
-        assert_eq!(basename_label(None), "[scratch]");
-    }
-
     // ── The gutter, fills and signs (docs/display.org DV-5, DV-6) ───────
 
     /// A view of the last lines of a buffer of `lines`, `rows` of them.
@@ -1707,7 +1690,7 @@ mod tests {
     fn gallery_panel() -> (Panel, WinRect) {
         let mut layout = None;
         let mut panel = None;
-        for message in gallery::messages() {
+        for message in gallery::numbered_messages() {
             match message {
                 ServerNotification::LayoutUpdate(update) => layout = Some(update),
                 ServerNotification::PanelUpdate(update) => panel = Some(update),
