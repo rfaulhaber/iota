@@ -12043,6 +12043,139 @@ pub(crate) mod tests {
         assert_eq!(view_text(&rt, v), "\ntwo\nthree\n", "the ring wraps");
     }
 
+    /// The commands an init.lua would bind to get several cursors: no shipped
+    /// emacs or cua key makes one.
+    fn define_cursor_commands(rt: &LuaRuntime) {
+        rt.exec(
+            r#"
+            iota.command.define("cursor-below", function(ctx) iota.cursors.add_below(ctx) end)
+            iota.command.define("cursor-above", function(ctx) iota.cursors.add_above(ctx) end)
+            "#,
+        )
+        .unwrap();
+    }
+
+    fn press(r: &mut InputRouter, rt: &LuaRuntime, d: &mut Dispatcher, v: ViewId, tokens: &[&str]) {
+        for token in tokens {
+            key(r, rt, d, v, token);
+        }
+    }
+
+    #[tokio::test]
+    async fn emacs_yank_pop_replaces_the_yank_at_every_cursor() {
+        let mut got = Vec::new();
+        for (name, downs, adds) in [
+            ("primary first", 1, ["cursor-below", "cursor-below"]),
+            ("primary middle", 2, ["cursor-above", "cursor-below"]),
+            ("primary last", 3, ["cursor-above", "cursor-above"]),
+        ] {
+            let (rt, mut d, mut r, v) = setup_emacs();
+            define_cursor_commands(&rt);
+            r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "AAA\nBBB\n1\n2\n3\n")
+                .unwrap();
+            press(&mut r, &rt, &mut d, v, &["M-<", "C-k", "C-n", "C-k"]);
+            assert_eq!(view_text(&rt, v), "\n\n1\n2\n3\n", "{name}: two kills");
+            for _ in 0..downs {
+                key(&mut r, &rt, &mut d, v, "C-n");
+            }
+            for add in adds {
+                cmd(&mut r, &rt, &mut d, v, add, &[]);
+            }
+            assert_eq!(caret_heads(&rt, v).len(), 3, "{name}: three carets");
+            key(&mut r, &rt, &mut d, v, "C-y");
+            decline_clipboard(&rt, &mut d);
+            assert_eq!(
+                view_text(&rt, v),
+                "\n\nBBB1\nBBB2\nBBB3\n",
+                "{name}: the yank"
+            );
+            key(&mut r, &rt, &mut d, v, "M-y");
+            let popped = view_text(&rt, v);
+            let carets = caret_heads(&rt, v).len();
+            press(&mut r, &rt, &mut d, v, &["C-x", "u"]);
+            got.push((name, popped, carets, view_text(&rt, v)));
+        }
+        let want: Vec<_> = ["primary first", "primary middle", "primary last"]
+            .into_iter()
+            .map(|name| {
+                (
+                    name,
+                    "\n\nAAA1\nAAA2\nAAA3\n".to_owned(),
+                    3,
+                    "\n\nBBB1\nBBB2\nBBB3\n".to_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(got, want, "(where, after M-y, carets, after one undo)");
+    }
+
+    /// Several cursors with no configuration: `M-x search-select-all`.
+    #[tokio::test]
+    async fn emacs_yank_pop_works_on_the_cursors_of_search_select_all() {
+        let (rt, mut d, mut r, v) = setup_emacs();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "AAA\nBBB\nx x x")
+            .unwrap();
+        press(
+            &mut r,
+            &rt,
+            &mut d,
+            v,
+            &["M-<", "C-k", "C-n", "C-k", "C-s", "x", "<cr>"],
+        );
+        cmd(&mut r, &rt, &mut d, v, "search-select-all", &[]);
+        assert_eq!(caret_heads(&rt, v).len(), 3, "control: three cursors");
+        key(&mut r, &rt, &mut d, v, "C-y");
+        decline_clipboard(&rt, &mut d);
+        assert_eq!(view_text(&rt, v), "\n\nxBBB xBBB xBBB", "control: the yank");
+        key(&mut r, &rt, &mut d, v, "M-y");
+        assert_eq!(view_text(&rt, v), "\n\nxAAA xAAA xAAA");
+    }
+
+    /// An entry killed with several cursors has a slot for each of them.
+    #[tokio::test]
+    async fn emacs_yank_pop_gives_each_cursor_its_own_slot() {
+        let text = "p1\np2\np3\nq1\nq2\nq3\n";
+        let mut got = Vec::new();
+        for (name, downs, adds) in [
+            ("primary first", 0, ["cursor-below", "cursor-below"]),
+            ("primary middle", 1, ["cursor-above", "cursor-below"]),
+            ("primary last", 2, ["cursor-above", "cursor-above"]),
+        ] {
+            let (rt, mut d, mut r, v) = setup_emacs();
+            define_cursor_commands(&rt);
+            r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, text).unwrap();
+            key(&mut r, &rt, &mut d, v, "M-<");
+            for _ in 0..downs {
+                key(&mut r, &rt, &mut d, v, "C-n");
+            }
+            for add in adds {
+                cmd(&mut r, &rt, &mut d, v, add, &[]);
+            }
+            press(&mut r, &rt, &mut d, v, &["C-k", "C-n", "C-n", "C-n", "C-k"]);
+            assert_eq!(view_text(&rt, v), "\n\n\n\n\n\n", "{name}: two kills");
+            key(&mut r, &rt, &mut d, v, "C-y");
+            decline_clipboard(&rt, &mut d);
+            assert_eq!(view_text(&rt, v), "\n\n\nq1\nq2\nq3\n", "{name}: the yank");
+            key(&mut r, &rt, &mut d, v, "M-y");
+            let popped = view_text(&rt, v);
+            let carets = caret_heads(&rt, v).len();
+            press(&mut r, &rt, &mut d, v, &["C-x", "u"]);
+            got.push((name, popped, carets, view_text(&rt, v)));
+        }
+        let want: Vec<_> = ["primary first", "primary middle", "primary last"]
+            .into_iter()
+            .map(|name| {
+                (
+                    name,
+                    "\n\n\np1\np2\np3\n".to_owned(),
+                    3,
+                    "\n\n\nq1\nq2\nq3\n".to_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(got, want, "(where, after M-y, carets, after one undo)");
+    }
+
     /// The unnamed register's first slot: the text of the last kill.
     fn killed(rt: &LuaRuntime) -> String {
         rt.eval::<String>(r#"local s = iota.register.get('"'); return s[1]"#)

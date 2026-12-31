@@ -294,7 +294,7 @@ The ring belongs to the package and holds sixty entries. Its head is copied to t
 - =C-w= and =M-w= need an active region.
 - With several cursors an entry has one slot per cursor, and spans that overlap or touch are one kill. A yank gives slot i to cursor i when the counts match, and otherwise inserts all slots joined at each cursor.
 - =C-y= reads the clipboard first, so the command yields, and pushes its text when that differs from the head.
-- =M-y= is valid only after =C-y= or =M-y=. It replaces the yanked span, held as two marks, with the next older entry and wraps around.
+- =M-y= is valid only after =C-y= or =M-y=. It replaces the span yanked at each cursor, held as two marks, with the next older entry and wraps around. Slots are given to cursors as in a yank, and the whole replacement is one undo step.
 
 ** Search and other commands
 
@@ -303,7 +303,6 @@ The ring belongs to the package and holds sixty entries. Its head is copied to t
 ** Limits
 
 - =C-l= (recenter), rectangles, registers (=C-x r=), =M-t= and =C-x C-o= are not supported.
-- =M-y= replaces the primary cursor's yank only. With several cursors the others keep theirs and get the next entry inserted beside it. If the primary is not the first cursor, the replaced range starts too early and takes text before the yank with it.
 
 * The cua package
 
