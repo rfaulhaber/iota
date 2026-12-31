@@ -927,8 +927,8 @@ fn settled_left(
 }
 
 /// What an assistive technology is told of `win`: its shaped `lines`, scrolled
-/// `left_px`, and its panel unless a prompt covers it. `lay_panel` says where that
-/// is painted, if it is.
+/// `left_px`, and its panel unless a prompt covers it. `lay` says where that is
+/// painted, if it is.
 fn access_win(
     client: &Client,
     win: &paint::WinRect,
@@ -936,11 +936,11 @@ fn access_win(
     left_px: f32,
     lines: Vec<access::AccessLine>,
     panels_show: bool,
-    lay_panel: impl FnOnce(&Panel) -> Option<paint::PaintedPanel>,
+    lay: impl FnOnce(&Panel) -> Option<paint::PaintedPanel>,
 ) -> access::AccessWin {
     let cursor = view.primary_cursor().filter(|_| win.focused);
     let panel = client.panel(win.view).filter(|_| panels_show);
-    let painted = panel.and_then(|panel| Some((panel, lay_panel(panel)?)));
+    let painted = panel.and_then(|panel| Some((panel, lay(panel)?)));
     access::AccessWin {
         key: win.id.unwrap_or(access::FALLBACK_WIN),
         label: view_label(view).into_owned(),

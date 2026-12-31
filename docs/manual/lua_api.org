@@ -258,7 +258,7 @@ node.
   returns, never inside this call.
 - ~View:viewport()~ :: ~{ top_line, next_top_line, height, wraps }~: the first visible line
   and how many lines are visible, in the window of the client whose
-  input is running. ~wraps~ is whether a line wider than the window is broken into rows (=display.wrap=). The first and the last visible line can then be cut off. ~next_top_line~ is the first line after the next redraw, as far as it is known: it differs from ~top_line~ once a command has called ~View:show_from~ or moved the caret out of sight since the last one, as the keys of a macro do.
+  input is running. ~wraps~ is whether a line wider than the window is broken into rows (=display.wrap=). The first and the last visible line can then be cut off. ~next_top_line~ is the first line after the next redraw, as far as it is known: it differs from ~top_line~ once a command has called ~View:show_from~ or moved the caret out of sight since the last one. No redraw comes between the keys of a macro, so for each of them ~top_line~ is what it would be after one, as far as it is known.
 - ~View:show_from(line)~ :: Scroll every window on the view so that ~line~ (0-based, clamped to the lines there are) is the first, at the next redraw. The caret stays in sight: when it would not be, the window goes on by the least distance that shows it. ~show_from(0)~ therefore puts a caret further down at the bottom of the window. Without a call, a window scrolls only to follow the caret.
 
 ** Cursors

@@ -2260,8 +2260,8 @@ fn adopt_loaded(lua: &Lua, token: u64, path: Utf8PathBuf, id: BufferId) -> bool 
     }
 }
 
-/// Drop a staged edit and close every buffer its gather created. The
-/// Lua-side failure paths call this; the sweep does the same inline.
+/// Drop a staged edit and close every buffer its gather created, for the
+/// Lua-side failure paths.
 fn discard_edit(lua: &Lua, token: u64) {
     let staged = lua
         .app_data_mut::<LspState>()

@@ -7176,16 +7176,80 @@ mod tests {
             {
                 for motion in ["H", "M", "L", "3 H", "3 L", "d H", "d M", "d L"] {
                     let keys = format!("{page} {motion}");
+                    for stage in &mut stages {
+                        stage.run(0, middle);
+                        if wraps {
+                            stage.lay_out(0, stage.focused(0), 88, 10);
+                        }
+                    }
                     let [pressed, replayed] = &mut stages;
-                    pressed.run(0, middle);
                     pressed.press(&keys);
-                    replayed.run(0, middle);
                     replayed.inject(&keys);
                     let name = format!("wraps {wraps}: {keys}");
                     assert_eq!(replayed.seen[0].caret, pressed.seen[0].caret, "{name}");
                     assert_eq!(replayed.text(), pressed.text(), "{name}");
                 }
             }
+        }
+    }
+
+    /// The window that a page has brought is where it is from the render on, and
+    /// a key that comes before the client has laid it out finds it there: how
+    /// many lines the client counted in the one before says nothing about it.
+    #[test]
+    fn a_window_motion_does_not_wait_for_the_layout() {
+        for page in ["C-b", "2 0 k", "G", "C-f", "g g"] {
+            for replays in [false, true] {
+                let mut stage = Stage::wrapped(&[10]);
+                stage.load("vim");
+                let turned = |stage: &mut Stage| {
+                    let three_shown = "buf:delete(0, buf:len_bytes()) buf:insert(0, text) \
+                                       local at = buf:line_to_byte(92) \
+                                       ctx.view:set_selections({ { anchor = at, head = at } }, 1) \
+                                       ctx.view:show_from(90)";
+                    stage.run(0, three_shown);
+                    stage.lay_out(0, stage.focused(0), 90, 3);
+                    stage.press(page);
+                    (stage.top(0), stage.seen[0].caret)
+                };
+                let play = |stage: &mut Stage, keys| match replays {
+                    false => stage.press(keys),
+                    true => stage.inject(keys),
+                };
+                let name = format!("{page}, replays {replays}");
+                let (top, _) = turned(&mut stage);
+                play(&mut stage, "H");
+                assert_eq!(stage.seen[0].caret, top, "{name}");
+
+                let (top, caret) = turned(&mut stage);
+                let text = stage.text();
+                let mut lines: Vec<&str> = text.split_inclusive('\n').collect();
+                lines.drain(top as usize..=caret as usize);
+                play(&mut stage, "d H");
+                assert_eq!(stage.text(), lines.concat(), "{name}");
+            }
+        }
+    }
+
+    /// A page cannot wait either, and takes the window to be as full as the last
+    /// one: in tall lines a second page up would pass over some that were never
+    /// on screen if it went by the server's guess of one row for each.
+    #[test]
+    fn a_page_before_the_layout_passes_no_line_over() {
+        let mut stage = Stage::wrapped(&[10]);
+        stage.load("vim");
+        for lays_out in [true, false] {
+            let three_shown = "local at = buf:line_to_byte(92) \
+                               ctx.view:set_selections({ { anchor = at, head = at } }, 1) \
+                               ctx.view:show_from(90)";
+            stage.run(0, three_shown);
+            stage.lay_out(0, stage.focused(0), 90, 3);
+            stage.press("C-b");
+            if lays_out {
+                stage.lay_out(0, stage.focused(0), 88, 3);
+            }
+            stage.press("C-b");
+            assert_eq!(stage.seen[0].caret, 88, "lays out {lays_out}");
         }
     }
 

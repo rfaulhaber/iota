@@ -456,6 +456,12 @@ impl View {
         self.requests_taken = self.requests;
     }
 
+    /// The first line on screen or, between the keys of a macro, the one that
+    /// [`settle`](View::settle) has taken to be.
+    pub fn top_line(&self, buffer: &Buffer) -> Result<usize> {
+        buffer.byte_to_line(buffer.scroll_anchor(self.settled_top).unwrap_or(0))
+    }
+
     /// The first line the windows will have when they are next rendered, as far
     /// as the server can tell, which is as if every line were one row high.
     /// Several commands can run between two renders, and one that scrolls by what
@@ -470,9 +476,14 @@ impl View {
     /// up the caret is no longer at the bottom.
     pub fn settle(&mut self, buffer: &mut Buffer) -> Result<()> {
         let (line, follows) = self.next_window(buffer)?;
+        let caret = self.caret(buffer);
+        let moved = self.witness.moved(buffer, caret, self.own_edits)
+            || buffer.byte_to_line(caret)? != self.witness.line();
+        // A window that nothing has happened to is where it is, whatever the count
+        // of its lines says: in wrapped text that can be from before it was moved.
         // As in a window, an anchor that is on the line already stays: an undo
         // may have to bring the line back.
-        if self.asks() || line != self.settled_line(buffer)? {
+        if self.asks() || (moved && line != self.top_line(buffer)?) {
             buffer.set_scroll_anchor(self.settled_top, buffer.line_to_byte(line)?);
         }
         self.settle_here(buffer, follows);
@@ -484,7 +495,7 @@ impl View {
     fn next_window(&self, buffer: &Buffer) -> Result<(usize, bool)> {
         let top = match self.scroll_request(buffer) {
             Some(request) if self.asks() => buffer.byte_to_line(request.top)?,
-            _ => self.settled_line(buffer)?,
+            _ => self.top_line(buffer)?,
         };
         let caret = self.caret(buffer);
         let moved = self.witness.moved(buffer, caret, self.own_edits);
@@ -499,10 +510,6 @@ impl View {
     /// Whether a request is waiting that was not settled yet.
     fn asks(&self) -> bool {
         self.requests != self.requests_settled
-    }
-
-    fn settled_line(&self, buffer: &Buffer) -> Result<usize> {
-        buffer.byte_to_line(buffer.scroll_anchor(self.settled_top).unwrap_or(0))
     }
 
     fn settle_here(&mut self, buffer: &mut Buffer, follows: bool) {
@@ -820,5 +827,27 @@ mod tests {
         // Nor by an edit that carries it along.
         buffer.insert(0, "one more\n").unwrap();
         assert_eq!(view.next_top_line(&buffer).unwrap(), 21);
+    }
+
+    /// The window has the caret in it, but the count of its lines is from an
+    /// earlier one that had fewer.
+    #[test]
+    fn only_what_happens_moves_the_first_line() {
+        let text: String = (0..100).map(|_| "text\n").collect();
+        let mut buffer = Buffer::from(text.as_str());
+        let mut view = View::new(BufferId::default(), &mut buffer).unwrap();
+        view.primary().move_to(&mut buffer, 25 * 5).unwrap();
+        view.set_visible(&mut buffer, 20 * 5, 3, true);
+        view.settle(&mut buffer).unwrap();
+        assert_eq!(view.top_line(&buffer).unwrap(), 20);
+        // An edit that pushes the caret down can push it out of the window.
+        buffer.insert(22 * 5, "one more\n").unwrap();
+        assert_eq!(view.top_line(&buffer).unwrap(), 20);
+        view.settle(&mut buffer).unwrap();
+        assert_eq!(view.top_line(&buffer).unwrap(), 24);
+        view.show_from(&mut buffer, 25).unwrap();
+        assert_eq!(view.top_line(&buffer).unwrap(), 24);
+        view.settle(&mut buffer).unwrap();
+        assert_eq!(view.top_line(&buffer).unwrap(), 25);
     }
 }

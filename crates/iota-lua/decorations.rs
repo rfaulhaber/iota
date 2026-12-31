@@ -381,7 +381,8 @@ pub(crate) fn set(lua: &Lua, id: BufferId, namespace: String, items: &Table) -> 
 }
 
 /// `buffer:add_decorations(namespace, items)`: put items after what the
-/// namespace holds, at a cost in proportion to them.
+/// namespace holds, at a cost in proportion to them. Ranges that start before
+/// one it holds are the exception: all of the namespace's are sorted again.
 pub(crate) fn add(lua: &Lua, id: BufferId, namespace: String, items: &Table) -> mlua::Result<()> {
     let items = parse(lua, items)?;
     install(lua, id, namespace, items, false)
