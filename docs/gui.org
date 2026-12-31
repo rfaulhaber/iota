@@ -40,7 +40,11 @@ The window opens at 1200 by 800 logical pixels. Its title is =<label> — iota=,
 
 The client connects, restores the workspace's session and opens the file on the command line (=session-restore=) before the event loop starts. A mirror restores nothing and opens the file with =edit=. A failure to create the window, the surface, the GPU device or the font metrics is logged and ends the process with a failure status.
 
-The quit keys are ordinary commands: the server replies with =Shutdown= and the window closes. It also closes if the connection drops. Closing the window from the window system cancels any open prompt, says goodbye to the server and ends the client. It does not run =quit=, so nothing asks about unsaved changes. In a single process the session is saved and unsaved buffers go to the crash-recovery journal, and a buffer that cannot be journaled (=docs/workspaces_sessions.org=) loses its changes. A daemon keeps running with its buffers.
+The quit keys are ordinary commands: the server replies with =Shutdown= and the window closes. It also closes if the connection drops.
+
+Closing the window from the window system cancels any open prompt and runs =client-close=, which is =quit= under the setting =gui.confirm_close=. When it is on, the default, closing the window of a single process asks before it loses a buffer that cannot be journaled (=docs/workspaces_sessions.org=). When it is off, the window closes and those changes are lost. Neither asks about text the journal keeps, and a daemon keeps running with its buffers.
+
+The window stays open until the server answers. A second close request within two seconds of the first is ignored, since it can be half of a double click; a later one with still no answer closes the window at once, so a stuck server cannot hold it open.
 
 * Linux desktop entry
 

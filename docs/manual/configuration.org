@@ -63,6 +63,7 @@ globally. A /Default/ in braces is a Lua table literal.
 | =display.line_numbers=      | boolean            | =true=                              | buffer    | Show line numbers beside the text; signs keep their place without them                                            |
 | =display.wrap=              | boolean            | =false=                             | buffer    | Break a line wider than the window into rows instead of scrolling sideways                                        |
 | =file.autoread=             | boolean            | =true=                              | buffer    | Reload a buffer without unsaved changes when its file changes on disk                                             |
+| =gui.confirm_close=         | boolean            | =true=                              | global    | Ask before closing the GUI window loses unsaved text that recovery cannot keep, as quit does                      |
 | =indent.use_tabs=           | boolean            | =false=                             | buffer    | indent with one tab per level instead of indent_width spaces                                                      |
 | =indent_width=              | integer            | =nil=                               | buffer    | spaces per indent level; overrides the language default                                                           |
 | =lsp.confirm_edits=         | string             | =multi=                             | buffer    | Ask before a rename or code action applies: multi (when it reaches another file or one not open), always or never |
@@ -238,7 +239,7 @@ When another program changes a file you have open, the editor reloads it if the 
 
 Every buffer's unsaved changes are journaled to the state directory (=recovery.journal=). After a crash, the editor offers to recover them when you next open the file or the workspace, and never recovers them without asking. =recover-list= lists the journals left behind, with =<cr>= recovering one, and =recover-discard= deletes a file's journal.
 
-Because of the journal, quitting with unsaved changes is safe and normally does not ask. It asks when a buffer's changes would not be kept: when journaling is off for the buffer, the buffer is too large to journal, or the state directory cannot be written. In those cases the last client's =quit=, and any =shutdown=, asks before losing the changes; =quit!= and =shutdown!= do not.
+Because of the journal, quitting with unsaved changes is safe and normally does not ask. It asks when a buffer's changes would not be kept: when journaling is off for the buffer, the buffer is too large to journal, or the state directory cannot be written. In those cases the last client's =quit=, and any =shutdown=, asks before losing the changes; =quit!= and =shutdown!= do not. Closing the GUI window asks in the same cases, unless you set =gui.confirm_close= to =false=.
 
 * Environment variables and flags
 | Variable        | Moves                                        | Default                                           |
@@ -260,4 +261,4 @@ Because of the journal, quitting with unsaved changes is safe and normally does 
 | =-d=, =--debug=               | The line-oriented debug client, a protocol REPL for bug reports and scripts                       |
 | =--gui=                       | The experimental GUI client; =--font=, =--font-size= and =--no-animate= go with it                |
 
-To use one editor from several terminals, run =iota --mode daemon= in one and =iota --mode connect= in each of the others. Each client has its own windows over the same buffers; add =--mirror= to have two terminals show the same view. =quit= closes one client and =shutdown= stops the server.
+To use one editor from several terminals, run =iota --mode daemon= in one and =iota --mode connect= in each of the others. Each client has its own windows over the same buffers; add =--mirror= to have two terminals show the same view. =quit= closes one client and =shutdown= stops the server. So does =SIGTERM=, which is how a service manager stops it: the session is saved and unsaved changes are kept for recovery, without a question.

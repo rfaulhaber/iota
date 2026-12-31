@@ -66,6 +66,20 @@ end, {
 iota.command.define("quit", function(ctx) iota.quit(ctx) end, { desc = "Close this client, ending its session" })
 iota.command.define("quit!", function(ctx) iota.quit(ctx, { force = true }) end,
   { desc = "Close this client, discarding unsaved text recovery cannot keep" })
+
+iota.settings.define{
+  name = "gui.confirm_close",
+  type = "boolean",
+  default = true,
+  doc = "Ask before closing the GUI window loses unsaved text that recovery cannot keep, as quit does",
+  scope = "global",
+}
+
+-- What the GUI client runs when the window system asks its window to close.
+iota.command.define("client-close", function(ctx)
+  iota.quit(ctx, { force = not iota.settings.get("gui.confirm_close") })
+end, { desc = "Close this client from its window's close button, asking as gui.confirm_close says" })
+
 iota.command.define("shutdown", function(ctx) iota.shutdown(ctx) end, { desc = "Stop the whole server" })
 iota.command.define("shutdown!", function(ctx) iota.shutdown(ctx, { force = true }) end,
   { desc = "Stop the whole server, discarding unsaved text recovery cannot keep" })

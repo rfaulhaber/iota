@@ -42,6 +42,9 @@ The first tagged release. The 0.1.0 alpha was never tagged, so this section list
 - Unsaved changes survive a crash and a quit. iota journals every modified buffer up to 16 MiB, unnamed ones included, three seconds after you stop typing and at least every thirty seconds while you type. It offers the text back when you next open the workspace or the file, and never restores it without asking.
 - =recover-list= lists the journals, =recover-discard= deletes those of a file, and =recovery.journal= turns journaling off.
 - Quitting with unsaved changes says how many buffers were kept for recovery. It asks first when some text could not be kept, for example because the disk is full. =quit!= and =shutdown!= do not ask.
+- Closing the GUI window asks in the same cases. =gui.confirm_close = false= closes it without asking.
+- A daemon stopped by SIGTERM, SIGINT or SIGHUP saves its session and keeps unsaved changes for recovery. A second signal ends it at once.
+- A daemon keeps the last client's windows in its session after that client has left.
 
 ** Windows and display
 - Soft wrap: with =display.wrap= on, a line wider than the window breaks at a space and continues on the next row. It is off by default, and can be set for everything, a workspace, a mode or one buffer. Vertical motions still go by line. The page keys repeat the line at the edge of the window, which may have been cut off.
