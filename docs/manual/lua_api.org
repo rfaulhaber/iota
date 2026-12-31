@@ -208,6 +208,10 @@ A decoration styles a piece of the buffer in every window that shows it, and mov
 A group is a theme group name; an unknown one paints nothing. Text typed at either edge of a range is not part of it. A line item follows its line, and is dropped when the line is deleted together with its newline or joined onto the one before it; a range is dropped once nothing of it is left. An undo does not bring a dropped item back. An empty buffer takes no line item.
 
 Decorations paint over syntax and under diagnostics, overlays and selections. Where two meet, the later namespace in name order wins, and within a namespace the later item. A malformed item, a line that does not exist or an offset outside the text raises, and then no item of the call takes effect.
+
+A reload from disk replaces the text and so drops every decoration of the buffer. It runs the =buffer-open= hook as the first load did, so a handler of that hook which decorates the buffer also does it after a reload.
+
+Every edit goes through all ranges of the buffer. With 230,000 items in 60,000 lines, a keystroke at the top takes 0.5 to 0.6 ms instead of about 25 µs.
 - ~Buffer:set_decorations(namespace, items)~ :: Replace what ~namespace~ holds with ~items~.
 - ~Buffer:add_decorations(namespace, items)~ :: Put ~items~ after what ~namespace~ holds: for output that arrives in pieces. When they come later in the text than the ones there, the cost depends on ~items~, except that the first call after an edit near the top of a buffer with many decorated lines takes longer, about 0.1 ms with 100,000 of them.
 - ~Buffer:clear_decorations(namespace)~ :: Remove what ~namespace~ holds.
@@ -257,7 +261,7 @@ node.
   returns, never inside this call.
 - ~View:viewport()~ :: ~{ top_line, next_top_line, height, wraps }~: the first visible line
   and how many lines are visible, in the window of the client whose
-  input is running. ~wraps~ is whether a line wider than the window is broken into rows (=display.wrap=). The first and the last visible line can then be cut off. ~next_top_line~ is the first line after the next redraw, as far as it is known: it differs from ~top_line~ once a command has called ~View:show_from~ or moved the caret out of sight since the last one. No redraw comes between the keys of a macro, so for each of them ~top_line~ is what it would be after one, as far as it is known.
+  input is running. ~wraps~ is whether a line wider than the window is broken into rows (=display.wrap=). The first and the last visible line can then be cut off. ~next_top_line~ is the first line after the next redraw, as far as it is known: it differs from ~top_line~ once a command has called ~View:show_from~ or moved the caret out of sight since the last one. In wrapped text it can also differ right after a page, before the client has laid out the window; it is then a guess at the line the window will begin with. No redraw comes between the keys of a macro, so for each of them ~top_line~ is what it would be after one, as far as it is known.
 - ~View:show_from(line)~ :: Scroll every window on the view so that ~line~ (0-based, clamped to the lines there are) is the first, at the next redraw. The caret stays in sight: when it would not be, the window goes on by the least distance that shows it. ~show_from(0)~ therefore puts a caret further down at the bottom of the window. Without a call, a window scrolls only to follow the caret.
 
 ** Cursors

@@ -548,8 +548,10 @@ impl UserData for ViewHandle {
         // built from this. `wraps` says whether a line can take several rows,
         // so that the last line shown can be cut off. `next_top_line` is the
         // first line there will be, which differs from `top_line` once a command
-        // has moved the caret away or asked for a line since the last render. A
-        // macro's next key finds both where a render would have put them.
+        // has moved the caret away or asked for a line since the last render. It
+        // can also differ when the line count is from before a page, and is then
+        // a guess at where the layout will put the window. A macro's next key
+        // finds both where a render would have put them.
         methods.add_method("viewport", |lua, this, ()| {
             let buffer = Self::with_editor(lua, |editor| {
                 let view = editor.view(this.id).ok_or_else(view_closed)?;
