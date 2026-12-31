@@ -42,6 +42,9 @@ pub enum UiEffect {
     BufferStatus { buffer: BufferId, text: String },
     /// Message-area text for every session showing `buffer`.
     BufferMessage { buffer: BufferId, text: String },
+    /// Message-area text for every session, from any segment. With none
+    /// attached, the server holds it for the next one.
+    Announcement(String),
     /// This client asked to leave: the server sends it `Shutdown` and
     /// removes its session; other clients keep editing.
     Quit,
@@ -193,6 +196,13 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             log::log!(target: "iota_lua::lua", level, "{text}");
             Ok(())
         })?,
+    )?;
+
+    // `iota.__announce(text)`: a message for whoever is attached, or attaches
+    // next, about something no client asked for.
+    iota.set(
+        "__announce",
+        lua.create_function(|lua, text: String| push(lua, UiEffect::Announcement(text)))?,
     )?;
 
     // `iota.cursor_style(view, shape[, blink])`. `view` is a view handle

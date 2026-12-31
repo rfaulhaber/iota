@@ -13,6 +13,9 @@ pub fn to_protocol(event: CtKey) -> Option<KeyEvent> {
         return None;
     }
     let code = match event.code {
+        CtCode::Char(c) if cfg!(unix) && event.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char(control_byte_key(c))
+        }
         CtCode::Char(c) => KeyCode::Char(c),
         CtCode::Enter => KeyCode::Enter,
         // Terminals report shift-tab as its own key.
@@ -48,6 +51,22 @@ pub fn to_protocol(event: CtKey) -> Option<KeyEvent> {
             meta: m.contains(KeyModifiers::SUPER) || m.contains(KeyModifiers::META),
         },
     ))
+}
+
+/// The key to report for a control byte that crossterm names by its digit.
+///
+/// The bytes 0x1c to 0x1f are Ctrl with `\\`, `]`, `^` and `_`, and most
+/// terminals send the last for Ctrl-/ as well. On Unix crossterm calls them
+/// Ctrl-4 to Ctrl-7, after the digits that send the same bytes. No keymap
+/// expects a chord under that name, and emacs reads it as a numeric argument.
+fn control_byte_key(c: char) -> char {
+    match c {
+        '4' => '\\',
+        '5' => ']',
+        '6' => '^',
+        '7' => '_',
+        other => other,
+    }
 }
 
 #[cfg(test)]
@@ -115,6 +134,25 @@ mod tests {
         let mut ev = ct(CtCode::Char('a'), KeyModifiers::NONE);
         ev.kind = KeyEventKind::Release;
         assert!(to_protocol(ev).is_none());
+    }
+
+    /// The digits are crossterm's names for the bytes 0x1c to 0x1f.
+    #[cfg(unix)]
+    #[test]
+    fn a_control_byte_is_the_punctuation_chord_and_not_a_digit() {
+        for (reported, key) in [('4', '\\'), ('5', ']'), ('6', '^'), ('7', '_')] {
+            for alt in [KeyModifiers::NONE, KeyModifiers::ALT] {
+                let k =
+                    to_protocol(ct(CtCode::Char(reported), KeyModifiers::CONTROL | alt)).unwrap();
+                assert_eq!(k.code, KeyCode::Char(key));
+                assert!(k.modifiers.ctrl);
+                assert_eq!(k.modifiers.alt, alt == KeyModifiers::ALT);
+            }
+        }
+        for modifiers in [KeyModifiers::NONE, KeyModifiers::ALT] {
+            let k = to_protocol(ct(CtCode::Char('7'), modifiers)).unwrap();
+            assert_eq!(k.code, KeyCode::Char('7'));
+        }
     }
 
     #[test]

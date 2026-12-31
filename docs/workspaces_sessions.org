@@ -146,7 +146,7 @@ Automatic saves cover only the default workspace. Another workspace's session is
 
 =session-save= and =workspace-close= write even when nothing has changed. The saves at quit and disconnect happen even if only a cursor moved. They skip the write when nothing differs from what this process last wrote to the file. A process that has not written the file and has no recorded change leaves it alone, so starting and quitting without doing anything does not replace a saved session.
 
-A session is serialized at once and written in the background. A second write to the file is refused while one is in progress: the timer tries again later, but a quit or disconnect save is dropped, and the file keeps what the earlier write holds. If an automatic save fails to write, iota stops saving automatically until the process ends or =session-save= succeeds. A failure during =quit= or =shutdown= produces the message =session: not saved: ...=; a failure of a timer or disconnect save is not shown.
+A session is serialized at once and written in the background. A second write to the file is refused while one is in progress: the timer tries again later, but a quit or disconnect save is dropped, and the file keeps what the earlier write holds. If an automatic save fails to write, the timer stops saving until a later save succeeds; the saves at quit, shutdown and disconnect are still tried. A failed automatic save produces the message =session: not saved: ...= for every client, or for the next one to connect when there is none, and a warning in the log. A terminal client that is quitting is gone before it can show the message.
 
 ** Restore
 
@@ -190,7 +190,7 @@ A daemon stops in order on the first =SIGTERM=, =SIGINT= or =SIGHUP=, as =shutdo
 - ~iota.session.save(ctx)~ :: [yields] Writes the session of ~ctx.workspace~ with the layout of ~ctx.client~. Returns ~true~, or ~nil, { code, message }~ with code =unavailable=, =serialize=, =write_in_flight= or =fs_write=.
 - ~iota.session.restore(ctx, file)~ :: [yields] The body of =session-restore=.
 - ~iota.session.file(ws)~ :: The workspace's session file path, or ~nil~.
-- ~iota.session.is_dirty()~ :: Whether the session has changed since it was last serialized.
+- ~iota.session.is_dirty()~ :: Whether the default workspace's session may have changed since it was last serialized. Saving another workspace's session does not affect it.
 - ~iota.session.positions.record(view)~ :: Records a view's cursors under its file.
 - ~iota.session.positions.record_cursors(path, rows)~ :: Records the given cursors.
 - ~iota.session.positions.lookup(path)~ :: The recorded cursors and their time, or ~nil~.

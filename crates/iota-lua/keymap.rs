@@ -9462,6 +9462,81 @@ pub(crate) mod tests {
         .unwrap();
     }
 
+    /// Type `name` at cua's command line and submit it.
+    async fn mx(r: &mut InputRouter, rt: &LuaRuntime, d: &mut Dispatcher, v: ViewId, name: &str) {
+        key(r, rt, d, v, "M-x");
+        for c in name.chars() {
+            key(r, rt, d, v, &c.to_string());
+        }
+        key(r, rt, d, v, "<cr>");
+        drive_io(rt, d).await;
+    }
+
+    /// Open a file in the default workspace, switch to another project, save
+    /// that one's session if `save_other`, let the journal timer fire if
+    /// `tick`, and quit with C-q. Returns whether the default workspace's
+    /// session file was written at all.
+    async fn quit_after_visiting_another_workspace(save_other: bool, tick: bool) -> bool {
+        let (rt, mut d, mut r, v) = setup_cua();
+        let (dir, root) = session_fixture(&rt);
+        let base = camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+        let other = base.join("other");
+        fs_err::create_dir_all(other.join(".git")).unwrap();
+        let file = root.join("a.txt");
+        edit(&mut r, &rt, &mut d, v, file.as_str(), "a\n").await;
+        drain_layouts(&rt);
+        cmd(&mut r, &rt, &mut d, v, "workspace-open", &[other.as_str()]);
+        let (_c, on_other, _w) = last_layout(&rt);
+        if save_other {
+            mx(&mut r, &rt, &mut d, on_other, "session-save").await;
+            // Positive control: the other workspace's file was written.
+            let other_file: String = rt
+                .eval("return iota.session.file(iota.workspace.list()[2])")
+                .unwrap();
+            assert!(camino::Utf8Path::new(&other_file).exists(), "{other_file}");
+        }
+        assert!(!session_file(&rt).exists(), "nothing saved the default yet");
+        if tick {
+            rt.exec(r#"iota.hook.run("journal-tick", {})"#).unwrap();
+            d.drain_spawns(rt.lua());
+            drive_io(&rt, &mut d).await;
+        }
+        key(&mut r, &rt, &mut d, on_other, "C-q");
+        drive_io(&rt, &mut d).await;
+        assert!(
+            ui_effects(&rt)
+                .iter()
+                .any(|e| matches!(e, ui::UiEffect::Quit)),
+            "C-q did quit"
+        );
+        session_file(&rt).exists()
+    }
+
+    #[tokio::test]
+    async fn quit_saves_the_default_session_after_another_was_saved() {
+        assert!(
+            quit_after_visiting_another_workspace(false, false).await,
+            "control: without the other save, quit writes the default session"
+        );
+        assert!(
+            quit_after_visiting_another_workspace(true, false).await,
+            "quit after session-save in another workspace wrote no default session"
+        );
+    }
+
+    /// The journal timer firing after the other save does not rescue it.
+    #[tokio::test]
+    async fn the_timer_saves_the_default_session_after_another_was_saved() {
+        assert!(
+            quit_after_visiting_another_workspace(false, true).await,
+            "control: the tick writes the default session"
+        );
+        assert!(
+            quit_after_visiting_another_workspace(true, true).await,
+            "neither the tick nor quit wrote the default session"
+        );
+    }
+
     #[tokio::test]
     async fn session_end_save_writes_a_caret_only_change() {
         let (rt, mut d, mut r, v) = setup();
@@ -11144,6 +11219,84 @@ pub(crate) mod tests {
         assert_eq!(view_text(&rt, v), "[one] two\nfour three\n6 five\n");
     }
 
+    /// A vim runtime holding `text`, in normal state with the caret at the
+    /// start.
+    fn vim_with(text: &str) -> (LuaRuntime, Dispatcher, InputRouter, ViewId) {
+        let (rt, mut d, mut r, v) = setup();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, text).unwrap();
+        set_state(&rt, v, "normal");
+        move_to_start(&rt, v);
+        let _ = ui_effects(&rt);
+        (rt, d, r, v)
+    }
+
+    /// `/foo`, then `:%s//<replacement>/g`. A pattern reused from `/` is
+    /// literal, and a literal query inserts its replacement verbatim, after
+    /// `:s` has already rewritten `&` and `$` into the regex engine's
+    /// expansion syntax.
+    fn slash_then_substitute(replacement: &str) -> String {
+        let (rt, mut d, mut r, v) = vim_with("-\nfoo");
+        key(&mut r, &rt, &mut d, v, "/");
+        type_line(&mut r, &rt, &mut d, v, "foo");
+        ex(&mut r, &rt, &mut d, v, &format!("%s//{replacement}/g"));
+        view_text(&rt, v)
+    }
+
+    #[tokio::test]
+    async fn an_empty_substitute_pattern_after_slash_expands_the_replacement() {
+        assert_eq!(slash_then_substitute("[&]"), "-\n[foo]");
+    }
+
+    #[tokio::test]
+    async fn an_empty_substitute_pattern_after_slash_keeps_a_dollar() {
+        assert_eq!(slash_then_substitute("$5"), "-\n$5");
+    }
+
+    /// `*` on `...` does not turn into a regex that matches any three-letter
+    /// word when `:s` reuses it.
+    #[tokio::test]
+    async fn an_empty_substitute_pattern_after_star_stays_literal() {
+        let (rt, mut d, mut r, v) = vim_with("...\nabc def\nfoo ... bar");
+        key(&mut r, &rt, &mut d, v, "*");
+        assert_eq!(
+            rt.eval::<String>("return iota.search.last.pattern")
+                .unwrap(),
+            "...",
+            "control: `*` stored the punctuation word"
+        );
+        ex(&mut r, &rt, &mut d, v, "%s//x/g");
+        assert!(view_text(&rt, v).contains("\nabc def\nfoo "));
+    }
+
+    /// `*` on the `]` of `arr[0]` searches the whole non-blank run; as a
+    /// regex it matches `arr0`.
+    #[tokio::test]
+    async fn an_empty_substitute_pattern_after_star_takes_brackets_literally() {
+        let (rt, mut d, mut r, v) = vim_with("arr[0]\narr0 arr[0]");
+        press(&mut r, &rt, &mut d, v, &["$", "*"]);
+        assert_eq!(
+            rt.eval::<String>("return iota.search.last.pattern")
+                .unwrap(),
+            "arr[0]",
+            "control"
+        );
+        ex(&mut r, &rt, &mut d, v, "%s//x/g");
+        assert!(
+            view_text(&rt, v).contains("\narr0 "),
+            "`arr0` is not the searched word: {:?}",
+            view_text(&rt, v)
+        );
+    }
+
+    #[tokio::test]
+    async fn an_empty_substitute_pattern_after_slash_stays_literal() {
+        let (rt, mut d, mut r, v) = vim_with("-\na.b aXb a.b");
+        key(&mut r, &rt, &mut d, v, "/");
+        type_line(&mut r, &rt, &mut d, v, "a.b");
+        ex(&mut r, &rt, &mut d, v, "%s//x/g");
+        assert_eq!(view_text(&rt, v), "-\nx aXb x");
+    }
+
     /// The `n` flag counts without editing; a pattern with no match reports
     /// vim's E486; a range before a rangeless command reports E481.
     #[tokio::test]
@@ -12041,6 +12194,139 @@ pub(crate) mod tests {
         assert_eq!(view_text(&rt, v), "\none\nthree\n");
         key(&mut r, &rt, &mut d, v, "M-y");
         assert_eq!(view_text(&rt, v), "\ntwo\nthree\n", "the ring wraps");
+    }
+
+    /// The commands an init.lua would bind to get several cursors: no shipped
+    /// emacs or cua key makes one.
+    fn define_cursor_commands(rt: &LuaRuntime) {
+        rt.exec(
+            r#"
+            iota.command.define("cursor-below", function(ctx) iota.cursors.add_below(ctx) end)
+            iota.command.define("cursor-above", function(ctx) iota.cursors.add_above(ctx) end)
+            "#,
+        )
+        .unwrap();
+    }
+
+    fn press(r: &mut InputRouter, rt: &LuaRuntime, d: &mut Dispatcher, v: ViewId, tokens: &[&str]) {
+        for token in tokens {
+            key(r, rt, d, v, token);
+        }
+    }
+
+    #[tokio::test]
+    async fn emacs_yank_pop_replaces_the_yank_at_every_cursor() {
+        let mut got = Vec::new();
+        for (name, downs, adds) in [
+            ("primary first", 1, ["cursor-below", "cursor-below"]),
+            ("primary middle", 2, ["cursor-above", "cursor-below"]),
+            ("primary last", 3, ["cursor-above", "cursor-above"]),
+        ] {
+            let (rt, mut d, mut r, v) = setup_emacs();
+            define_cursor_commands(&rt);
+            r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "AAA\nBBB\n1\n2\n3\n")
+                .unwrap();
+            press(&mut r, &rt, &mut d, v, &["M-<", "C-k", "C-n", "C-k"]);
+            assert_eq!(view_text(&rt, v), "\n\n1\n2\n3\n", "{name}: two kills");
+            for _ in 0..downs {
+                key(&mut r, &rt, &mut d, v, "C-n");
+            }
+            for add in adds {
+                cmd(&mut r, &rt, &mut d, v, add, &[]);
+            }
+            assert_eq!(caret_heads(&rt, v).len(), 3, "{name}: three carets");
+            key(&mut r, &rt, &mut d, v, "C-y");
+            decline_clipboard(&rt, &mut d);
+            assert_eq!(
+                view_text(&rt, v),
+                "\n\nBBB1\nBBB2\nBBB3\n",
+                "{name}: the yank"
+            );
+            key(&mut r, &rt, &mut d, v, "M-y");
+            let popped = view_text(&rt, v);
+            let carets = caret_heads(&rt, v).len();
+            press(&mut r, &rt, &mut d, v, &["C-x", "u"]);
+            got.push((name, popped, carets, view_text(&rt, v)));
+        }
+        let want: Vec<_> = ["primary first", "primary middle", "primary last"]
+            .into_iter()
+            .map(|name| {
+                (
+                    name,
+                    "\n\nAAA1\nAAA2\nAAA3\n".to_owned(),
+                    3,
+                    "\n\nBBB1\nBBB2\nBBB3\n".to_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(got, want, "(where, after M-y, carets, after one undo)");
+    }
+
+    /// Several cursors with no configuration: `M-x search-select-all`.
+    #[tokio::test]
+    async fn emacs_yank_pop_works_on_the_cursors_of_search_select_all() {
+        let (rt, mut d, mut r, v) = setup_emacs();
+        r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "AAA\nBBB\nx x x")
+            .unwrap();
+        press(
+            &mut r,
+            &rt,
+            &mut d,
+            v,
+            &["M-<", "C-k", "C-n", "C-k", "C-s", "x", "<cr>"],
+        );
+        cmd(&mut r, &rt, &mut d, v, "search-select-all", &[]);
+        assert_eq!(caret_heads(&rt, v).len(), 3, "control: three cursors");
+        key(&mut r, &rt, &mut d, v, "C-y");
+        decline_clipboard(&rt, &mut d);
+        assert_eq!(view_text(&rt, v), "\n\nxBBB xBBB xBBB", "control: the yank");
+        key(&mut r, &rt, &mut d, v, "M-y");
+        assert_eq!(view_text(&rt, v), "\n\nxAAA xAAA xAAA");
+    }
+
+    /// An entry killed with several cursors has a slot for each of them.
+    #[tokio::test]
+    async fn emacs_yank_pop_gives_each_cursor_its_own_slot() {
+        let text = "p1\np2\np3\nq1\nq2\nq3\n";
+        let mut got = Vec::new();
+        for (name, downs, adds) in [
+            ("primary first", 0, ["cursor-below", "cursor-below"]),
+            ("primary middle", 1, ["cursor-above", "cursor-below"]),
+            ("primary last", 2, ["cursor-above", "cursor-above"]),
+        ] {
+            let (rt, mut d, mut r, v) = setup_emacs();
+            define_cursor_commands(&rt);
+            r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, text).unwrap();
+            key(&mut r, &rt, &mut d, v, "M-<");
+            for _ in 0..downs {
+                key(&mut r, &rt, &mut d, v, "C-n");
+            }
+            for add in adds {
+                cmd(&mut r, &rt, &mut d, v, add, &[]);
+            }
+            press(&mut r, &rt, &mut d, v, &["C-k", "C-n", "C-n", "C-n", "C-k"]);
+            assert_eq!(view_text(&rt, v), "\n\n\n\n\n\n", "{name}: two kills");
+            key(&mut r, &rt, &mut d, v, "C-y");
+            decline_clipboard(&rt, &mut d);
+            assert_eq!(view_text(&rt, v), "\n\n\nq1\nq2\nq3\n", "{name}: the yank");
+            key(&mut r, &rt, &mut d, v, "M-y");
+            let popped = view_text(&rt, v);
+            let carets = caret_heads(&rt, v).len();
+            press(&mut r, &rt, &mut d, v, &["C-x", "u"]);
+            got.push((name, popped, carets, view_text(&rt, v)));
+        }
+        let want: Vec<_> = ["primary first", "primary middle", "primary last"]
+            .into_iter()
+            .map(|name| {
+                (
+                    name,
+                    "\n\n\np1\np2\np3\n".to_owned(),
+                    3,
+                    "\n\n\nq1\nq2\nq3\n".to_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(got, want, "(where, after M-y, carets, after one undo)");
     }
 
     /// The unnamed register's first slot: the text of the last kill.
@@ -15214,6 +15500,183 @@ pub(crate) mod tests {
             rt.eval::<bool>("return FORCE == true and PATH == nil")
                 .unwrap()
         );
+    }
+
+    /// Project roots `a` (the default workspace) and `b`, each holding a
+    /// `shared.txt` that names its own root. Returns `b`'s root and the
+    /// view of the window showing workspace `b`.
+    fn two_workspaces(
+        rt: &LuaRuntime,
+        d: &mut Dispatcher,
+        r: &mut InputRouter,
+        v: ViewId,
+        base: &camino::Utf8Path,
+    ) -> (camino::Utf8PathBuf, ViewId) {
+        let (a, b) = (base.join("a"), base.join("b"));
+        for (root, text) in [(&a, "needle in A"), (&b, "needle in B")] {
+            fs_err::create_dir_all(root.join(".git")).unwrap();
+            fs_err::write(root.join("shared.txt"), text).unwrap();
+        }
+        install_project_search(rt, v, &a);
+        cmd(r, rt, d, v, "workspace-open", &[b.as_str()]);
+        let (_, w, _) = last_layout(rt);
+        set_state(rt, w, "normal");
+        (b, w)
+    }
+
+    #[tokio::test]
+    async fn project_search_from_list_commands_searches_the_acting_workspace() {
+        for via_list in [false, true] {
+            let (rt, mut d, mut r, v) = setup();
+            let dir = tempfile::tempdir().unwrap();
+            let base = fixture_root(&dir);
+            let (_b, w) = two_workspaces(&rt, &mut d, &mut r, v, &base);
+            if via_list {
+                cmd(&mut r, &rt, &mut d, w, "list-commands", &["project-search"]);
+                let (results, _, text) = results_window(&rt);
+                assert!(text.starts_with("project-search <pattern>"), "{text}");
+                key(&mut r, &rt, &mut d, results, "<cr>");
+            } else {
+                cmd(&mut r, &rt, &mut d, w, "project-search", &[]);
+            }
+            type_line(&mut r, &rt, &mut d, w, "needle");
+            drive_io(&rt, &mut d).await;
+            let (_, _, text) = results_window(&rt);
+            assert!(text.contains("needle in B"), "via_list={via_list}: {text}");
+        }
+    }
+
+    /// Run the `list-commands` row of `name` from the window `w`.
+    fn run_row(
+        rt: &LuaRuntime,
+        d: &mut Dispatcher,
+        r: &mut InputRouter,
+        w: ViewId,
+        name: &str,
+    ) -> mlua::Result<()> {
+        cmd(r, rt, d, w, "list-commands", &[name]);
+        let (results, _, text) = results_window(rt);
+        assert!(text.starts_with(name), "{text}");
+        r.feed_key(rt.lua(), d, TEST_CLIENT, results, "<cr>", None)
+            .map(|_| ())
+    }
+
+    #[tokio::test]
+    async fn describe_workspace_from_list_commands_describes_the_acting_one() {
+        let (rt, mut d, mut r, v) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let (_b, w) = two_workspaces(&rt, &mut d, &mut r, v, &fixture_root(&dir));
+        cmd(&mut r, &rt, &mut d, w, "describe-workspace", &[]);
+        assert!(
+            statuses(&rt).iter().any(|s| s.starts_with("b: ")),
+            "control"
+        );
+        let outcome = run_row(&rt, &mut d, &mut r, w, "describe-workspace");
+        assert!(outcome.is_ok(), "{outcome:?}");
+    }
+
+    #[tokio::test]
+    async fn workspace_close_from_list_commands_closes_the_acting_one() {
+        let (rt, mut d, mut r, v) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let (_b, w) = two_workspaces(&rt, &mut d, &mut r, v, &fixture_root(&dir));
+        let outcome = run_row(&rt, &mut d, &mut r, w, "workspace-close");
+        assert!(outcome.is_ok(), "{outcome:?}");
+    }
+
+    #[tokio::test]
+    async fn set_workspace_option_from_list_commands_sets_the_acting_workspace() {
+        let (rt, mut d, mut r, v) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let (_b, w) = two_workspaces(&rt, &mut d, &mut r, v, &fixture_root(&dir));
+        let _ = ui_effects(&rt);
+        run_row(&rt, &mut d, &mut r, w, "set-workspace-option").unwrap();
+        type_line(&mut r, &rt, &mut d, w, "indent_width");
+        type_line(&mut r, &rt, &mut d, w, "7");
+        let seen = messages(&rt);
+        assert!(
+            seen.iter().any(|m| m == "indent_width = 7 (workspace b)"),
+            "{seen:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_save_from_list_commands_saves_the_acting_workspace() {
+        let (rt, mut d, mut r, v) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let base = fixture_root(&dir);
+        rt.lua()
+            .globals()
+            .set("STATE", base.join("state").as_str())
+            .unwrap();
+        rt.exec("iota.paths.state = STATE").unwrap();
+        let (_b, w) = two_workspaces(&rt, &mut d, &mut r, v, &base);
+        let _ = ui_effects(&rt);
+        run_row(&rt, &mut d, &mut r, w, "session-save").unwrap();
+        drive_io(&rt, &mut d).await;
+        let seen = messages(&rt);
+        assert!(
+            seen.iter()
+                .any(|m| m.starts_with("saved ") && m.contains("sessions/b-")),
+            "{seen:?}"
+        );
+    }
+
+    /// The results window is reused across workspaces and its buffer stays
+    /// in the workspace it was first opened from, which is the root `<cr>`
+    /// resolves the relative path against.
+    #[tokio::test]
+    async fn a_reused_results_window_jumps_into_the_workspace_searched() {
+        let (rt, mut d, mut r, v) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let base = fixture_root(&dir);
+        let (a, b) = (base.join("a"), base.join("b"));
+        for (root, text) in [(&a, "needle in A"), (&b, "needle in B")] {
+            fs_err::create_dir_all(root.join(".git")).unwrap();
+            fs_err::write(root.join("shared.txt"), text).unwrap();
+        }
+        install_project_search(&rt, v, &a);
+        cmd(&mut r, &rt, &mut d, v, "project-search", &["needle"]);
+        drive_io(&rt, &mut d).await;
+        let (results, _, text) = results_window(&rt);
+        assert!(text.contains("needle in A"), "{text}");
+
+        // Back to the file window, as a user would.
+        press(&mut r, &rt, &mut d, results, &["C-w", "w"]);
+        let (_, back, _) = last_layout(&rt);
+        assert_eq!(back, v, "control: the origin window has focus");
+        cmd(&mut r, &rt, &mut d, v, "workspace-open", &[b.as_str()]);
+        let (_, w, _) = last_layout(&rt);
+        set_state(&rt, w, "normal");
+        cmd(&mut r, &rt, &mut d, w, "project-search", &["needle"]);
+        drive_io(&rt, &mut d).await;
+        let shown = view_text(&rt, results);
+        assert!(shown.contains("needle in B"), "control: {shown:?}");
+
+        let _ = ui_effects(&rt);
+        key(&mut r, &rt, &mut d, results, "<cr>");
+        drive_io(&rt, &mut d).await;
+        let (_, focused, _) = last_layout(&rt);
+        assert_eq!(view_text(&rt, focused), "needle in B");
+    }
+
+    /// The same stale workspace reached through `list-commands`: the rows
+    /// come from the default root and `<cr>` resolves them against the
+    /// root of the window the search was asked from.
+    #[tokio::test]
+    async fn a_search_from_list_commands_opens_the_file_its_row_shows() {
+        let (rt, mut d, mut r, v) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let (_b, w) = two_workspaces(&rt, &mut d, &mut r, v, &fixture_root(&dir));
+        run_row(&rt, &mut d, &mut r, w, "project-search").unwrap();
+        type_line(&mut r, &rt, &mut d, w, "needle");
+        drive_io(&rt, &mut d).await;
+        let (results, _, row) = results_window(&rt);
+        key(&mut r, &rt, &mut d, results, "<cr>");
+        drive_io(&rt, &mut d).await;
+        let (_, focused, _) = last_layout(&rt);
+        let opened = view_text(&rt, focused);
+        assert!(row.contains(&opened), "row {row:?} opened {opened:?}");
     }
 
     #[tokio::test]

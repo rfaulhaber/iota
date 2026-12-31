@@ -92,6 +92,7 @@ Every segment has an owner, the connection its output belongs to, or none.
 |-----------------------------------------------------+--------------------------------------------------------------|
 | status and message                                  | the owner; dropped if there is none                          |
 | status and message naming a buffer (={buffer = b}=) | every client with a window on the buffer                     |
+| a failed automatic session save                     | every client, or the next to connect if there is none        |
 | =iota.quit=                                         | removes the owner                                            |
 | =iota.shutdown=                                     | stops the server, with or without an owner                   |
 | prompt, clipboard read                              | the owner; with none, the command resumes with =nil= at once |

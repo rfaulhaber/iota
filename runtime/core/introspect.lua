@@ -185,6 +185,7 @@ local function origin_ctx(ctx, session)
       view = session.origin_view,
       buffer = session.origin_buffer,
       state = session.origin_view:state(),
+      workspace = iota.workspace.of(session.origin_buffer),
     }
   end
   return ctx

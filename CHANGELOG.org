@@ -45,6 +45,7 @@ The first tagged release. The 0.1.0 alpha was never tagged, so this section list
 - Closing the GUI window asks in the same cases. =gui.confirm_close = false= closes it without asking.
 - A daemon stopped by SIGTERM, SIGINT or SIGHUP saves its session and keeps unsaved changes for recovery. A second signal ends it at once.
 - A daemon keeps the last client's windows in its session after that client has left.
+- When a session cannot be saved automatically, a message says so.
 
 ** Windows and display
 - Soft wrap: with =display.wrap= on, a line wider than the window breaks at a space and continues on the next row. It is off by default, and can be set for everything, a workspace, a mode or one buffer. Vertical motions still go by line. The page keys repeat the line at the edge of the window, which may have been cut off.

@@ -47,13 +47,14 @@ After each input event and each resumed background task, the engine checks every
 - the view's editing state changes, for example when a modal package leaves insert state
 - the view shows a different buffer, or the view or buffer is gone
 - the caret is before the anchor or on another line
+- a deletion reached behind the start of the prefix
 - the text from the anchor to the caret holds a character that is not a word character, or is longer than 512 bytes
 
 A command-line session closes when the view leaves the state it opened in. The command line also dismisses it when the prefix becomes empty and when a history entry replaces the line.
 
 A session also closes on accept or dismiss, when another trigger replaces it, when its view is destroyed, when the global cancel command runs, and when every source has answered and none had a candidate.
 
-Deleting back past the start of the prefix does not close a buffer session. The anchor moves back with the caret, which leaves an empty prefix. Edits elsewhere, such as from another view of the buffer, also leave the session open while the text from anchor to caret is still a word.
+Deleting back to exactly the start of the prefix leaves the session open with an empty prefix, and one more deletion closes it. A second mark on the character before the anchor detects this: the deletion brings the two marks together. Edits elsewhere, such as from another view of the buffer, leave the session open while the text from anchor to caret is still a word.
 
 When the prefix changes and the session stays open, the candidates are ranked again and the selection is cleared.
 

@@ -131,6 +131,9 @@ end
 local function begin_session(ctx, opts)
   local on_select = opts and opts.on_select or nil
   local name = opts and opts.name or "Results"
+  -- A reused buffer stays in the workspace it was made for, so the root that
+  -- this fill's relative paths start from is kept here.
+  local root = (ctx.workspace or iota.workspace.current()):root()
   local previous = sessions[ctx.client]
   if previous then
     if is_refillable(ctx, previous) then
@@ -147,6 +150,7 @@ local function begin_session(ctx, opts)
       previous.origin_buffer = ctx.buffer
       previous.handle = nil
       previous.on_select = on_select
+      previous.root = root
       return previous
     end
     retire(ctx.client, previous)
@@ -172,6 +176,7 @@ local function begin_session(ctx, opts)
     generation = 1,
     handle = nil,
     on_select = on_select,
+    root = root,
   }
   sessions[ctx.client] = session
   return session
@@ -231,7 +236,7 @@ local function jump(ctx)
   end
   local target = path
   if not path:match("^/") then
-    local root = ctx.workspace and ctx.workspace:root()
+    local root = session and session.root or (ctx.workspace and ctx.workspace:root())
     if root then target = root .. "/" .. path end
   end
   -- Jump in the origin window when it is still on screen (else in this one):

@@ -18,14 +18,21 @@
 local this, last = {}, {}   -- view id → the command running / the one before
 local args = {}             -- view id → pending universal argument
 local active = {}           -- view id → the mark is active (a live region)
-local yanked = {}           -- view id → { from = mark, to = mark } of the last yank
+local yanked = {}           -- view id → the last yank's `{ from = mark, to = mark }`, one per cursor
+
+local function forget_yank(id)
+  for _, span in ipairs(yanked[id] or {}) do
+    span.from:free()
+    span.to:free()
+  end
+  yanked[id] = nil
+end
 
 iota.hook.add("view-closed", function(ev)
   if not (ev and ev.view) then return end
   local id = ev.view:id()
   this[id], last[id], args[id], active[id] = nil, nil, nil, nil
-  local y = yanked[id]
-  if y then y.from:free(); y.to:free(); yanked[id] = nil end
+  forget_yank(id)
 end, { id = "emacs.view-closed" })
 
 -- ── The universal argument ────────────────────────────────────────────────────
@@ -489,14 +496,13 @@ local function backward_kill_word(ctx)
 end
 
 -- Insert `entry` at every caret (slot i goes to cursor i if the counts match;
--- otherwise all slots are joined) and remember the inserted spans as marks so
--- `M-y` can replace them.
+-- otherwise all slots are joined) and remember each inserted span as a pair of
+-- marks, in cursor order, so `M-y` can replace them.
 local function insert_entry(ctx, entry)
   local id = ctx.view:id()
-  local old = yanked[id]
-  if old then old.from:free(); old.to:free(); yanked[id] = nil end
+  forget_yank(id)
   local cursors = ctx.view:cursors()
-  local edits, carets, from_marks = {}, {}, {}
+  local edits, carets, spans = {}, {}, {}
   for i, cur in ipairs(cursors) do
     local text = entry.slots[i]
     if text == nil or #entry.slots ~= #cursors then
@@ -504,19 +510,14 @@ local function insert_entry(ctx, entry)
     end
     edits[#edits + 1] = { op = "insert", at = cur.head, text = text }
     carets[i] = cur.head
-    from_marks[i] = cur.head
+    -- Stays in front of the text inserted at it.
+    spans[i] = { from = ctx.buffer:create_mark(cur.head, "before") }
   end
   ctx.view:apply_operator(edits, carets)
-  -- The primary's span is what yank-pop replaces; secondary spans follow
-  -- the same slot when the counts still match.
-  local primary_from = from_marks[1]
-  local primary_to
   for i, cur in ipairs(ctx.view:cursors()) do
-    if cur.primary then primary_from = from_marks[i]; primary_to = cur.head end
+    spans[i].to = ctx.buffer:create_mark(cur.head, "before")
   end
-  if primary_to then
-    yanked[id] = { from = ctx.buffer:create_mark(primary_from), to = ctx.buffer:create_mark(primary_to) }
-  end
+  yanked[id] = spans
 end
 
 -- `C-y`: the clipboard when the client has one and it differs from the head
@@ -538,21 +539,32 @@ local function yank(ctx)
   insert_entry(ctx, entry)
 end
 
--- `M-y`: valid only after a yank. Replaces the yanked text with the next-older
--- entry, rotating through the ring.
+-- `M-y`: valid only after a yank. Replaces what was yanked at every cursor with
+-- the next-older entry, rotating through the ring.
 local function yank_pop(ctx)
   local id = ctx.view:id()
   if last[id] ~= "yank" and last[id] ~= "yank-pop" then
     iota.message("Previous command was not a yank")
     return
   end
-  local span = yanked[id]
-  if not span or #ring.entries == 0 then return end
+  local spans = yanked[id]
+  if not spans or #ring.entries == 0 then return end
+  -- A core command, which is not recorded as the last one, may have changed
+  -- the cursors since.
+  if #spans ~= ctx.view:cursor_count() then
+    iota.message("Previous command was not a yank")
+    return
+  end
   ring.index = (ring.index + 1) % #ring.entries
   local entry = ring_entry(ring.index)
-  local from, to = span.from:position(), span.to:position()
+  local edits, carets = {}, {}
+  for i, span in ipairs(spans) do
+    local from = span.from:position()
+    edits[i] = { op = "delete", start = from, ["end"] = span.to:position() }
+    carets[i] = from
+  end
   ctx.view:begin_undo_group()
-  ctx.view:apply_operator({ { op = "delete", start = from, ["end"] = to } }, { from })
+  ctx.view:apply_operator(edits, carets)
   insert_entry(ctx, entry)
   ctx.view:end_undo_group()
 end

@@ -33,7 +33,7 @@ The client passes keys on without interpreting them, and the server's keymaps de
 - Ctrl and Alt are passed on. Super and Meta are both sent as Meta.
 - The named keys are Enter, Tab, Backspace, Delete, Insert, Escape, the arrows, Home, End, Page Up, Page Down and the function keys. Other keys are ignored.
 
-The client does not ask the terminal for an extended keyboard protocol, so only chords that the ordinary encoding can express arrive. In that encoding =C-i= is Tab, =C-m= is Enter, and =C-\=, =C-]=, =C-^= and =C-_= (often also Ctrl with =/=) arrive as =C-4= to =C-7=. A binding on the original chord does not fire.
+The client does not ask the terminal for an extended keyboard protocol, so only chords that the ordinary encoding can express arrive. In that encoding =C-i= is Tab and =C-m= is Enter, and a binding on the original chord does not fire. =C-\=, =C-]=, =C-^= and =C-_= are bytes of their own. Most terminals send the last one for Ctrl with =/= too, and Ctrl with =4= to =7= sends the same four. On Unix the client reports these bytes as the punctuation chords, so =C-4= to =C-7= never arrive.
 
 * Bracketed paste
 A paste from the terminal arrives as one block. Line endings are turned into LF, and the whole text is sent as one =TextInput=. It is inserted as a single edit, unless the view's state takes the text itself, as the command line and search do.
@@ -134,7 +134,7 @@ The window code never closes a view itself. The server closes a view once no cli
 ** Buffers in a window
 Changing the buffer a window shows gives the window a new view. The carets of the buffer left behind are remembered as marks, so the next window to show it starts there. Each window also remembers its previous buffer.
 
-The commands are =buffer [name or number]= (vim =:b=, emacs =C-x b=), =buffer-alternate= (vim =C-^=, which arrives here as =C-6= and is bound as that too), =buffer-next=, =buffer-prev=, =kill-buffer [name] [!]= and =list-buffers= (vim =:ls=, emacs =C-x C-b=). =kill-buffer= refuses a modified buffer without =!=. It keeps every window: each one showing the buffer goes to its previous buffer, or else to the next open buffer or a new scratch buffer. When Lua closes a buffer with =buf:close()=, a split loses the windows showing it, and a client's last window stays and moves on in the same way.
+The commands are =buffer [name or number]= (vim =:b=, emacs =C-x b=), =buffer-alternate= (vim =C-^=, bound as =C-6= too for clients that report the digit), =buffer-next=, =buffer-prev=, =kill-buffer [name] [!]= and =list-buffers= (vim =:ls=, emacs =C-x C-b=). =kill-buffer= refuses a modified buffer without =!=. It keeps every window: each one showing the buffer goes to its previous buffer, or else to the next open buffer or a new scratch buffer. When Lua closes a buffer with =buf:close()=, a split loses the windows showing it, and a client's last window stays and moves on in the same way.
 
 The jump list is described in =docs/keybinding_packages.org=.
 

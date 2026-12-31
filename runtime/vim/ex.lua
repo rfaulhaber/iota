@@ -227,6 +227,11 @@ local function convert_replacement(rep, eol)
   return table.concat(out)
 end
 
+-- `text` as a regular expression that matches exactly it.
+local function regex_literal(text)
+  return (text:gsub("[\\%.%+%*%?%(%)|%[%]{}%^%$#&%-~]", "\\%0"))
+end
+
 local function substitute(ctx)
   local args = ctx.args or {}
   local body = args.body or ""
@@ -249,7 +254,7 @@ local function substitute(ctx)
     end
     pattern = last.pattern
     if last.opts then
-      opts.regex = last.opts.regex ~= false
+      opts.regex = last.opts.regex or false
       opts.case_insensitive = last.opts.case_insensitive or false
       opts.whole_word = last.opts.whole_word or false
     end
@@ -269,9 +274,11 @@ local function substitute(ctx)
   end
 
   local buf = ctx.buffer
+  -- Always a regex search: a literal one inserts its replacement as it stands,
+  -- without expanding what `&` and `\1` were converted to.
   local spec = {
-    pattern = pattern,
-    regex = opts.regex,
+    pattern = opts.regex and pattern or regex_literal(pattern),
+    regex = true,
     case_insensitive = opts.case_insensitive,
     whole_word = opts.whole_word,
     first_per_line = not global,
@@ -302,7 +309,7 @@ local function substitute(ctx)
 
   replacement = convert_replacement(replacement, iota.vim.line_ending(buf, from))
   if confirm then
-    iota.search.replace_interactive(ctx, pattern, replacement, spec)
+    iota.search.replace_interactive(ctx, spec.pattern, replacement, spec)
     return
   end
 

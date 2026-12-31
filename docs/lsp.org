@@ -161,7 +161,7 @@ Rename and formatting apply the server's edits whatever the number of cursors, a
 
 The keys run =lsp-code-action-next=, =lsp-code-action-prev=, =lsp-code-action-apply= (which takes an entry number as an optional argument) and =lsp-code-action-cancel=. =pick= is a state because the packages bind these keys in their state keymaps, which outrank mode keymaps.
 
-An action may carry an edit, carry a command to run with =workspace/executeCommand=, or need =codeAction/resolve= first. When it has both an edit and a command, only the edit is applied. A command whose effect comes back as =workspace/applyEdit= changes nothing, because iota refuses that request.
+An action may carry an edit, carry a command to run with =workspace/executeCommand=, or need =codeAction/resolve= first. When it has both an edit and a command, only the edit is applied. An action is resolved once: if the answer has neither an edit nor a command, iota says =nothing to apply=. A command whose effect comes back as =workspace/applyEdit= changes nothing, because iota refuses that request.
 
 ** Confirmation
 Before applying a rename or code action, the editor may list the files in an "Edit preview" results window (=<path>  <n> edits  open|load=) and ask a question such as "Apply 4 edits in 2 files? (y/n)". The =lsp.confirm_edits= setting decides when:

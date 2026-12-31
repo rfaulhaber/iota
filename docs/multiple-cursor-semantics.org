@@ -115,7 +115,6 @@ Reindenting, including the reindent after =<cr>=, works on every cursor's line, 
 
 - =view:move= moves only the primary cursor. The arrow keys, =<home>= and =<end>= use it in base, cua and vim, so they leave the other cursors behind. vim's =h=, =j=, =k= and =l= and emacs's motions move every cursor.
 - Deleting or typing over overlapping selections in cua drops the delete of the one that begins earlier.
-- emacs =M-y= is written for one cursor. With several, it removes only the primary's earlier yank, and inserts the next entry at every cursor. If the primary is not the first cursor, the range it removes starts too early, so it also takes text before the yank.
 - There is no cap on the number of edits a command makes and no confirmation for a large one.
 
 * Tests
