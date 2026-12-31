@@ -5,6 +5,8 @@
 
 use iota_protocol::Place;
 
+use crate::ViewState;
+
 /// A row of the text: a logical line, and which of its rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub struct RowRef {
@@ -16,7 +18,10 @@ pub struct RowRef {
 pub struct Geometry<'a> {
     /// The window's height, in rows of text.
     pub rows: u32,
-    /// How many rows a line takes; `None` when the client does not hold it.
+    /// How many rows a line takes; `None` ends the walk there. A wrapped view
+    /// knows only the lines the client holds, and the server keeps some around
+    /// the window. An unwrapped one is sent no more than it shows, so it has to
+    /// answer for the others too: [`unwrapped_rows`].
     pub row_count: &'a dyn Fn(u64) -> Option<u32>,
     /// The caret's line, and its row within that line.
     pub caret: Option<(u64, u32)>,
@@ -30,6 +35,19 @@ impl Geometry<'_> {
     fn rows_of(&self, line: u64) -> Option<u32> {
         (self.row_count)(line).map(|rows| rows.max(1))
     }
+}
+
+/// The [`Geometry::row_count`] of an unwrapped `view` in a window of `rows`
+/// rows. Every line takes one, held or not: a scroll is answered with the lines
+/// of its new place. Only when the lines sent for the last place leave room in
+/// the window is there no line after them, so that several turns of the wheel
+/// before an answer do not run past the end. A window whose last row is the last
+/// line looks like any other, so a turn from there can, until the answer.
+pub fn unwrapped_rows(view: &ViewState, rows: u32) -> impl Fn(u64) -> Option<u32> + use<> {
+    let bottom = view.place.top_line.saturating_add(u64::from(rows));
+    let last_held = view.lines.last_key_value().map(|(&line, _)| line);
+    let last_line = last_held.filter(|&line| line + 1 < bottom);
+    move |line| last_line.is_none_or(|last| line <= last).then_some(1)
 }
 
 /// What the client tells the server of a window, in the terms of
@@ -96,8 +114,8 @@ impl WindowLayout {
     }
 
     /// Scroll by `rows`, towards the end of the text when positive, as far as
-    /// the lines held reach. The report is due even when nothing moved,
-    /// because a turn of the wheel ends the following.
+    /// [`Geometry::row_count`] has an answer. The report is due even when
+    /// nothing moved, because a turn of the wheel ends the following.
     pub fn wheel(&mut self, rows: i64, g: &Geometry) -> Report {
         self.fit(g);
         self.first = if rows < 0 {
@@ -109,8 +127,10 @@ impl WindowLayout {
         self.report((self.first.line, self.line_count(g)), true)
     }
 
-    /// The rows the window shows, from the top. Stops at the first line not
-    /// held, so there can be fewer than the window has room for.
+    /// The rows the window shows, from the top. Stops at the first line
+    /// [`Geometry::row_count`] has no answer for, so there can be fewer than the
+    /// window has room for. In an unwrapped view they can be of lines the client
+    /// does not hold yet, which are painted empty.
     pub fn visible(&self, g: &Geometry) -> Vec<RowRef> {
         let room = g.rows as usize;
         let mut visible = Vec::new();
@@ -149,8 +169,8 @@ impl WindowLayout {
     }
 
     /// Scroll the least distance that puts the caret's row in the window. A
-    /// caret on a line not held stays out of sight: there would be nothing to
-    /// paint around it.
+    /// caret on a line of unknown height stays out of sight: there would be
+    /// nothing to paint around it.
     fn show_caret(&mut self, g: &Geometry) {
         let Some((line, row)) = g.caret else { return };
         let Some(count) = g.rows_of(line) else { return };
@@ -185,7 +205,8 @@ impl WindowLayout {
     }
 }
 
-/// The row `rows` above `from`, or the topmost one that held lines lead to.
+/// The row `rows` above `from`, or the topmost one before a line of unknown
+/// height.
 fn up(from: RowRef, mut rows: u64, g: &Geometry) -> RowRef {
     let RowRef { mut line, mut row } = from;
     while rows > u64::from(row) {
@@ -203,7 +224,8 @@ fn up(from: RowRef, mut rows: u64, g: &Geometry) -> RowRef {
     }
 }
 
-/// The row `rows` below `from`, or the last one that held lines lead to.
+/// The row `rows` below `from`, or the last one before a line of unknown
+/// height.
 fn down(from: RowRef, mut rows: u64, g: &Geometry) -> RowRef {
     let RowRef { mut line, mut row } = from;
     let Some(mut count) = g.rows_of(line) else {
@@ -568,6 +590,31 @@ mod tests {
         layout.settle(&g);
         assert_eq!(layout.first(), at(1, 2));
         assert_eq!(layout.visible(&g), [at(1, 2), at(2, 0)]);
+    }
+
+    #[test]
+    fn an_unwrapped_view_knows_every_line_but_those_past_the_end() {
+        let view = |top_line, lines: std::ops::Range<u64>| ViewState {
+            place: place(top_line, 0, 0),
+            lines: lines.map(|line| (line, vec![])).collect(),
+            ..ViewState::default()
+        };
+        // A full window says nothing of what is below it.
+        let row_count = unwrapped_rows(&view(5, 5..9), 4);
+        assert!([0, 4, 8, 9, 500].map(row_count).iter().all(Option::is_some));
+        // One with room to spare ends where the text does.
+        let row_count = unwrapped_rows(&view(5, 5..8), 4);
+        assert_eq!(
+            [0, 7, 8, 500].map(row_count),
+            [Some(1), Some(1), None, None]
+        );
+
+        let row_count = unwrapped_rows(&view(5, 0..0), 4);
+        let mut layout = resting(at(5, 0), false);
+        layout.wheel(3, &window(4, &row_count, None));
+        assert_eq!(layout.first(), at(8, 0));
+        layout.wheel(-6, &window(4, &row_count, None));
+        assert_eq!(layout.first(), at(2, 0));
     }
 
     #[test]

@@ -371,7 +371,9 @@ impl Client {
     /// Fit `view`'s position to its lines as they are laid out, and report it
     /// to the server if that is due (docs/display.org DV-14, DV-15). To be
     /// called before painting. True when a report went out: one render will
-    /// answer it, after which the view is to be settled again.
+    /// answer it, after which the view is to be settled again. `g.row_count` may
+    /// only read from this client: a move it made of the same view would be
+    /// lost.
     pub fn settle(&self, view: ViewId, g: &Geometry) -> Result<bool, ClientError> {
         let report = self.move_layout(view, |layout| layout.settle(g)).flatten();
         self.send_report(view, report)
@@ -850,7 +852,7 @@ impl Client {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::layout::RowRef;
+    use crate::layout::{RowRef, unwrapped_rows};
     use iota_protocol::{CursorShape, HelloResult, ServerTransport, Window, WindowId, in_process};
 
     #[test]
@@ -1358,6 +1360,129 @@ mod tests {
         server_t.send(answer_at(1, 4)).unwrap();
         client.tick().unwrap();
         assert_eq!(first(&client), at(1, 0));
+    }
+
+    /// A file of 100 lines as the server shows it unwrapped: a window's height
+    /// of lines from its place, and no other.
+    struct UnwrappedFile {
+        client: Client,
+        server_t: ServerTransport,
+        height: u32,
+    }
+
+    impl UnwrappedFile {
+        const LINES: u64 = 100;
+
+        fn open(height: u32, top_line: u64) -> Self {
+            let (client, server_t) = connect_following(&["a"], 0);
+            let mut file = UnwrappedFile {
+                client,
+                server_t,
+                height,
+            };
+            file.render(top_line, 0);
+            file
+        }
+
+        fn render(&mut self, top_line: u64, report: u64) {
+            let end = (top_line + u64::from(self.height)).min(Self::LINES);
+            let lines = (top_line..end).map(|line| LineUpdate {
+                line,
+                spans: vec![],
+                hints: vec![],
+            });
+            let snapshot = ViewSnapshot {
+                view: ViewId(1),
+                version: 3,
+                place: Place {
+                    top_line,
+                    placement: 1,
+                    following: false,
+                    report,
+                },
+                lines: lines.collect(),
+                cursors: vec![],
+            };
+            self.server_t
+                .send(FromServer::Notification(ServerNotification::ViewSnapshot(
+                    snapshot,
+                )))
+                .unwrap();
+            self.client.tick().unwrap();
+        }
+
+        /// Turn the wheel, and return the first line it leads to.
+        fn wheel(&self, rows: i64) -> u64 {
+            let row_count = unwrapped_rows(self.client.view(ViewId(1)).unwrap(), self.height);
+            let g = Geometry {
+                rows: self.height,
+                row_count: &row_count,
+                caret: None,
+                reports: false,
+            };
+            assert!(self.client.wheel(ViewId(1), rows, &g).unwrap());
+            self.first()
+        }
+
+        fn first(&self) -> u64 {
+            self.client.layout_of(ViewId(1)).unwrap().first().line
+        }
+
+        /// Handle the oldest turn not yet answered, as the server does.
+        fn answer(&mut self) {
+            let FromClient::Notification(ClientNotification::ViewportMoved {
+                serial,
+                first_line,
+                ..
+            }) = self.server_t.recv().unwrap()
+            else {
+                unreachable!("expected ViewportMoved");
+            };
+            self.render(first_line.min(Self::LINES - 1), serial);
+        }
+    }
+
+    #[test]
+    fn an_unwrapped_window_scrolls_up_past_the_lines_it_holds() {
+        for height in [1, 24] {
+            let mut file = UnwrappedFile::open(height, 50);
+            assert_eq!(file.wheel(-3), 47, "{height} rows");
+            file.answer();
+            assert_eq!(file.first(), 47);
+            assert_eq!(file.wheel(-90), 0);
+            file.answer();
+            assert_eq!(file.first(), 0);
+        }
+    }
+
+    #[test]
+    fn turns_of_the_wheel_add_up_before_the_first_is_answered() {
+        for height in [1, 24] {
+            let mut file = UnwrappedFile::open(height, 50);
+            file.wheel(3);
+            assert_eq!(file.wheel(3), 56, "{height} rows");
+            file.answer();
+            assert_eq!(file.first(), 56);
+            file.answer();
+            assert_eq!(file.first(), 56);
+        }
+    }
+
+    #[test]
+    fn the_wheel_brings_the_last_line_to_the_top_and_no_further() {
+        let mut file = UnwrappedFile::open(24, 76);
+        assert_eq!(file.wheel(3), 79);
+        file.answer();
+        // The window has room below the last line, so the end is known.
+        for expected in [87, 95, 99, 99] {
+            assert_eq!(file.wheel(8), expected);
+        }
+        for _ in 0..4 {
+            file.answer();
+            assert_eq!(file.first(), 99);
+        }
+        assert_eq!(file.wheel(8), 99);
+        assert_eq!(file.wheel(-3), 96);
     }
 
     #[test]
