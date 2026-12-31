@@ -296,7 +296,7 @@ the GUI path.
 
 *Paint.* A per-line shaped-layout cache keyed by (line text, style
 run vector, font revision); =ViewDelta.lines= invalidates exactly the
-damaged entries, =truncate= evicts the tail, =StyleTableUpdate= maps
+damaged entries, =Place.lines= evicts the tail, =StyleTableUpdate= maps
 palette ids to colors at paint time (so a table update alone
 invalidates nothing). Paint order per window rect: background, text
 glyphs, caret(s) per =CursorStyle= shape, then chrome. The smooth-

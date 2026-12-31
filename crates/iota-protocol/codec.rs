@@ -89,7 +89,6 @@ mod tests {
                     report: 2,
                     lines: 9,
                 },
-                truncate: Some(3),
                 lines: vec![LineUpdate {
                     line: 0,
                     spans: vec![StyledSpan {

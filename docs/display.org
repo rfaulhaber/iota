@@ -142,6 +142,8 @@ Ryan decided the approach, that both clients are supported equally, the timing b
       modifiers: Modifiers,
   },
   #+end_src
+  =ViewDelta= has no =truncate=, because the client drops the lines it holds at or past =Place.lines=. =AttachView= and =DetachView= carry no view: the server attaches to the session's primary view and detaches to the client's own, whatever a client would name. A request that names a view can be added as an enum arm once views can be listed.
+
   A (2, x) client is refused at =Hello= with =IncompatibleVersion=, as any other major is. No migration ships, because no release has carried (2, x).
 
   /Rationale:/ =MouseEvent= names a line because a row of the window identifies one only while every line takes one row. =ViewportMoved= and =Place= are what DV-13 to DV-15 need to tell a scroll from an edit. =Place.lines= is there because a client cannot tell the end of the text from the end of what it was sent (text that ends in a newline has one more line after it, an empty one, and an empty buffer has that line only), and because structs are positional: a scroll bar will need it, and adding it to =Place= after the 1.0 tag would take another major bump.

@@ -1396,7 +1396,6 @@ mod tests {
                             view: ViewId(1),
                             version: 2 + i,
                             place: Place::default(),
-                            truncate: None,
                             lines: vec![],
                             cursors: vec![],
                         },

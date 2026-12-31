@@ -155,12 +155,9 @@ pub struct ViewDelta {
     pub view: ViewId,
     /// The buffer version this delta produces.
     pub version: u64,
+    /// The client drops the lines it holds at or past [`Place::lines`]; no
+    /// entry of `lines` names them.
     pub place: Place,
-    /// Total line count after this delta when the buffer may have shrunk: the
-    /// client evicts cached lines at or beyond it. `None` = no eviction
-    /// needed. A sparse line cache cannot otherwise learn that a tail line
-    /// disappeared (DESIGN §6.3).
-    pub truncate: Option<u64>,
     /// Damaged lines, by logical index — only the lines that changed.
     pub lines: Vec<LineUpdate>,
     /// The view's full cursor set after this delta is applied.

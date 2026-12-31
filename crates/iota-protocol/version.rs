@@ -66,11 +66,13 @@ impl ProtocolVersion {
 /// (docs/display.org DV-2). [`LineHint`] on lines and panel rows and
 /// [`ViewHint`] on [`ViewInfo`] say how text may be drawn, and a view may
 /// carry a `name`; [`Style`] gains the `attrs` bits; [`Place`] replaces
-/// `ViewSnapshot`'s `top_line` and `ViewDelta`'s `scroll`; a mouse event
-/// names a line instead of a window row; [`ViewportMoved`] carries what tells
-/// a scroll from a layout report; [`PanelClick`] and `Panel`'s `serial` let a
-/// panel answer the mouse. Most of these are struct fields, so the bump is
-/// breaking. The hint lists exist so that the next visual is an enum arm.
+/// `ViewSnapshot`'s `top_line` and `ViewDelta`'s `scroll` and `truncate`; a
+/// mouse event names a line instead of a window row; `AttachView` and
+/// `DetachView` lose a `view` the server ignored; [`ViewportMoved`] carries
+/// what tells a scroll from a layout report; [`PanelClick`] and `Panel`'s
+/// `serial` let a panel answer the mouse. Most of these are struct fields, so
+/// the bump is breaking. The hint lists exist so that the next visual is an
+/// enum arm.
 ///
 /// [`Style`]: crate::render::Style
 /// [`ServerNotification::PanelUpdate`]: crate::message::ServerNotification::PanelUpdate
@@ -96,7 +98,7 @@ pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::new(3, 0);
 /// deliberate act the freeze requires: a post-freeze wire change must bump
 /// `PROTOCOL_VERSION`, regenerate the affected pins, and recompute this
 /// digest from the new corpus. There is no other way to make the test pass.
-pub const GOLDEN_CORPUS_DIGEST: u64 = 0xb661a63a7222a761;
+pub const GOLDEN_CORPUS_DIGEST: u64 = 0xaa8a7e695cb87dee;
 
 #[cfg(test)]
 mod tests {
@@ -128,6 +130,6 @@ mod tests {
     #[test]
     fn the_wire_is_3_0() {
         assert_eq!(PROTOCOL_VERSION, ProtocolVersion::new(3, 0));
-        assert_eq!(GOLDEN_CORPUS_DIGEST, 0xb661a63a7222a761);
+        assert_eq!(GOLDEN_CORPUS_DIGEST, 0xaa8a7e695cb87dee);
     }
 }

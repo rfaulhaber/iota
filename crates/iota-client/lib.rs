@@ -138,11 +138,9 @@ impl ViewState {
     fn apply_delta(&mut self, delta: ViewDelta) {
         self.version = delta.version;
         self.place = delta.place;
-        if let Some(truncate) = delta.truncate {
-            // The buffer shrank: drop cached lines past its new end.
-            self.lines.split_off(&truncate);
-            self.line_hints.split_off(&truncate);
-        }
+        // The buffer may have shrunk, and only its line count says so.
+        self.lines.split_off(&delta.place.lines);
+        self.line_hints.split_off(&delta.place.lines);
         for line in delta.lines {
             self.set_line(line);
         }
@@ -435,13 +433,10 @@ impl Client {
     /// scroll as the client that owns it (tmux-style). Blocks for the attach
     /// response and the initial render, and returns the mirrored view's id.
     pub fn mirror(&mut self) -> Result<ViewId, ClientError> {
-        // The `view` field is advisory for the single primary (F-3): the server
-        // attaches to its primary regardless.
-        let target = self.primary_view().map(|(id, _)| id).unwrap_or(ViewId(0));
         let id = self.alloc_request_id();
         self.transport.send(FromClient::Request {
             id,
-            request: ClientRequest::AttachView { view: target },
+            request: ClientRequest::AttachView,
         })?;
         let attached = loop {
             match self.transport.recv()? {
@@ -471,11 +466,7 @@ impl Client {
     /// it back the rows a split had taken. When the own view is gone, the
     /// layout brings the focus back to where it was.
     pub fn detach(&mut self) -> Result<(), ClientError> {
-        // `view` is advisory (like AttachView's, F-3): detach always means
-        // "back to own view," so the server doesn't need it to resolve the
-        // target. Send the currently focused view for symmetry with mirror.
-        let view = self.primary_view().map(|(id, _)| id).unwrap_or(ViewId(0));
-        self.notify(ClientNotification::DetachView { view })?;
+        self.notify(ClientNotification::DetachView)?;
         // The first view ever announced is this connection's own (from
         // Hello); subsequent views (e.g. a mirrored one) were appended after.
         self.focused = self.view_order.first().copied();
@@ -920,11 +911,15 @@ mod tests {
 
     #[test]
     fn delta_patches_cached_lines() {
+        let place = Place {
+            lines: 1,
+            ..Place::default()
+        };
         let mut state = ViewState::default();
         state.apply_snapshot(ViewSnapshot {
             view: ViewId(1),
             version: 1,
-            place: Place::default(),
+            place,
             lines: vec![LineUpdate {
                 line: 0,
                 spans: vec![StyledSpan {
@@ -944,8 +939,7 @@ mod tests {
         state.apply_delta(ViewDelta {
             view: ViewId(1),
             version: 2,
-            place: Place::default(),
-            truncate: None,
+            place,
             lines: vec![LineUpdate {
                 line: 0,
                 spans: vec![StyledSpan {
@@ -966,8 +960,12 @@ mod tests {
     }
 
     #[test]
-    fn truncate_evicts_cached_tail_lines() {
+    fn a_delta_drops_the_cached_lines_past_the_end() {
         let mut state = ViewState::default();
+        let place = |lines: u64| Place {
+            lines,
+            ..Place::default()
+        };
         let line = |i: u64, s: &str| LineUpdate {
             line: i,
             spans: vec![StyledSpan {
@@ -979,18 +977,17 @@ mod tests {
         state.apply_snapshot(ViewSnapshot {
             view: ViewId(1),
             version: 1,
-            place: Place::default(),
+            place: place(3),
             lines: vec![line(0, "one"), line(1, "two"), line(2, "three")],
             cursors: vec![],
         });
 
-        // A structural delete joined lines 0 and 1: the buffer now has two
-        // lines, and the stale cached line 2 must go.
+        // Joining lines 0 and 1 leaves the buffer two lines long, and the
+        // cached line 2 must go.
         state.apply_delta(ViewDelta {
             view: ViewId(1),
             version: 2,
-            place: Place::default(),
-            truncate: Some(2),
+            place: place(2),
             lines: vec![line(0, "onetwo"), line(1, "three")],
             cursors: vec![],
         });
@@ -1000,7 +997,7 @@ mod tests {
     }
 
     #[test]
-    fn a_delta_replaces_a_lines_hints_and_truncation_drops_them() {
+    fn a_delta_replaces_a_lines_hints_and_drops_those_past_the_end() {
         let line = |i: u64, hints: Vec<LineHint>| LineUpdate {
             line: i,
             spans: vec![],
@@ -1038,8 +1035,7 @@ mod tests {
         state.apply_delta(ViewDelta {
             view: ViewId(1),
             version: 2,
-            place,
-            truncate: Some(1),
+            place: Place { lines: 1, ..place },
             lines: vec![line(0, vec![])],
             cursors: vec![],
         });
@@ -1097,7 +1093,7 @@ mod tests {
 
             let FromClient::Request {
                 id,
-                request: ClientRequest::AttachView { .. },
+                request: ClientRequest::AttachView,
             } = server_t.recv().unwrap()
             else {
                 unreachable!("expected AttachView");
@@ -1114,12 +1110,10 @@ mod tests {
 
             // Detach is fire-and-forget (P4-17): only a notification arrives,
             // no response is expected or sent.
-            let FromClient::Notification(ClientNotification::DetachView { view }) =
-                server_t.recv().unwrap()
+            let FromClient::Notification(ClientNotification::DetachView) = server_t.recv().unwrap()
             else {
                 unreachable!("expected DetachView");
             };
-            view
         });
 
         let mut client = Client::connect(client_t, "test").unwrap();
@@ -1130,11 +1124,10 @@ mod tests {
 
         client.detach().unwrap();
         // No round trip: focus flips immediately, before the server ever sees
-        // the notification the assertion below waits on.
+        // the notification.
         assert_eq!(client.primary_view().unwrap().0, ViewId(1));
 
-        // The advisory `view` field names the view being left (the mirror).
-        assert_eq!(fake_server.join().unwrap(), ViewId(2));
+        fake_server.join().unwrap();
     }
 
     #[test]
@@ -1194,7 +1187,6 @@ mod tests {
                             report: 1,
                             lines: 100,
                         },
-                        truncate: None,
                         lines: vec![],
                         cursors: vec![],
                     },
@@ -1306,7 +1298,6 @@ mod tests {
                 report,
                 lines: 4,
             },
-            truncate: None,
             lines: vec![],
             cursors: vec![],
         }))

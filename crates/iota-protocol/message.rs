@@ -28,8 +28,9 @@ pub enum ClientRequest {
         client_name: String,
         version: ProtocolVersion,
     },
-    /// Attach a window to an existing view for mirroring (shared view, §3.2).
-    AttachView { view: ViewId },
+    /// Mirror the session's primary view (shared view, §3.2). The response
+    /// names it.
+    AttachView,
 }
 
 /// A fire-and-forget client notification (DESIGN §6.2).
@@ -82,10 +83,8 @@ pub enum ClientNotification {
         command: String,
         args: Vec<String>,
     },
-    /// Release a window's attachment to a view.
-    DetachView {
-        view: ViewId,
-    },
+    /// Go back from the mirrored view to the one `Hello` opened.
+    DetachView,
     /// The client is going away cleanly.
     Goodbye,
 }
@@ -160,7 +159,7 @@ pub enum ServerRequest {
 pub enum ServerResponse {
     /// Answer to [`ClientRequest::Hello`].
     Hello(HelloResult),
-    /// Answer to [`ClientRequest::AttachView`]; echoes the attached view.
+    /// Answer to [`ClientRequest::AttachView`]; names the attached view.
     AttachView { view: ViewId },
 }
 

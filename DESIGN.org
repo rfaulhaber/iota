@@ -280,10 +280,9 @@ Neovim's UI-protocol history:
 - Deltas are *per view*, scoped to the lines the view was sent, and
   *line-based*: a =ViewDelta= carries the buffer version it produces, the
   window's =Place=, a list of
-  =(line_index, styled_spans, hints)= replacements for damaged lines only, and a
-  =truncate= line count when the buffer shrank (the client evicts cached
-  lines at or beyond it — a sparse line cache can't otherwise learn that a
-  tail line disappeared).
+  =(line_index, styled_spans, hints)= replacements for damaged lines only. The
+  client drops the cached lines at or past =Place.lines= (a sparse line cache
+  can't otherwise learn that a tail line disappeared).
 - Damage is tracked in the core, on the buffer's single mutation path, so
   undo/redo replays damage lines exactly like forward edits. Non-structural
   edits damage the line they touch; a structural edit (the line count

@@ -116,7 +116,6 @@ fn view_delta_notification() {
             view: ViewId(0),
             version: 1,
             place: Place::default(),
-            truncate: None,
             lines: vec![LineUpdate {
                 line: 0,
                 spans: vec![StyledSpan {
@@ -131,7 +130,7 @@ fn view_delta_notification() {
                 primary: true,
             }],
         })),
-        "81ac4e6f74696669636174696f6e81a95669657744656c7461960001950000c20000c09193009192a161009091930001c3",
+        "81ac4e6f74696669636174696f6e81a95669657744656c7461950001950000c200009193009192a161009091930001c3",
     );
 }
 
@@ -215,7 +214,6 @@ fn highlighted_view_delta_notification() {
             view: ViewId(0),
             version: 2,
             place: Place::default(),
-            truncate: None,
             lines: vec![LineUpdate {
                 line: 0,
                 spans: vec![
@@ -240,7 +238,7 @@ fn highlighted_view_delta_notification() {
                 primary: true,
             }],
         })),
-        "81ac4e6f74696669636174696f6e81a95669657744656c7461960002950000c20000c09193009392a2666e0192a1200092a46d61696e029091930007c3",
+        "81ac4e6f74696669636174696f6e81a95669657744656c7461950002950000c200009193009392a2666e0192a1200092a46d61696e029091930007c3",
     );
 }
 
@@ -515,9 +513,9 @@ fn attach_view_request() {
     assert_golden(
         &FromClient::Request {
             id: RequestId(1),
-            request: ClientRequest::AttachView { view: ViewId(3) },
+            request: ClientRequest::AttachView,
         },
-        "81a752657175657374920181aa417474616368566965779103",
+        "81a7526571756573749201aa41747461636856696577",
     );
 }
 
@@ -537,8 +535,8 @@ fn attach_view_response() {
 #[test]
 fn detach_view_notification() {
     assert_golden(
-        &FromClient::Notification(ClientNotification::DetachView { view: ViewId(2) }),
-        "81ac4e6f74696669636174696f6e81aa446574616368566965779102",
+        &FromClient::Notification(ClientNotification::DetachView),
+        "81ac4e6f74696669636174696f6eaa44657461636856696577",
     );
 }
 
@@ -698,11 +696,10 @@ fn view_delta_carries_its_place() {
             view: ViewId(0),
             version: 1,
             place: SCROLLED,
-            truncate: None,
             lines: Vec::new(),
             cursors: Vec::new(),
         })),
-        "81ac4e6f74696669636174696f6e81a95669657744656c7461960001950402c209cd012cc09090",
+        "81ac4e6f74696669636174696f6e81a95669657744656c7461950001950402c209cd012c9090",
     );
 }
 

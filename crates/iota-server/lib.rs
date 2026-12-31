@@ -2278,10 +2278,8 @@ fn handle_request(
         }
         // Mirror the session's primary view (F-3, DESIGN §3.2): the client's
         // focused window re-points to the shared primary view, so it sees the
-        // same cursors and scroll as the client that owns it. (F-3 supports the
-        // one primary; naming arbitrary shared views needs a view-enumeration
-        // message, deferred — so the request's `view` field is unused here.)
-        ClientRequest::AttachView { .. } => {
+        // same cursors and scroll as the client that owns it.
+        ClientRequest::AttachView => {
             // P4-20: mirroring needs a negotiated connection; before `Hello`
             // no version was agreed.
             if conn.negotiated.is_none() {
@@ -2559,16 +2557,14 @@ fn handle_notification(
         }
         // P4-17: re-point focus to this connection's own view (the one its
         // `Hello` opened) and drop every other wire id: the mirror's, and those
-        // of a split around it. The message's `view` field is advisory (like
-        // AttachView's, F-3) — detach always means "back to own view" until view
-        // enumeration exists, so it is ignored. No reply: the after-input render
+        // of a split around it. No reply: the after-input render
         // on this path re-syncs the own view — a full snapshot if the buffer
         // changed underneath, else (like any no-op input) a cursor-only delta
         // that also re-announces the own view as focused. Without an own view to
         // go back to (it was closed, or went with its buffer while this client
         // looked elsewhere) the focus stays. The client flips its own without
         // asking, so it is told the layout in every case.
-        ClientNotification::DetachView { .. } => {
+        ClientNotification::DetachView => {
             let is_open = |core| {
                 let editor = runtime.lua().app_data_ref::<Editor>();
                 editor.is_some_and(|editor| editor.view(core).is_some())
@@ -3216,7 +3212,6 @@ mod tests {
             FromServer::Notification(ServerNotification::ViewDelta(delta)) => {
                 assert_eq!(delta.version, 1);
                 assert_eq!(delta.lines.len(), 1);
-                assert_eq!(delta.truncate, None);
                 let text: String = delta.lines[0]
                     .spans
                     .iter()
@@ -3275,10 +3270,10 @@ mod tests {
         handle.join().unwrap().unwrap();
     }
 
-    /// A structural edit (line count changes) reports `truncate` so the
-    /// client can evict stale cached tail lines.
+    /// The client drops the cached lines past the end by the line count of the
+    /// same delta.
     #[test]
-    fn structural_edit_delta_reports_truncate() {
+    fn a_structural_edits_delta_carries_the_line_count() {
         let (client, server) = in_process();
         let handle = std::thread::spawn(move || Server::new().unwrap().run(server));
 
@@ -3292,7 +3287,7 @@ mod tests {
 
         match client.recv().unwrap() {
             FromServer::Notification(ServerNotification::ViewDelta(delta)) => {
-                assert_eq!(delta.truncate, Some(2));
+                assert_eq!(delta.place.lines, 2);
                 let texts: Vec<String> = delta
                     .lines
                     .iter()
@@ -4238,9 +4233,7 @@ mod tests {
         client_b
             .send(FromClient::Request {
                 id: RequestId(1),
-                request: ClientRequest::AttachView {
-                    view: WireViewId(0),
-                },
+                request: ClientRequest::AttachView,
             })
             .unwrap();
         client_a.send(text_input("mirrored")).unwrap();
@@ -4295,9 +4288,7 @@ mod tests {
         client
             .send(FromClient::Request {
                 id: RequestId(1),
-                request: ClientRequest::AttachView {
-                    view: iota_protocol::ViewId(0),
-                },
+                request: ClientRequest::AttachView,
             })
             .unwrap();
         loop {
@@ -4909,9 +4900,7 @@ mod tests {
         mirror(&client_b); // B focuses A's primary; shared caret at col 2.
 
         client_b
-            .send(FromClient::Notification(ClientNotification::DetachView {
-                view: iota_protocol::ViewId(0),
-            }))
+            .send(FromClient::Notification(ClientNotification::DetachView))
             .unwrap();
         client_b.send(char_key('Z')).unwrap();
 
@@ -4954,9 +4943,7 @@ mod tests {
         client_b
             .send(FromClient::Request {
                 id: RequestId(1),
-                request: ClientRequest::AttachView {
-                    view: iota_protocol::ViewId(0),
-                },
+                request: ClientRequest::AttachView,
             })
             .unwrap();
         let (_, text, column) = loop {
@@ -5012,9 +4999,7 @@ mod tests {
         client
             .send(FromClient::Request {
                 id: RequestId(3),
-                request: ClientRequest::AttachView {
-                    view: iota_protocol::ViewId(0),
-                },
+                request: ClientRequest::AttachView,
             })
             .unwrap();
         match client.recv().unwrap() {
@@ -5991,9 +5976,7 @@ mod tests {
         client_b
             .send(FromClient::Request {
                 id: RequestId(1),
-                request: ClientRequest::AttachView {
-                    view: iota_protocol::ViewId(0),
-                },
+                request: ClientRequest::AttachView,
             })
             .unwrap();
         assert_eq!(
@@ -6126,8 +6109,7 @@ mod tests {
         }
 
         fn attach(&mut self, client: usize) {
-            let view = WireViewId(0);
-            self.request(client, ClientRequest::AttachView { view });
+            self.request(client, ClientRequest::AttachView);
         }
 
         fn request(&mut self, client: usize, request: ClientRequest) {
@@ -6385,9 +6367,9 @@ mod tests {
             [
                 (11, 2, 162, 602575661),
                 (16, 7, 167, 3032257932),
-                (11, 7, 28, 4167262731),
+                (11, 7, 27, 3956559370),
                 (1, 1, 161, 1146269310),
-                (1, 1, 28, 205974166),
+                (1, 1, 27, 290238981),
                 (31, 22, 170, 1015882438),
                 (31, 22, 274, 669044482),
                 (41, 32, 173, 768681877),
@@ -6396,9 +6378,9 @@ mod tests {
         assert_eq!(
             emacs,
             [
-                (1, 0, 28, 1254628070),
-                (9, 0, 28, 1402213262),
-                (1, 0, 28, 1254628070),
+                (1, 0, 27, 1424866025),
+                (9, 0, 27, 3425022401),
+                (1, 0, 27, 1424866025),
                 (11, 2, 162, 602575661),
             ]
         );
@@ -6471,12 +6453,11 @@ mod tests {
 
         stage.send(1, execute("split"));
         stage.attach(1);
-        let mirror = stage.focused(1);
-        assert_eq!(stage.conn(1).rows_of(mirror), 40);
+        assert_eq!(stage.conn(1).rows_of(stage.focused(1)), 40);
         assert_eq!(visible_views(stage.conn(1)).len(), 1);
 
         stage.send(1, execute("split"));
-        let detach = ClientNotification::DetachView { view: mirror };
+        let detach = ClientNotification::DetachView;
         stage.send(1, FromClient::Notification(detach));
         let own = stage.focused(1);
         assert_eq!(Some(own), stage.conn(1).own_view);
@@ -6496,10 +6477,7 @@ mod tests {
             let editor = stage.serve.runtime.lua().app_data_ref::<Editor>().unwrap();
             (stage.held(), editor.view_ids().count())
         };
-        let detach = || {
-            let view = WireViewId(0);
-            FromClient::Notification(ClientNotification::DetachView { view })
-        };
+        let detach = || FromClient::Notification(ClientNotification::DetachView);
         let alone = held(&stage);
         let other = stage.join();
         let own = stage.focused(other);
@@ -6678,8 +6656,7 @@ mod tests {
         assert_ne!(mirrored, two);
         stage.attach(other);
         assert_eq!(stage.held(), mirrored, "attached again");
-        let view = stage.focused(other);
-        let detach = ClientNotification::DetachView { view };
+        let detach = ClientNotification::DetachView;
         stage.send(other, FromClient::Notification(detach));
         assert_eq!(stage.held(), two, "detached");
 
@@ -7115,9 +7092,9 @@ mod tests {
             report: 1,
             lines: 201,
         };
-        let delta = |version, truncate: Option<u64>, lines: Vec<(u64, String)>, cursor| {
+        let delta = |version, count, lines: Vec<(u64, String)>, cursor| {
             let place = Place {
-                lines: truncate.unwrap_or(place.lines),
+                lines: count,
                 ..place
             };
             let line = |(line, text)| LineUpdate {
@@ -7133,7 +7110,6 @@ mod tests {
                 view: WireViewId(0),
                 version,
                 place,
-                truncate,
                 lines: lines.into_iter().map(line).collect(),
                 cursors: vec![iota_protocol::CursorMarker {
                     line: line_at,
@@ -7147,7 +7123,7 @@ mod tests {
             let encode = |sent| iota_protocol::encode(&message(sent)).unwrap();
             messages.iter().map(encode).collect()
         };
-        let typed = delta(2, None, vec![(1, "xline 1".to_owned())], (1, 1));
+        let typed = delta(2, 201, vec![(1, "xline 1".to_owned())], (1, 1));
         assert_eq!(bytes(&stage.seen[0].sent), bytes(&[typed]));
 
         // A line split in two renumbers those below it, as far as the window
@@ -7156,7 +7132,7 @@ mod tests {
         let below = (3..11).map(|line| (line, format!("line {}", line - 1)));
         let lines = [(1, "x".to_owned()), (2, "line 1".to_owned())];
         let lines = lines.into_iter().chain(below).collect();
-        let split = delta(3, Some(202), lines, (2, 0));
+        let split = delta(3, 202, lines, (2, 0));
         assert_eq!(bytes(&stage.seen[0].sent), bytes(&[split]));
     }
 
@@ -7584,9 +7560,7 @@ mod tests {
             );
             assert_eq!((stage.top(0), stage.top(1)), (50, 50));
             stage.wheel_to(scrolling, 52);
-            let back = ClientNotification::DetachView {
-                view: stage.focused(0),
-            };
+            let back = ClientNotification::DetachView;
             stage.send(0, FromClient::Notification(back));
             assert_eq!(stage.focused(0), own);
             assert_eq!(stage.top(0), 52, "scrolled by {scrolling}");
@@ -8188,9 +8162,7 @@ mod tests {
         client_b
             .send(FromClient::Request {
                 id: RequestId(1),
-                request: ClientRequest::AttachView {
-                    view: iota_protocol::ViewId(0),
-                },
+                request: ClientRequest::AttachView,
             })
             .unwrap();
         assert!(

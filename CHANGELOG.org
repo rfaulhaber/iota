@@ -547,7 +547,7 @@ A whole-project review for bugs, security and performance ran before the tag. Wh
   (=PanelUpdate=/=PanelClose=, =Panel=/=PanelAnchor=/=PanelRow=) backing
   completion's popup. Enum arms are name-keyed, so the addition is
   additive.
-- Wire 2.1 → 3.0 (DS-1), breaking: the display vocabulary. Lines, panel rows and views carry lists of drawing hints, a view can carry a name, and a style has bits for dim and reverse. Every render says where its window is scrolled to, how many lines the buffer has and which of the client's scroll reports it answers. A mouse event names a line of the buffer instead of a row of the window, and there is a message for a click on a panel row. A (2, x) client is refused when it connects.
+- Wire 2.1 → 3.0 (DS-1), breaking: the display vocabulary. Lines, panel rows and views carry lists of drawing hints, a view can carry a name, and a style has bits for dim and reverse. Every render says where its window is scrolled to, how many lines the buffer has and which of the client's scroll reports it answers. A mouse event names a line of the buffer instead of a row of the window, and there is a message for a click on a panel row. A delta no longer carries a separate line count for the lines to drop, and =AttachView= and =DetachView= no longer name a view, which the server ignored. A (2, x) client is refused when it connects.
 - All three bumps done under the beta interoperability waiver, which ends when 1.0 is tagged, and re-pinned in the golden-message corpus.
 
 ** Fixed (2026-11-03 CI — macOS and Windows, round 5)

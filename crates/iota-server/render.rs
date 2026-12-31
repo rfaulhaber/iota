@@ -6,8 +6,7 @@
 //! §6.3). The delta covers the buffer's accumulated damage — merged with
 //! highlight damage, since a reparse can recolor lines no edit touched
 //! (docs/treesitter.org §6) — clamped to the lines the client holds
-//! ([`sent_range`]), and carries a `truncate` count when a structural edit may
-//! have shrunk the buffer. Scrolling re-snapshots.
+//! ([`sent_range`]). Scrolling re-snapshots.
 //!
 //! Everything here takes `&Lua` rather than `&mut Editor`: the highlight
 //! layer keeps its own app-data state beside the editor's, so borrows are
@@ -206,15 +205,13 @@ pub(crate) fn render(
         ));
     }
 
-    let (total, indices) = {
+    let indices: Vec<usize> = {
         let editor = lua.app_data_ref::<Editor>()?;
         let buffer = editor.buffer(buffer_id)?;
-        let total = buffer.len_lines();
-        let indices: Vec<usize> =
-            sent_range(place.top_line as usize, rows as usize, hints.wrap, total)
-                .filter(|&index| damage.contains(index))
-                .collect();
-        (total, indices)
+        let (top, total) = (place.top_line as usize, buffer.len_lines());
+        sent_range(top, rows as usize, hints.wrap, total)
+            .filter(|&index| damage.contains(index))
+            .collect()
     };
     let spans = highlight::line_spans(lua, buffer_id, &indices);
     let selection_style = selection_style(lua, selection_sig);
@@ -243,10 +240,6 @@ pub(crate) fn render(
         view: wire_view,
         version,
         place,
-        // A structural edit may have shrunk the buffer; over-reporting is
-        // harmless (the client evicts nothing when no cached line is past
-        // the end).
-        truncate: damage.from.map(|_| total as u64),
         lines,
         cursors: cursor_markers(view, buffer),
     };

@@ -738,6 +738,7 @@ mod tests {
             let states: Vec<_> = shown
                 .filter_map(|w| Some((w.view, self.client.view(w.view)?.clone())))
                 .collect();
+            let state_of = |view| &states.iter().find(|(id, _)| *id == view).unwrap().1;
             let server = &self.server;
             std::thread::scope(|scope| {
                 let answering = scope.spawn(move || {
@@ -755,11 +756,8 @@ mod tests {
                                 first_line,
                                 by_user: false,
                                 ..
-                            } => {
-                                let (_, state) = states.iter().find(|(id, _)| *id == view).unwrap();
-                                granted(view, state, first_line, serial)
-                            }
-                            _ => nothing_changed(),
+                            } => granted(view, state_of(view), first_line, serial),
+                            _ => nothing_changed(state_of(ViewId(1))),
                         };
                         sent.push(notification);
                         server.send(answer).unwrap();
@@ -777,13 +775,15 @@ mod tests {
         }
     }
 
-    /// A render that leaves what the client shows as it was.
-    fn nothing_changed() -> FromServer {
+    /// A render that leaves what the client shows of `state` as it was.
+    fn nothing_changed(state: &ViewState) -> FromServer {
         FromServer::Notification(ServerNotification::ViewDelta(ViewDelta {
             view: ViewId(1),
             version: 1,
-            place: Place::default(),
-            truncate: None,
+            place: Place {
+                lines: state.place.lines,
+                ..Place::default()
+            },
             lines: vec![],
             cursors: vec![],
         }))
@@ -799,7 +799,6 @@ mod tests {
                 report,
                 ..state.place
             },
-            truncate: None,
             lines: vec![],
             cursors: state.cursors.clone(),
         }))
@@ -1119,8 +1118,10 @@ mod tests {
             ServerNotification::ViewDelta(ViewDelta {
                 view: ViewId(1),
                 version: 1,
-                place: Place::default(),
-                truncate: None,
+                place: Place {
+                    lines: 2,
+                    ..Place::default()
+                },
                 lines: vec![LineUpdate {
                     line: 1,
                     spans: vec![span("two")],
@@ -1146,7 +1147,6 @@ mod tests {
             view: gallery::VIEW,
             version: 1,
             place: gallery::PLACE,
-            truncate: None,
             lines,
             cursors: caret.map(cursor).into_iter().collect(),
         })
@@ -1256,7 +1256,10 @@ mod tests {
     fn wrapped(lines: &[&str], caret: (u64, u64), columns: u16, rows: u16) -> Painted {
         let view = gallery::VIEW;
         let hints = vec![ViewHint::Wrap, ViewHint::NoLineNumbers];
-        let messages = vec![info(view, hints), snapshot(view, lines), caret_at(caret)];
+        let mut caret = delta_of(caret_at(caret));
+        caret.place.lines = lines.len() as u64;
+        let caret = ServerNotification::ViewDelta(caret);
+        let messages = vec![info(view, hints), snapshot(view, lines), caret];
         in_window(messages, columns, rows)
     }
 
@@ -1619,8 +1622,10 @@ mod tests {
                 reports
             });
             let mut delta = delta_of(caret_at((30, 3)));
-            delta.place.following = true;
-            delta.place.report = client.view(view).unwrap().place.report;
+            delta.place = Place {
+                following: true,
+                ..client.view(view).unwrap().place
+            };
             client
                 .apply_message(FromServer::Notification(ServerNotification::ViewDelta(
                     delta,
