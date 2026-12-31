@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Iota
+GenericName=Text Editor
+Comment=Edit text files
+Exec=iota --gui %f
+Icon=io.github.rfaulhaber.iota
+Terminal=false
+Categories=Utility;TextEditor;
+Keywords=text;editor;code;lua;
+MimeType=text/plain;
+StartupNotify=false
+StartupWMClass=io.github.rfaulhaber.iota

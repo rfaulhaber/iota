@@ -43,6 +43,9 @@ A whole-project review for bugs, security and performance ran before the tag. Wh
 - /Errors./ A command that raises shows its error in the message area. =require= no longer looks in the working directory.
 - /Lua./ New: =iota.state.resting=, =iota.command.split_args=, =buffer:snap_to_boundary=, =buffer:row_spans= and =buffer:find_unmatched=. =view:move= returns whether the caret moved. A refused =iota.io.save= carries =err.seen=, which =opts.seen= accepts back.
 
+** The GUI in a Linux application launcher
+- A desktop entry and an icon ship with the flake's package and the Linux release archives, so =iota --gui= can be started from a launcher or chosen to open a text file. The window reports the app ID =io.github.rfaulhaber.iota= for window rules and task switchers; its X11 class was =iota=.
+
 ** Measurement (Phase 12, RS-10)
 - =IOTA_STATS=1= logs, with no =RUST_LOG= needed, how long each startup
   phase took — the async runtime, the Lua runtime, the engine, the

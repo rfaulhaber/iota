@@ -53,6 +53,12 @@ use paint::LineCache;
 use prompt::{PromptOutcome, PromptOverlay};
 use stats::FrameStats;
 
+/// The application ID a Linux desktop knows the window by: the Wayland
+/// `app_id` and the X11 `WM_CLASS` class. The desktop entry and icon under
+/// `assets/linux/` are named after it, which is how a launcher or a task
+/// switcher finds them.
+pub const APP_ID: &str = "io.github.rfaulhaber.iota";
+
 /// How long a non-empty `client.message()` stays on screen before the client
 /// clears it (G4-8, TUI parity) — transient chrome, not standing status.
 const MESSAGE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1680,6 +1686,12 @@ impl ApplicationHandler<UserEvent> for App<'_> {
             .with_title("iota")
             .with_inner_size(LogicalSize::new(1200.0, 800.0))
             .with_visible(false);
+        // Winit keeps one name for both backends, so setting it through the
+        // Wayland trait covers X11 too.
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+        let attributes = winit::platform::wayland::WindowAttributesExtWayland::with_name(
+            attributes, APP_ID, "iota",
+        );
         let window = match event_loop.create_window(attributes) {
             Ok(window) => Arc::new(window),
             Err(err) => return self.fail(event_loop, err.into()),

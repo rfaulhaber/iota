@@ -68,6 +68,10 @@ jobs:
             cp "target/${{ matrix.target }}/release/iota" "dist/$name/"
           fi
           cp LICENSE README.org CHANGELOG.org "dist/$name/"
+          # The launcher entry and icon, laid out to merge into ~/.local/share.
+          if [ "${{ runner.os }}" = Linux ]; then
+            cp -r assets/linux/share "dist/$name/"
+          fi
           cd dist
           if [ "${{ runner.os }}" = Windows ]; then
             7z a -tzip "$name.zip" "$name" > /dev/null

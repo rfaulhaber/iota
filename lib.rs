@@ -115,4 +115,39 @@ mod tests {
         assert!(help.contains("[FILE]"), "{help}");
         assert!(!help.contains("--file"), "{help}");
     }
+
+    /// A Linux desktop ties a window to its launcher entry by name alone: the
+    /// window's app ID, the entry's file name and its `Icon` have to agree,
+    /// and a mismatch fails silently as a missing icon.
+    #[test]
+    fn the_desktop_entry_names_the_gui_window_and_runs_the_gui() {
+        let share = Utf8Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/linux/share");
+        let id = iota_gui::APP_ID;
+        let entry =
+            fs_err::read_to_string(share.join(format!("applications/{id}.desktop"))).unwrap();
+        let icon = share.join(format!("icons/hicolor/scalable/apps/{id}.svg"));
+        assert!(icon.is_file(), "{icon} is missing");
+
+        let value = |key: &str| {
+            entry
+                .lines()
+                .find_map(|line| line.strip_prefix(key)?.strip_prefix('='))
+                .unwrap()
+        };
+        assert_eq!(value("Icon"), id);
+        assert_eq!(value("StartupWMClass"), id);
+
+        // `%f` is replaced by one path, or by nothing when no file was chosen.
+        let exec: Vec<&str> = value("Exec").split_whitespace().collect();
+        assert_eq!(exec.first(), Some(&"iota"));
+        assert_eq!(exec.last(), Some(&"%f"));
+        let bare = Args::try_parse_from(&exec[..exec.len() - 1]).unwrap();
+        assert!(bare.gui && bare.file.is_none());
+        let opened = Args::try_parse_from(
+            exec.iter()
+                .map(|arg| if *arg == "%f" { "/tmp/a b.txt" } else { arg }),
+        )
+        .unwrap();
+        assert_eq!(opened.file.as_deref(), Some(Utf8Path::new("/tmp/a b.txt")));
+    }
 }

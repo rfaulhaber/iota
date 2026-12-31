@@ -124,6 +124,8 @@ jobs:
           set -euo pipefail
           ./result/bin/iota --version
           ./result/bin/iota --help | grep -q 'Usage: iota'
+          test -f ./result/share/applications/io.github.rfaulhaber.iota.desktop
+          test -f ./result/share/icons/hicolor/scalable/apps/io.github.rfaulhaber.iota.svg
 
   # macOS minutes bill at 10x and Windows at 2x on a private repo, so
   # cross-platform coverage gates main (pushes and PRs targeting it)

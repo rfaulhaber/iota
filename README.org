@@ -90,6 +90,8 @@ passes the full test suite in CI, tested there and not daily-driven.
 - *Nix*: =nix run github:rfaulhaber/iota=, or =nix build= / =nix
   develop= in a checkout.
 
+On Linux the GUI can be started from an application launcher. Installing the flake's package into a profile or a system configuration adds the entry (=nix run= does not). With a release archive, copy its =share= directory into =~/.local/=; with Cargo, copy =assets/linux/share= from a checkout. The entry runs =iota=, so the binary has to be on the =PATH= of your desktop session, not only of your shell.
+
 * Quick start
 #+begin_example
 iota                 # scratch buffer, the default keymap

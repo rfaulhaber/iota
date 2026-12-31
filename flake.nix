@@ -66,7 +66,14 @@
             version = cargoToml.workspace.package.version;
             src = ./.;
             cargoLock.lockFile = ./Cargo.lock;
-            nativeBuildInputs = [pkgs.makeWrapper];
+            nativeBuildInputs =
+              [pkgs.makeWrapper]
+              ++ pkgs.lib.optional pkgs.stdenv.isLinux pkgs.desktop-file-utils;
+            # The desktop entry and icon a launcher lists the GUI by.
+            postInstall = pkgs.lib.optionalString pkgs.stdenv.isLinux ''
+              cp -r assets/linux/share $out/
+              desktop-file-validate $out/share/applications/*.desktop
+            '';
             # `nix run github:rfaulhaber/iota -- --gui` opens a window only
             # if the wrapped binary can find the GUI's runtime libraries.
             postFixup = pkgs.lib.optionalString pkgs.stdenv.isLinux ''
