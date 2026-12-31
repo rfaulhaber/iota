@@ -467,7 +467,8 @@ impl Client {
     /// the snapshot/delta unprompted. The client flips its focus locally
     /// rather than waiting for the server to confirm; the one-window layout
     /// that follows, ahead of the next render, names the same view and gives
-    /// it back the rows a split had taken.
+    /// it back the rows a split had taken. When the own view is gone, the
+    /// layout brings the focus back to where it was.
     pub fn detach(&mut self) -> Result<(), ClientError> {
         // `view` is advisory (like AttachView's, F-3): detach always means
         // "back to own view," so the server doesn't need it to resolve the

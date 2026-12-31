@@ -2347,10 +2347,23 @@ fn reflow(conn: &Connection, transport: &ServerTransport) -> Result<(), Disconne
     )))
 }
 
+/// Send `conn` the layout it has. A split connection reflows with no Lua round
+/// trip (G3-3), a never-split one gets its one-window layout again (P4-26).
+/// Either precedes the after-input render, which stays the sync point.
+fn announce_layout(conn: &Connection, transport: &ServerTransport) -> Result<(), Disconnected> {
+    if conn.layout.is_some() {
+        return reflow(conn, transport);
+    }
+    match layout_notification(conn) {
+        Some(layout) => transport.send(FromServer::Notification(layout)),
+        None => Ok(()),
+    }
+}
+
 /// Drop `cores` from `conn`'s wire-id maps after their views were closed (G3-4):
 /// remove every wire id registered for each, and clear `own_view` if it named
-/// one. A later `DetachView` with no `own_view` then no-ops (documented in
-/// [`handle_notification`]).
+/// one. A later `DetachView` with no `own_view` then stays where it is
+/// (documented in [`handle_notification`]).
 fn unregister_views(runtime: &LuaRuntime, conn: &mut Connection, cores: &HashSet<CoreViewId>) {
     let stale: Vec<WireViewId> = conn
         .views
@@ -2422,16 +2435,7 @@ fn handle_notification(
         ClientNotification::Resize { width, height } => {
             conn.height = u64::from(height).max(1);
             conn.width = u64::from(width).max(1);
-            if conn.layout.is_some() {
-                // G3-3: a split connection reflows with no Lua round trip —
-                // re-multiply the cached fractions and re-emit `LayoutUpdate`.
-                reflow(conn, transport)?;
-            } else if let Some(layout) = layout_notification(conn) {
-                // A never-split one gets its one-window layout again (P4-26).
-                // Either precedes the after-input render, which stays the sync
-                // point.
-                transport.send(FromServer::Notification(layout))?;
-            }
+            announce_layout(conn, transport)?;
             show_viewports(runtime, conn);
         }
         ClientNotification::ViewportMoved {
@@ -2497,11 +2501,19 @@ fn handle_notification(
         // enumeration exists, so it is ignored. No reply: the after-input render
         // on this path re-syncs the own view — a full snapshot if the buffer
         // changed underneath, else (like any no-op input) a cursor-only delta
-        // that also re-announces the own view as focused.
+        // that also re-announces the own view as focused. Without an own view to
+        // go back to (it was closed, or went with its buffer while this client
+        // looked elsewhere) the focus stays. The client flips its own without
+        // asking, so it is told the layout in every case.
         ClientNotification::DetachView { .. } => {
+            let is_open = |core| {
+                let editor = runtime.lua().app_data_ref::<Editor>();
+                editor.is_some_and(|editor| editor.view(core).is_some())
+            };
             if let Some(own) = conn.own_view
                 && let Some(&own_core) = conn.views.get(&own)
                 && conn.focused != Some(own)
+                && is_open(own_core)
             {
                 conn.leave_split();
                 let others: Vec<WireViewId> = conn
@@ -2515,12 +2527,8 @@ fn handle_notification(
                 }
                 conn.focused = Some(own);
                 iota_lua::view::seed_windows(runtime.lua(), client, own_core);
-                // The client's layout still names the mirror or the split, at
-                // the height the split left it.
-                if let Some(layout) = layout_notification(conn) {
-                    transport.send(FromServer::Notification(layout))?;
-                }
             }
+            announce_layout(conn, transport)?;
         }
         ClientNotification::Goodbye => return Ok(Flow::Quit),
         // G4-4: only left-press is meaningful in v1 (the client sends nothing
@@ -6452,6 +6460,49 @@ mod tests {
         stage.send(other, detach());
         stage.hang_up(other);
         assert_eq!(held(&stage), alone, "hung up");
+    }
+
+    /// Detach client 1, which has no view of its own to go back to. The client
+    /// library turns to the first view it was shown before it hears back.
+    fn assert_detach_stays(stage: &mut Stage) {
+        let focused = stage.focused(1);
+        stage.models[1].detach().unwrap();
+        assert_ne!(stage.models[1].primary_view().unwrap().0, focused);
+        let detach = stage.outboxes[1].recv().unwrap();
+        stage.send(1, detach);
+        assert_eq!(stage.focused(1), focused);
+        assert_eq!(stage.seen[1].renders, 1);
+        let layouts = stage.seen[1].sent.iter().filter_map(|sent| match sent {
+            ServerNotification::LayoutUpdate(layout) => Some(layout.focused),
+            _ => None,
+        });
+        assert_eq!(layouts.collect::<Vec<_>>(), [focused]);
+        assert_eq!(stage.models[1].primary_view().unwrap().0, focused);
+
+        stage.send(1, down_key());
+        assert_eq!(stage.seen[1].renders, 1, "and is answered from there on");
+    }
+
+    #[test]
+    fn a_detach_after_the_own_view_went_with_its_buffer_stays() {
+        let mut stage = Stage::mirrors(&[10, 40]);
+        let own = stage.conn(1).own_view.unwrap();
+        stage.send(0, execute_with("kill-buffer", &["!"]));
+        assert_eq!(stage.conn(1).own_view, Some(own), "nobody noticed");
+        assert_detach_stays(&mut stage);
+
+        stage.send(1, execute("split"));
+        assert_detach_stays(&mut stage);
+        assert_eq!(visible_views(stage.conn(1)).len(), 2, "and so does a split");
+    }
+
+    #[test]
+    fn a_detach_without_an_own_view_stays() {
+        let mut stage = Stage::new(&[10, 40]);
+        stage.send(1, execute_with("edit", &["/nonexistent/own.txt"]));
+        stage.background_until(|stage| stage.conn(1).own_view.is_none());
+        stage.attach(1);
+        assert_detach_stays(&mut stage);
     }
 
     /// One wire view shown twice has one place, and what is in sight in the
