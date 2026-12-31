@@ -2876,7 +2876,7 @@ local function goto_mark(ctx, name, linewise)
 end
 
 -- `*`/`#` (docs/search.org): whole-word search for the identifier under the
--- caret or after it on the line, else for the non-blank run there (vim's
+-- caret or after it on the line, else for the run of punctuation there (vim's
 -- rule). Seeds `iota.search.last` and steps once via
 -- search-next, so `n`/`N` continue in the seeded direction.
 local function word_search(ctx, direction)
@@ -2888,28 +2888,29 @@ local function word_search(ctx, direction)
   local line = buf:byte_to_line(head)
   local line_end = buf:line_to_byte(line) + buf:line_content_len(line)
   -- vim's two passes on the current line: the first identifier at or after
-  -- the caret, else the first non-blank run there (`*` on `.` in `foo.bar`
+  -- the caret, else the first punctuation there (`*` on `.` in `foo.bar`
   -- searches `bar`; on `.` alone, `.`).
-  local function first_on_line(mode, want)
+  local function first_on_line(class)
     local pos = head
-    while pos < line_end and iota.text.class(buf:char_at(pos), mode) ~= want do
+    while pos < line_end and iota.text.class(buf:char_at(pos), "word") ~= class do
       pos = buf:next_boundary(pos) or line_end
     end
     return pos < line_end and pos or nil
   end
-  local pos, mode = first_on_line("word", "word"), "word"
-  if not pos then pos, mode = first_on_line("WORD", "word"), "WORD" end
+  local word = first_on_line("word")
+  local pos = word or first_on_line("punct")
   if not pos then
     iota.message("E348: No string under cursor")
     return
   end
-  local from, to = iota.text.word_at(buf, pos, mode)
+  local from, to = iota.text.word_at(buf, pos, "word")
   -- vim moves onto the word before searching, so the occurrence under the
   -- caret is the one stepped past, and a lone occurrence wraps to itself.
   if from ~= head then ctx.view:set_selections({ { anchor = from, head = from } }) end
   iota.search.last = {
     pattern = buf:slice(from, to),
-    opts = { whole_word = true },
+    -- Punctuation is found wherever it stands, against a word or not.
+    opts = { whole_word = word ~= nil },
     direction = direction,
     select = false,
   }
@@ -3023,6 +3024,8 @@ iota.state.define("normal", {
     ["x"] = { run = function(ctx) rec_x(ctx) end, desc = "Delete the character under the caret" },
     ["X"] = { run = function(ctx) rec_X(ctx) end, desc = "Delete before the caret" },
     ["~"] = { run = function(ctx) rec_tilde(ctx) end, desc = "Toggle the case of the character under the caret" },
+    ["&"] = { run = function(ctx) iota.command.run(ctx, "s", {}) end,
+      desc = "Repeat the last :s on this line, without its flags" },
     ["u"] = { run = function(ctx) history_step(ctx, "undo") end, desc = "Undo" },
     ["C-r"] = { run = function(ctx) history_step(ctx, "redo") end, desc = "Redo" },
     ["d"] = { run = function(ctx) iota.op.enter(ctx, "delete") end,

@@ -34,8 +34,10 @@ pub struct SearchSpec {
     /// When `false`, the pattern is literal text (escaped before compilation).
     pub regex: bool,
     pub case_insensitive: bool,
-    /// Match only at word boundaries (the compiled pattern is wrapped as
-    /// `\b(?:pattern)\b`; the regex crate's `\b` is Unicode-aware).
+    /// Match only where no word character touches either end (the compiled
+    /// pattern is wrapped as `\b{start-half}(?:pattern)\b{end-half}`, which is
+    /// Unicode-aware). A full `\b` would never match beside punctuation: it
+    /// needs a word character on one side.
     pub whole_word: bool,
     /// Keep only the first match on each line, as vim's `:s` does without the
     /// `g` flag (docs/keybinding_packages.org). A line ends where the
@@ -201,7 +203,7 @@ impl SearchQuery {
             }
         }
         if spec.whole_word {
-            pattern = format!(r"\b(?:{pattern})\b");
+            pattern = format!(r"\b{{start-half}}(?:{pattern})\b{{end-half}}");
         }
         // Over text that holds several lines, `^` and `$` are line anchors.
         // CRLF mode puts `$` before the `\r\n` of a buffer that keeps its
@@ -608,12 +610,27 @@ mod tests {
     }
 
     #[test]
+    fn whole_word_finds_punctuation_that_no_word_touches() {
+        let s = SearchSpec {
+            whole_word: true,
+            ..spec("...")
+        };
+        assert_eq!(find(&s, "a...b\n... c"), vec![6..9]);
+        let call = SearchSpec {
+            whole_word: true,
+            ..spec("f(")
+        };
+        assert_eq!(find(&call, "f() if() f(x)"), vec![0..2]);
+    }
+
+    #[test]
     fn whole_word_composes_with_regex_alternation() {
         let s = SearchSpec {
             whole_word: true,
             ..regex_spec("cat|dog")
         };
-        // Without the (?:…) group the \b would bind to one alternative only.
+        // Without the (?:…) group each boundary would bind to one alternative
+        // only.
         assert_eq!(find(&s, "catdog cat dog"), vec![7..10, 11..14]);
     }
 

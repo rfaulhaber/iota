@@ -10336,7 +10336,7 @@ pub(crate) mod tests {
             }
             iota.mode.define("probe-mode", {
               category = "ui",
-              keybindings = { ["&"] = { run = "probe-base" } },
+              keybindings = { ["<f9>"] = { run = "probe-base" } },
             })
             iota.command.define("probe", function(ctx)
               iota.mode.__active[ctx.buffer:id()] = { "probe-mode" }
@@ -10369,7 +10369,7 @@ pub(crate) mod tests {
                 .unwrap()
         );
 
-        rt.exec(r#"_G.t = iota.keymap.explain(ctx, { "&" })"#)
+        rt.exec(r#"_G.t = iota.keymap.explain(ctx, { "<f9>" })"#)
             .unwrap();
         assert_eq!(rt.eval::<i64>("return t.winner").unwrap(), 2);
 
@@ -11321,27 +11321,94 @@ pub(crate) mod tests {
             "control: `*` stored the punctuation word"
         );
         ex(&mut r, &rt, &mut d, v, "%s//x/g");
-        assert!(view_text(&rt, v).contains("\nabc def\nfoo "));
+        assert_eq!(view_text(&rt, v), "x\nabc def\nfoo x bar");
     }
 
-    /// `*` on the `]` of `arr[0]` searches the whole non-blank run; as a
-    /// regex it matches `arr0`.
+    /// vim: `*` on a punctuation word searches for it without word boundaries,
+    /// so it also finds the run that touches a word.
     #[tokio::test]
-    async fn an_empty_substitute_pattern_after_star_takes_brackets_literally() {
-        let (rt, mut d, mut r, v) = vim_with("arr[0]\narr0 arr[0]");
+    async fn vim_star_finds_a_punctuation_word() {
+        let (rt, mut d, mut r, v) = vim_with("...\nabc\nx...y\n...");
+        key(&mut r, &rt, &mut d, v, "*");
+        assert_eq!(caret_line(&rt, v), 2, "{:?}", messages(&rt));
+        key(&mut r, &rt, &mut d, v, "n");
+        assert_eq!(caret_line(&rt, v), 3);
+        // The last run of `arr[0]` is its bracket, not the whole of it.
+        let (rt, mut d, mut r, v) = vim_with("arr[0]\nx");
         press(&mut r, &rt, &mut d, v, &["$", "*"]);
         assert_eq!(
             rt.eval::<String>("return iota.search.last.pattern")
                 .unwrap(),
-            "arr[0]",
-            "control"
+            "]"
         );
+    }
+
+    /// `/foo` and `*` step through `Foo` and `FOO` (smart case), and the
+    /// pattern reused in `:%s//x/g` replaces the same words.
+    #[tokio::test]
+    async fn an_empty_substitute_pattern_keeps_smart_case() {
+        for search in [&["/", "f", "o", "o", "<cr>"][..], &["*"][..]] {
+            let (rt, mut d, mut r, v) = vim_with("foo\nFoo FOO");
+            press(&mut r, &rt, &mut d, v, search);
+            assert_eq!(caret_line(&rt, v), 1, "control: smart case found `Foo`");
+            ex(&mut r, &rt, &mut d, v, "%s//x/g");
+            assert_eq!(view_text(&rt, v), "x\nx x", "{search:?}");
+        }
+        let (rt, mut d, mut r, v) = vim_with("foo\nFoo FOO");
+        press(&mut r, &rt, &mut d, v, &["/", "F", "o", "o", "<cr>"]);
         ex(&mut r, &rt, &mut d, v, "%s//x/g");
-        assert!(
-            view_text(&rt, v).contains("\narr0 "),
-            "`arr0` is not the searched word: {:?}",
-            view_text(&rt, v)
-        );
+        assert_eq!(view_text(&rt, v), "foo\nx FOO");
+    }
+
+    /// `:&`, a bare `:s` and `&` repeat the last substitution without its
+    /// flags; `:&&` keeps them. The expected texts are vim's.
+    #[tokio::test]
+    async fn vim_repeats_the_last_substitution() {
+        for (input, want) in [
+            ("&", "XX XX\nXa aa\naa aa\naa aa"),
+            ("s", "XX XX\nXa aa\naa aa\naa aa"),
+            ("&&", "XX XX\nXX XX\naa aa\naa aa"),
+            ("s g", "XX XX\nXX XX\naa aa\naa aa"),
+            ("&g", "XX XX\nXX XX\naa aa\naa aa"),
+            ("& g", "XX XX\nXX XX\naa aa\naa aa"),
+            ("&&g", "XX XX\nXa aa\naa aa\naa aa"),
+            ("2,3&", "XX XX\nXa aa\nXa aa\naa aa"),
+            ("2,4&&", "XX XX\nXX XX\nXX XX\nXX XX"),
+        ] {
+            let (rt, mut d, mut r, v) = vim_with("aa aa\naa aa\naa aa\naa aa");
+            ex(&mut r, &rt, &mut d, v, "s/a/X/g");
+            press(&mut r, &rt, &mut d, v, &["j", "0"]);
+            ex(&mut r, &rt, &mut d, v, input);
+            assert_eq!(view_text(&rt, v), want, ":{input}: {:?}", messages(&rt));
+        }
+        let (rt, mut d, mut r, v) = vim_with("aa aa\naa aa");
+        ex(&mut r, &rt, &mut d, v, "s/a/X/g");
+        press(&mut r, &rt, &mut d, v, &["j", "0", "&"]);
+        assert_eq!(view_text(&rt, v), "XX XX\nXa aa");
+        // The pattern is the last substitution's, not the last search's.
+        press(&mut r, &rt, &mut d, v, &["/", "z", "<cr>", "&"]);
+        assert_eq!(view_text(&rt, v), "XX XX\nXX aa");
+    }
+
+    #[tokio::test]
+    async fn vim_substitution_repeat_errors_and_case_flags() {
+        let (rt, mut d, mut r, v) = vim_with("aa\naa");
+        let mut said = |input: &str| {
+            let _ = ui_effects(&rt);
+            ex(&mut r, &rt, &mut d, v, input);
+            (messages(&rt).join("; "), view_text(&rt, v))
+        };
+        let (message, text) = said("&");
+        assert!(message.contains("E33:"), "{message}");
+        assert_eq!(text, "aa\naa");
+        // A case flag belongs to the substitution it was given to.
+        assert_eq!(said("s/A/X/i").1, "Xa\naa");
+        assert!(said("s").0.contains("E486:"));
+        assert!(said("si").0.contains("unknown command: si"));
+        assert_eq!(said("s i").1, "XX\naa");
+        assert_eq!(said("2&&").1, "XX\nXa");
+        assert!(said("&x").0.contains("E488:"));
+        assert!(said("s x").0.contains("E146:"));
     }
 
     #[tokio::test]

@@ -210,7 +210,7 @@ A block becomes one selection per row, so operators, registers, undo and drawing
 
 ** Search, marks and jumps
 
-=/= and =?= are the core incremental search (=docs/search.org=) as literal text with smart case. Highlights stay after the search is accepted, until =:noh=, and the search never lands on the match under the caret. =*= and =#= search for the whole word under or after the caret on the line, an identifier first and otherwise a run of non-blanks, and report =E348= when there is none. Inside a search, =M-r=, =M-c= and =M-w= toggle regex, case and whole-word matching.
+=/= and =?= are the core incremental search (=docs/search.org=) as literal text with smart case. Highlights stay after the search is accepted, until =:noh=, and the search never lands on the match under the caret. =*= and =#= search for the whole word under or after the caret on the line. When there is none they search for the punctuation there, which is found beside a word too, and with neither they report =E348=. Inside a search, =M-r=, =M-c= and =M-w= toggle regex, case and whole-word matching.
 
 =m= and a character sets a mark, which belongs to the buffer and follows edits. Setting a name again frees the old mark. =`= jumps to a mark and ='= to the first non-blank of its line. =``= and =''= go back to where the last jump to a mark started, and since each such jump records its own start, repeating one toggles between two places. =<= and =>= name the ends of the last visual selection. An unset mark does nothing.
 
@@ -235,9 +235,11 @@ In the replacement, =&= and =\0= are the whole match, =\1= to =\9= are groups, =
 | =I=  | respect case                                                         |
 | =n=  | count the matches and change nothing                                 |
 | =c=  | ask at each match of the range, through =replace-interactive=        |
-| =&=  | accepted and ignored                                                 |
+| =&=  | keep the flags of the last substitution; comes first                 |
 
-An empty pattern (=:s//x/=) reuses the last search and its flags. The substitution runs through the core replace engine as one batch and one undo step, and its pattern becomes the last search, so =n= continues it. With several cursors the range is resolved from the primary one.
+An empty pattern (=:s//x/=) reuses the last search with its switches, and ignores case where that search did. The substitution runs through the core replace engine as one batch and one undo step, and its pattern becomes the last search, so =n= continues it. With several cursors the range is resolved from the primary one.
+
+With no pattern at all, =:s= repeats the last substitution, on the current line or on a range, and so do =:&= and the =&= key. The flags are not repeated unless =&= asks for them (=:&&=), and more may follow (=:s g=, =:&g=). After a kept =g= or =c=, naming it again turns it off. The last substitution is kept apart from the last search, so a search in between does not change what is repeated. With none yet the message is =E33=.
 
 ** Limits
 
@@ -252,7 +254,7 @@ An empty pattern (=:s//x/=) reuses the last search and its flags. The substituti
 - A block paste does not pad short rows with spaces.
 - =visual-line= has no find motions and no =]f= or =[f=.
 - A text object in visual mode replaces the selection with the object's range.
-- A bare =:s= or =:&= reports =E486= and does not repeat the last substitution.
+- =:s= takes no count after its flags, and =g&= and =:~= do not exist.
 - Text committed while =r= waits (a paste or an input method) is inserted as text, and =r= keeps waiting.
 
 * The emacs package
