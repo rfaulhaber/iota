@@ -1249,8 +1249,14 @@ mod tests {
 
     #[test]
     fn a_path_is_resolved_whether_or_not_it_exists() {
-        assert_eq!(resolve_path("/no/such/./dir/../x.txt"), "/no/such/x.txt");
-        assert_eq!(resolve_path("/../x.txt"), "/x.txt");
+        // On Windows a path without a drive is relative to the current one.
+        let root = if cfg!(windows) { "C:/" } else { "/" };
+        let resolve = |path: &str| resolve_path(&format!("{root}{path}"));
+        assert_eq!(
+            resolve("no/such/./dir/../x.txt"),
+            format!("{root}no/such/x.txt")
+        );
+        assert_eq!(resolve("../x.txt"), format!("{root}x.txt"));
         assert!(resolve_path("x.txt").is_absolute());
     }
 

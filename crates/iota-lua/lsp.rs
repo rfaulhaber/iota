@@ -7711,7 +7711,8 @@ mod tests {
         }}))
         .unwrap();
         assert_eq!(changes.len(), 1, "empty file slots drop");
-        assert_eq!(changes[0].0, Utf8PathBuf::from("/a.rs"));
+        // Resolved, since Windows adds the current drive.
+        assert_eq!(changes[0].0, crate::io_effects::resolve_path("/a.rs"));
         assert_eq!(changes[0].1.len(), 1);
 
         // `documentChanges` wins when present; duplicate uris merge.
