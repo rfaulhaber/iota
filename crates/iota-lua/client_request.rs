@@ -58,6 +58,12 @@ impl ClientRequests {
     pub fn drain(&self) -> Vec<ClientRequestEffect> {
         std::mem::take(&mut self.queue.lock())
     }
+
+    /// Put back requests that [`drain`](Self::drain) took, for a caller that
+    /// had to keep them apart from another segment's.
+    pub fn restore(&self, requests: Vec<ClientRequestEffect>) {
+        self.queue.lock().splice(0..0, requests);
+    }
 }
 
 /// Install the [`ClientRequests`] queue and register `iota.clipboard.write`

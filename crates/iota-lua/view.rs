@@ -639,6 +639,7 @@ impl UserData for ViewHandle {
             "stage_save",
             |lua, this, (path, opts): (Option<String>, Option<Table>)| {
                 let consent = parse_consent(opts.as_ref())?;
+                io_effects::settle_swept(lua);
                 let prepared = Self::with_editor(lua, |editor| {
                     let id = editor
                         .view(this.id)

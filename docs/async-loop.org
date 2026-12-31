@@ -106,7 +106,7 @@ A reply to a prompt or clipboard request is accepted only from the connection th
 
 ** Disconnects
 
-When a connection goes, the =client-detach= hook fires, requests waiting on it resolve with =nil=, and its views are closed except the primary view and those another client uses. The hook handler runs as a command with no owner. It may park. A quit, shutdown or cancel it asks for is dropped with a warning. It must not prompt, use the clipboard or inject keys: those stay queued and go to the owner of the next segment.
+When a connection goes, the =client-detach= hook fires, requests waiting on it resolve with =nil=, and its views are closed except the primary view and those another client uses. The hook handler runs as a command with no owner. It may park. A quit, shutdown or cancel it asks for is dropped with a warning. A prompt or a clipboard read is answered with =nil= at once, and keys it injects or text it copies are dropped with a warning.
 
 Commands the client had parked keep running, so that a save is not lost because a terminal closed. Their later status messages go nowhere. A client that stops reading its socket is evicted and handled the same way.
 
@@ -225,7 +225,7 @@ At the end of the segment that asked, the sweep does the following.
 2. Discards functions queued by =iota.command.spawn= and queued macro keys.
 3. Forgets command ownership and waiting prompts, so a late reply does nothing.
 4. Clears project search, replace and buffer-word jobs.
-5. Drops staged file reads and results. A write already running finishes. If it was a save to the buffer's own file, the watcher does not take it for another program's change, but the buffer stays modified and the next save may ask about overwriting the file. A canceled save-as leaves the buffer's path alone.
+5. Drops staged file reads and results. A write already running finishes. If it was a save to the buffer's own file, neither the watcher nor the next save takes it for another program's change, but the buffer stays modified. A canceled save-as leaves the buffer's path alone.
 6. Cancels unanswered language server requests and closes buffers a workspace edit had loaded.
 7. Closes completion sessions and panels.
 

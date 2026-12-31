@@ -559,8 +559,18 @@ impl InputRouter {
     /// `Dispatcher::clear_spawns`: input that is queued but not yet fed counts
     /// as pending work.
     pub fn clear_injection(lua: &Lua) {
-        if let Ok(mut router) = router_state(lua) {
-            router.injection.clear();
+        Self::swap_injection(lua, VecDeque::new());
+    }
+
+    /// Replace the queued injected tokens, returning those that were there, for
+    /// a caller that has to keep them apart from another segment's.
+    pub fn swap_injection(
+        lua: &Lua,
+        tokens: VecDeque<(ViewId, String)>,
+    ) -> VecDeque<(ViewId, String)> {
+        match router_state(lua) {
+            Ok(mut router) => std::mem::replace(&mut router.injection, tokens),
+            Err(_) => VecDeque::new(),
         }
     }
 
