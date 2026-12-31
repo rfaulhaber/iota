@@ -255,7 +255,7 @@ end
 -- `iota.buffer.open`, the jumps, session restore and recovery all fire
 -- `buffer-open`) are declared here, by the bus, rather than by one of them.
 iota.hook.declare("buffer-open", {
-  desc = "A buffer was loaded from a file, or switched to under a path",
+  desc = "A buffer was loaded from a file",
   payload = { "view", "buffer", "path" },
 })
 iota.hook.declare("buffer-save", {

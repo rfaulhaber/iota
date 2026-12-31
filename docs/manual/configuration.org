@@ -174,7 +174,7 @@ If a handler raises an error, the editor reports it and still runs the others. P
 | Event                 | Payload                                 | Doc                                                                                           |
 |-----------------------+-----------------------------------------+-----------------------------------------------------------------------------------------------|
 | =before-quit=         | =kind, client=                          | A client is about to leave (kind "quit") or the server to stop ("shutdown")                   |
-| =buffer-open=         | =view, buffer, path=                    | A buffer was loaded from a file, or switched to under a path                                  |
+| =buffer-open=         | =view, buffer, path=                    | A buffer was loaded from a file                                                               |
 | =buffer-save=         | =view, buffer, path=                    | A buffer was written to its file                                                              |
 | =client-detach=       | =client=                                | A client disconnected from the server                                                         |
 | =completion-accepted= | =view, replaced, text=                  | A completion was accepted; replaced is the text deleted behind each caret                     |
