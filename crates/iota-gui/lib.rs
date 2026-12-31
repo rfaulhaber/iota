@@ -657,7 +657,8 @@ fn lines_between(from: u64, to: u64) -> i64 {
 /// render cannot be told from the edit, and is not animated either.
 ///
 /// A window that follows its caret goes by [`ScrollAnim::followed`], so that the
-/// caret does not trail behind the edge for as long as a key is held.
+/// caret does not trail behind the edge for as long as a key is held. `now` is the
+/// time.
 fn slide_windows(
     client: &Client,
     anims: &mut HashMap<ViewId, ScrollAnim>,
@@ -665,6 +666,7 @@ fn slide_windows(
     wins: &[paint::WinRect],
     line_h: f32,
     row_at: RowAt<'_>,
+    now: Instant,
 ) {
     for (view_id, window) in before {
         let anim = anims.entry(*view_id).or_insert_with(ScrollAnim::new);
@@ -686,7 +688,7 @@ fn slide_windows(
             let above = window.carried.then(|| rows_to_first(RowRef::default()));
             let layout = client.layout_of(*view_id);
             if layout.is_some_and(|layout| layout.follows()) {
-                anim.followed(delta, line_h, sent, reach);
+                anim.followed(delta, line_h, sent, reach, now);
             } else {
                 anim.scrolled(delta, line_h, reach);
             }
@@ -1087,8 +1089,9 @@ impl App<'_> {
         }
         let mut anims = std::mem::take(&mut self.scroll_anims);
         let was_active = anims.values().any(ScrollAnim::active);
+        let now = Instant::now();
         self.with_rows(|client, wins, m, row_at| {
-            slide_windows(client, &mut anims, before, wins, m.line_h, row_at);
+            slide_windows(client, &mut anims, before, wins, m.line_h, row_at, now);
             // Views that left the layout (window closed, view replaced) drop
             // their interpolator — and a view *new* to the layout starts at
             // rest (no before entry), so fresh splits never slide in stale.
@@ -2868,6 +2871,7 @@ mod tests {
         client: Client,
         server: ServerTransport,
         anims: HashMap<ViewId, ScrollAnim>,
+        now: Instant,
         /// How many lines the server sends: fewer than the window has room for
         /// at the end of the text.
         lines: u64,
@@ -2929,6 +2933,7 @@ mod tests {
                 client,
                 server,
                 anims: HashMap::new(),
+                now: Instant::now(),
                 lines: 12,
                 caret: None,
             }
@@ -2968,7 +2973,15 @@ mod tests {
             let wins = [gallery_win(client)];
             settle(client, &wins, gallery::VIEW, M, &up_to_three).unwrap();
             let wins = [gallery_win(client)];
-            slide_windows(client, anims, &before, &wins, M.line_h, &up_to_three);
+            slide_windows(
+                client,
+                anims,
+                &before,
+                &wins,
+                M.line_h,
+                &up_to_three,
+                self.now,
+            );
         }
 
         fn snapshot(&self, version: u64, place: Place) -> FromServer {
@@ -3032,7 +3045,15 @@ mod tests {
             self.turn(rows);
             let (client, anims) = (&self.client, &mut self.anims);
             let wins = [gallery_win(client)];
-            slide_windows(client, anims, &before, &wins, M.line_h, &up_to_three);
+            slide_windows(
+                client,
+                anims,
+                &before,
+                &wins,
+                M.line_h,
+                &up_to_three,
+                self.now,
+            );
         }
 
         /// A render of `version` with the caret on `line`, for which the server
@@ -3106,6 +3127,7 @@ mod tests {
         }
 
         fn tick(&mut self, ms: u64) {
+            self.now += Duration::from_millis(ms);
             for anim in self.anims.values_mut() {
                 anim.tick(Duration::from_millis(ms));
             }
@@ -3253,7 +3275,7 @@ mod tests {
         }
     }
 
-    /// Half a page at a time, faster than it slides.
+    /// Half a page at a time, each once the one before has come to rest.
     #[test]
     fn a_window_slides_a_page_after_its_caret_and_no_further() {
         for mut slide in [Slide::new(), Slide::wrapped()] {
@@ -3285,9 +3307,43 @@ mod tests {
                     slide.painted();
                     let left = offset(&slide);
                     assert!(left * begun >= 0.0 && left.abs() <= begun.abs());
+                    slide.tick(367);
+                    assert_eq!(offset(&slide), 0.0);
                 }
                 slide.tick(5_000);
                 assert!(slide.caret_y().is_some());
+            }
+        }
+    }
+
+    /// A key is held that moves the window by a page, half of one, or over
+    /// paragraphs higher than a step. The first press may slide.
+    #[test]
+    fn a_held_page_key_hides_the_caret_for_no_longer_than_a_slide() {
+        for step in [12, 6, 4, -12, -6, -4] {
+            for mut slide in [Slide::new(), Slide::wrapped()] {
+                let from = if step > 0 { 51 } else { 400 };
+                slide.follow(5, from);
+                slide.answer_reports();
+                slide.tick(5_000);
+                let mut hidden = 0;
+                for press in 1..=33_i64 {
+                    slide.follow(5, from.saturating_add_signed(press * step));
+                    slide.answer_reports();
+                    for _ in 0..3 {
+                        slide.painted();
+                        hidden += if slide.caret_y().is_some() { 0 } else { 10 };
+                        slide.tick(10);
+                    }
+                }
+                assert!(hidden <= 310, "{hidden} ms by {step}");
+                assert!(slide.caret_y().is_some());
+                // The next press after a rest slides again.
+                slide.tick(400);
+                slide.follow(5, from.saturating_add_signed(34 * step));
+                let wraps = gallery_win(&slide.client).wrap.is_some();
+                let active = slide.anims[&gallery::VIEW].active();
+                assert!(active || wraps, "by {step}");
             }
         }
     }

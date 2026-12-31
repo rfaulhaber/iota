@@ -354,6 +354,7 @@ from before the edit until it is out of sight./
 
 - A step, up to a quarter of the window's rows and at least three (=anim::longest_step=), is not animated. The caret is in its row in the first frame that has it, whether a held =j= moves it, Enter adds a line at the bottom, or a wrapped line takes three rows.
 - A longer way, a page or half of one or a search match within reach, slides over its own length. What is left of earlier slides is dropped, so a page key that is held never lags by more than one page.
+- One that comes within the time a slide takes after the one before is a cut, because the caret is beyond the edge until a slide is nearly over. A page slides, and so does the first of a page key that is held; the caret is then in its row for as long as the key is down. Two presses further apart than a slide, about a third of a second, both slide.
 - Past one window it is a cut, as for any scroll.
 
 A turn of the wheel ends the following and slides as before, with offsets that add up.

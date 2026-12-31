@@ -4,7 +4,7 @@
 //! feed viewport states and ticks and assert offsets, clamp, and settle.
 
 use std::collections::BTreeMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use iota_client::ViewState;
 use iota_client::layout::RowRef;
@@ -34,12 +34,20 @@ fn longest_step(rows: u64) -> u64 {
     (rows / 4).max(3)
 }
 
+/// How long an offset of `px` takes to settle.
+fn slide_time(px: f32) -> Duration {
+    TAU.mul_f32((px / SETTLE_PX).max(1.0).ln())
+}
+
 /// Smooth scrolling (GU-2): a pixel offset layered over the row-quantized
 /// viewport, decaying to zero. The offset is where the *old* content sits
 /// relative to the new first row — paint adds it to every line's y — so a
 /// scroll starts with the screen unmoved and slides it to rest.
 pub(crate) struct ScrollAnim {
     offset_px: f32,
+    /// When a slide after the caret comes to rest, or would have if the last
+    /// way that long had been one.
+    follows_until: Option<Instant>,
     /// Lines a snapshot left out while they still slide out of the window, by
     /// logical index. [`ViewState::lines`] stays what the server sent, because
     /// layout, clicks and readers go by it; these are for [`PaintedLines`].
@@ -50,6 +58,7 @@ impl ScrollAnim {
     pub fn new() -> Self {
         ScrollAnim {
             offset_px: 0.0,
+            follows_until: None,
             kept: BTreeMap::new(),
         }
     }
@@ -118,14 +127,21 @@ impl ScrollAnim {
     /// The viewport moved by `delta` rows to keep the caret in sight, which is
     /// therefore at the edge it moved towards. A step ([`longest_step`]) puts it
     /// there at once. A longer way slides, over its own length only: what is left
-    /// of the slides before would keep the caret out of sight for longer. `sent`
-    /// is the height the server goes by, `reach` the one an animation covers.
-    pub fn followed(&mut self, delta: i64, line_h: f32, sent: u64, reach: u64) {
+    /// of the slides before would keep the caret out of sight for longer. For the
+    /// same reason one that comes before a slide of the last would be over does
+    /// not slide: a held page key makes many a second. `sent` is the height the
+    /// server goes by, `reach` the one an animation covers.
+    pub fn followed(&mut self, delta: i64, line_h: f32, sent: u64, reach: u64, now: Instant) {
         if delta == 0 {
             return;
         }
         self.offset_px = 0.0;
-        if delta.unsigned_abs() > longest_step(sent) {
+        if delta.unsigned_abs() <= longest_step(sent) {
+            return;
+        }
+        let distance = delta.unsigned_abs().min(reach) as f32 * line_h;
+        let until = self.follows_until.replace(now + slide_time(distance));
+        if until.is_none_or(|until| now >= until) {
             self.scrolled(delta, line_h, reach);
         }
     }
@@ -324,8 +340,10 @@ mod tests {
     fn a_window_follows_its_caret_by_steps_and_slides() {
         for sign in [1, -1] {
             let mut anim = ScrollAnim::new();
+            let mut now = Instant::now();
             let mut follow = |delta: i64| {
-                anim.followed(sign * delta, LINE_H, ROWS, ROWS);
+                now += ms(400);
+                anim.followed(sign * delta, LINE_H, ROWS, ROWS, now);
                 let offset = anim.offset();
                 anim.tick(ms(33));
                 offset * sign as f32 / LINE_H
@@ -338,14 +356,46 @@ mod tests {
             assert_eq!([follow(40), follow(41)], [40.0, 0.0]);
         }
         // However low the window is, it takes more than three rows.
-        let mut anim = ScrollAnim::new();
-        anim.followed(3, LINE_H, 5, 5);
+        let (mut anim, now) = (ScrollAnim::new(), Instant::now());
+        anim.followed(3, LINE_H, 5, 5, now);
         assert!(!anim.active());
-        anim.followed(4, LINE_H, 5, 5);
+        anim.followed(4, LINE_H, 5, 5, now);
         assert_eq!(anim.offset(), 80.0);
         // The lower of two windows on a view says what a step is.
-        anim.followed(6, LINE_H, 12, 40);
+        anim.followed(6, LINE_H, 12, 40, now + ms(400));
         assert_eq!(anim.offset(), 120.0);
+    }
+
+    /// However long it goes on, a move that comes before the last one could have
+    /// come to rest is a cut.
+    #[test]
+    fn a_window_that_follows_its_caret_again_and_again_slides_once() {
+        let mut anim = ScrollAnim::new();
+        let start = Instant::now();
+        let mut follow = |at, delta| {
+            anim.followed(delta, LINE_H, ROWS, ROWS, start + ms(at));
+            anim.offset() / LINE_H
+        };
+        assert_eq!(follow(0, 40), 40.0);
+        for at in 1..40 {
+            assert_eq!(follow(30 * at, 40), 0.0);
+        }
+        // Forty rows take 369 ms, twenty 334, and a step does not count.
+        assert_eq!(follow(1170 + 365, -20), 0.0);
+        assert_eq!(follow(1535 + 200, -1), 0.0);
+        assert_eq!(follow(1535 + 340, -20), -20.0);
+        assert_eq!(follow(1875 + 340, 40), 40.0);
+    }
+
+    #[test]
+    fn a_slide_takes_as_long_as_it_is_said_to() {
+        for rows in [4_u16, 20, 40] {
+            let mut anim = ScrollAnim::new();
+            anim.scrolled(rows.into(), LINE_H, ROWS);
+            let time = slide_time(f32::from(rows) * LINE_H);
+            assert!(anim.tick(time - ms(2)));
+            assert!(!anim.tick(ms(4)));
+        }
     }
 
     #[test]
