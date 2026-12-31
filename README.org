@@ -7,8 +7,9 @@ the same API the editor itself is built from. The Rust core keeps it fast: rope 
 an async runtime that never lets background work block a keystroke. The editor is client/server from the ground up; the terminal
 UI is the first client of a frozen protocol.
 
-> [!WARNING]
-> This is an experiment with both text editing and vibe coding, do not take this project too seriously! Use at your own risk!
+#+BEGIN_WARNING
+This is an experiment with both text editing and vibe coding, do not take this project too seriously! Use at your own risk!
+#+END_WARNING
 
 #+begin_quote
 *1.0.* Editing, syntax highlighting, structural navigation, search and replace, splits, LSP and completion, the vim, emacs and default keymaps, explainable keys and help, macros, a buffer switcher and jump list, workspaces and sessions, crash recovery, a user manual. The gaps we ship knowingly are in [[file:KNOWN-ISSUES.org][=KNOWN-ISSUES.org=]].
