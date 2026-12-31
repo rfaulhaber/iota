@@ -598,7 +598,7 @@ fn render_text(
     let (tab_width, text_width) = (display.tab_width(), window.text_width());
 
     let mut lines: Vec<Line> = Vec::with_capacity(window.rows.len());
-    let mut fills: Vec<Option<Color>> = Vec::with_capacity(window.rows.len());
+    let mut fills: Vec<Option<Style>> = Vec::with_capacity(window.rows.len());
     for of_line in window
         .rows
         .chunk_by(|above, below| above.line == below.line)
@@ -606,7 +606,7 @@ fn render_text(
         let index = of_line[0].line;
         let present = view.lines.get(&index);
         let hints = view.line_hints.get(&index).map_or(&[][..], Vec::as_slice);
-        let fill = fill_color(hints, &style_of);
+        let fill = fill_style(hints, &style_of);
         let text = view.line_text(index);
         let starts = window.starts(index, display);
         for &at in of_line {
@@ -628,7 +628,7 @@ fn render_text(
                 spans.extend(
                     visible_spans(line_spans, row, tab_width, left_col, text_width)
                         .into_iter()
-                        .map(|(text, style)| Span::styled(text, to_ratatui(style_of(style)))),
+                        .map(|(text, style)| Span::styled(text, on_fill(style_of(style), fill))),
                 );
             }
             lines.push(Line::from(spans));
@@ -818,22 +818,22 @@ fn draw_panel(
         (text_area.width, text_area.height),
     )?;
 
-    let fills: Vec<Option<Color>> = panel
+    let fills: Vec<Option<Style>> = panel
         .rows
         .iter()
-        .map(|row| fill_color(&row.hints, style_of))
+        .map(|row| fill_style(&row.hints, style_of))
         .collect();
     let lines: Vec<Line> = rows
         .into_iter()
         .zip(&fills)
         .take(usize::from(placed.height))
-        .map(|(row, fill)| {
+        .map(|(row, &fill)| {
             let mut spans: Vec<Span> = Vec::with_capacity(row.len() + 1);
             let mut used = 0u16;
             let mut last_style = Style::default();
             for (text, style) in row {
                 used = used.saturating_add(width::display_column(&text, u64::MAX, tab_width));
-                last_style = to_ratatui(style_of(style));
+                last_style = on_fill(style_of(style), fill);
                 spans.push(Span::styled(text, last_style));
             }
             if used < placed.width && fill.is_none() {
@@ -860,23 +860,43 @@ fn draw_panel(
     Some(rect)
 }
 
-/// The background `hints` fill a row with, if any.
-fn fill_color(hints: &[LineHint], style_of: impl Fn(StyleId) -> ProtoStyle) -> Option<Color> {
-    let Rgb { r, g, b } = style_of(fill_of(hints)?).bg?;
-    Some(Color::Rgb(r, g, b))
+/// What `hints` fill a row with, if anything: a background, or for a reversed
+/// style its colors swapped, which is all a terminal has for a default
+/// foreground behind the text.
+fn fill_style(hints: &[LineHint], style_of: impl Fn(StyleId) -> ProtoStyle) -> Option<Style> {
+    let of = style_of(fill_of(hints)?);
+    let fill = to_ratatui(ProtoStyle {
+        fg: of.fg.filter(|_| of.reverse()),
+        bg: of.bg,
+        attrs: of.attrs & ProtoStyle::REVERSE,
+        ..ProtoStyle::default()
+    });
+    (of.reverse() || of.bg.is_some()).then_some(fill)
 }
 
 /// Fill the rows of `area`, top to bottom, with `fills`. The text is painted
 /// after: a span without a background leaves the cell's as it is, so it stands
 /// on the fill, and cells no text reaches keep it too.
-fn paint_fills(frame: &mut Frame, area: Rect, fills: &[Option<Color>]) {
+fn paint_fills(frame: &mut Frame, area: Rect, fills: &[Option<Style>]) {
     for (row, fill) in area.rows().zip(fills) {
-        if let Some(color) = fill {
-            frame
-                .buffer_mut()
-                .set_style(row, Style::default().bg(*color));
+        if let Some(fill) = fill {
+            frame.buffer_mut().set_style(row, *fill);
         }
     }
+}
+
+/// How text in `style` is painted in a row filled with `fill`. In the cells of
+/// a reversed fill foreground and background are swapped, so text that has no
+/// background of its own is colored by its cell's.
+fn on_fill(style: ProtoStyle, fill: Option<Style>) -> Style {
+    let mut text = to_ratatui(style);
+    if fill.is_some_and(|fill| fill.add_modifier.contains(Modifier::REVERSED)) {
+        if style.reverse() || style.bg.is_some() {
+            return Style::reset().patch(text);
+        }
+        text.bg = text.fg.take();
+    }
+    text
 }
 
 /// The screen position of the primary caret of `window`, or `None` when it is
@@ -916,6 +936,16 @@ fn to_ratatui(style: ProtoStyle) -> Style {
     if style.strikethrough {
         out = out.add_modifier(Modifier::CROSSED_OUT);
     }
+    if style.dim() {
+        out = out.add_modifier(Modifier::DIM);
+    }
+    // What a reversed style swaps in is its own background, the terminal's when
+    // it has none, and not that of a fill beneath it.
+    if style.reverse() {
+        out = out
+            .bg(out.bg.unwrap_or(Color::Reset))
+            .add_modifier(Modifier::REVERSED);
+    }
     out
 }
 
@@ -928,8 +958,8 @@ mod tests {
     use super::*;
     use iota_protocol::{
         ClientRequest, CursorMarker, FromClient, FromServer, HelloResult, LineUpdate,
-        PROTOCOL_VERSION, PanelRow, Place, ServerNotification, ServerResponse, StyledSpan, ViewId,
-        ViewInfo, ViewSnapshot, WindowId, in_process,
+        PROTOCOL_VERSION, PanelRow, Place, ServerNotification, ServerResponse, StyledSpan,
+        ViewHint, ViewId, ViewInfo, ViewSnapshot, WindowId, in_process,
     };
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -2256,6 +2286,123 @@ mod tests {
         assert_eq!(row(2), [none, one, one, one, one, one, one, none]);
         assert_eq!(row(3), [none, two, two, two, two, two, two, none]);
         assert_eq!(row(4), [none; 8]);
+    }
+
+    #[test]
+    fn dim_and_reverse_are_the_terminals_attributes() {
+        let attrs = |attrs| {
+            to_ratatui(ProtoStyle {
+                attrs,
+                ..ProtoStyle::default()
+            })
+        };
+        assert_eq!(attrs(0), Style::default());
+        assert_eq!(
+            attrs(ProtoStyle::DIM),
+            Style::default().add_modifier(Modifier::DIM)
+        );
+        // The background it swaps in is its own, not one it stands on.
+        let reversed = Style::default()
+            .bg(Color::Reset)
+            .add_modifier(Modifier::REVERSED);
+        assert_eq!(attrs(ProtoStyle::REVERSE), reversed);
+        assert_eq!(
+            attrs(ProtoStyle::DIM | ProtoStyle::REVERSE),
+            reversed.add_modifier(Modifier::DIM)
+        );
+    }
+
+    /// The styles of [`a_reversed_fill_swaps_the_colors_of_what_stands_on_it`]:
+    /// a background, a foreground, both reversed, and a foreground reversed.
+    fn reversing(id: StyleId) -> ProtoStyle {
+        let rgb = |r| Some(Rgb { r, g: 0, b: 0 });
+        let (fg, bg, attrs) = match id.0 {
+            1 => (None, rgb(1), 0),
+            2 => (rgb(2), None, 0),
+            3 => (None, None, ProtoStyle::REVERSE),
+            4 => (rgb(4), None, ProtoStyle::REVERSE),
+            _ => (None, None, 0),
+        };
+        ProtoStyle {
+            fg,
+            bg,
+            attrs,
+            ..ProtoStyle::default()
+        }
+    }
+
+    #[test]
+    fn a_reversed_fill_swaps_the_colors_of_what_stands_on_it() {
+        let span = |text: &str, style| StyledSpan {
+            text: text.to_owned(),
+            style: StyleId(style),
+        };
+        let spans = vec![
+            span("a", 0),
+            span("b", 1),
+            span("c", 2),
+            span("d", 3),
+            span("e", 4),
+        ];
+        let hints = vec![LineHint::Fill(StyleId(3))];
+        let mut view = view("", 0, 0);
+        view.hints = vec![ViewHint::CellGrid];
+        view.lines.insert(0, spans.clone());
+        view.line_hints.insert(0, hints.clone());
+        let panel = Panel {
+            view: ViewId(1),
+            serial: 0,
+            anchor: PanelAnchor::Text { line: 0, col: 0 },
+            rows: vec![PanelRow { spans, hints }],
+            selected: None,
+        };
+        let mut terminal = Terminal::new(TestBackend::new(7, 4)).unwrap();
+        terminal
+            .draw(|frame| {
+                draw_view(
+                    frame,
+                    frame.area(),
+                    ViewId(1),
+                    &view,
+                    &from_line(0),
+                    reversing,
+                    "",
+                    Some(&panel),
+                    &mut Display::new(8),
+                )
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        // The colors on screen: the text's, then what is behind it.
+        let shown = |x, y| {
+            let cell = &buffer[(x, y)];
+            if cell.modifier.contains(Modifier::REVERSED) {
+                (cell.bg, cell.fg, true)
+            } else {
+                (cell.fg, cell.bg, false)
+            }
+        };
+        let red = |r| Color::Rgb(r, 0, 0);
+        // A default color that is swapped is the other default, which only the
+        // terminal knows.
+        let swapped = (Color::Reset, Color::Reset, true);
+        for y in [0, 1] {
+            let row: Vec<_> = (0..5).map(|x| shown(x, y)).collect();
+            assert_eq!(
+                row,
+                [
+                    swapped,
+                    (Color::Reset, red(1), false),
+                    (red(2), Color::Reset, true),
+                    swapped,
+                    (Color::Reset, red(4), true),
+                ],
+                "row {y}"
+            );
+        }
+        let rest: Vec<_> = (5..7).map(|x| shown(x, 0)).collect();
+        assert_eq!(rest, [swapped; 2], "to the window's edge");
+        assert_eq!(shown(5, 1), (Color::Reset, Color::Reset, false));
     }
 
     #[test]

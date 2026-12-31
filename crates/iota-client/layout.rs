@@ -41,7 +41,13 @@ impl Geometry<'_> {
 /// Whether the lines of `view` are broken into rows where they are wider than
 /// the window. Not in a cell grid, whose cells have their places.
 pub fn wraps(view: &ViewState) -> bool {
-    view.hints.contains(&ViewHint::Wrap) && !view.hints.contains(&ViewHint::CellGrid)
+    view.hints.contains(&ViewHint::Wrap) && !is_cell_grid(view)
+}
+
+/// Whether every character of `view` has its own cells, as in a terminal
+/// (docs/display.org DV-9).
+pub fn is_cell_grid(view: &ViewState) -> bool {
+    view.hints.contains(&ViewHint::CellGrid)
 }
 
 /// The [`Geometry::row_count`] of an unwrapped `view` in a window of `rows`

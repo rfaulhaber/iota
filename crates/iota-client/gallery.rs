@@ -1,6 +1,6 @@
 //! The display gallery as protocol messages (docs/display.org §9): one buffer
-//! and one panel that show everything a client draws beyond plain text, for
-//! the tests of every client.
+//! and one panel that show everything a client draws beyond plain text, and a
+//! second buffer in a cell grid, for the tests of every client.
 //!
 //! `examples/display_gallery/init.lua` shows the same content in a running
 //! editor. Keep the two in the same order, so that they can be compared side
@@ -31,6 +31,10 @@ const ADDED: StyleId = StyleId(5);
 const CHANGED: StyleId = StyleId(6);
 const REMOVED_WORD: StyleId = StyleId(7);
 const ADDED_WORD: StyleId = StyleId(8);
+const DIM: StyleId = StyleId(9);
+const REVERSED: StyleId = StyleId(10);
+const DIM_REVERSED: StyleId = StyleId(11);
+const COLORED: StyleId = StyleId(12);
 
 const LINES: &[&str] = &[
     "The display gallery",
@@ -40,7 +44,7 @@ const LINES: &[&str] = &[
     "covered covered covered covered covered covered covered covered covered",
     "covered covered covered covered covered covered covered covered covered",
     "covered covered covered covered covered covered covered covered covered",
-    "This line is not covered.",
+    "This line is not covered. Its words are dim, reversed or both.",
     "A removed line, where one old word was changed.",
     "An added line, where one new word is in its place.",
     "",
@@ -50,8 +54,14 @@ const LINES: &[&str] = &[
 /// Lines filled across the whole text width, one of them empty.
 const FILLS: &[(u64, StyleId)] = &[(8, REMOVED), (9, ADDED), (10, CHANGED)];
 
-/// Words with a background of their own, which wins over the line's.
-const WORDS: &[(u64, &str, StyleId)] = &[(8, "old", REMOVED_WORD), (9, "new", ADDED_WORD)];
+/// Words in a style of their own. A background wins over the line's.
+const WORDS: &[(u64, &str, StyleId)] = &[
+    (7, "dim", DIM),
+    (7, "reversed", REVERSED),
+    (7, "both", DIM_REVERSED),
+    (8, "old", REMOVED_WORD),
+    (9, "new", ADDED_WORD),
+];
 
 /// Signs in the gutter; the last has more than the one cell there is.
 const SIGNS: &[(u64, &str, StyleId)] = &[(8, "-", REMOVED), (9, "+", ADDED), (11, "~>", CHANGED)];
@@ -88,6 +98,31 @@ const PANEL: &[&[(&str, StyleId)]] = &[
     ],
 ];
 
+/// What the window of the cell grid is called.
+const GRID_NAME: &str = "Cell grid";
+
+/// Text laid out for a terminal: the box is closed on the right only where every
+/// character has its own cells.
+const GRID: &[&str] = &[
+    "┌───────────────┬───────┐",
+    "│ ab漢c é 👍🏻    │ ▁▃▅▇█ │",
+    "│ dim  reversed │ both  │",
+    "└───────────────┴───────┘",
+    " A reversed fill, and a color on it.",
+];
+
+const GRID_WORDS: &[(u64, &str, StyleId)] = &[
+    (2, "dim", DIM),
+    (2, "reversed", REVERSED),
+    (2, "both", DIM_REVERSED),
+    (4, "color", COLORED),
+];
+
+const GRID_FILLS: &[(u64, StyleId)] = &[(4, REVERSED)];
+
+/// The caret of the grid, after the wide character.
+const GRID_CARET: (u64, u64) = (1, 5);
+
 fn rgb(hex: u32) -> Option<Rgb> {
     let [_, r, g, b] = hex.to_be_bytes();
     Some(Rgb { r, g, b })
@@ -104,6 +139,10 @@ fn styles() -> Vec<(StyleId, Style)> {
         bg: rgb(bg),
         ..Style::default()
     };
+    let attrs = |attrs| Style {
+        attrs,
+        ..Style::default()
+    };
     vec![
         (PLAIN, Style::default()),
         (PANEL_TEXT, colors(0xabb2bf, 0x3e4452)),
@@ -114,14 +153,24 @@ fn styles() -> Vec<(StyleId, Style)> {
         (CHANGED, colors(0xe5c07b, 0x3b3727)),
         (REMOVED_WORD, background(0x7a3b43)),
         (ADDED_WORD, background(0x47694b)),
+        (DIM, attrs(Style::DIM)),
+        (REVERSED, attrs(Style::REVERSE)),
+        (DIM_REVERSED, attrs(Style::DIM | Style::REVERSE)),
+        (
+            COLORED,
+            Style {
+                fg: rgb(0xa02020),
+                ..Style::default()
+            },
+        ),
     ]
 }
 
-/// The gallery's line `line` with the words that have a style cut out of it.
-fn line_spans(line: u64, text: &str) -> Vec<StyledSpan> {
+/// Line `line` of a buffer with the `words` that have a style cut out of it.
+fn line_spans(line: u64, text: &str, words: &[(u64, &str, StyleId)]) -> Vec<StyledSpan> {
     let mut spans = Vec::new();
     let mut rest = text;
-    for &(_, word, style) in WORDS.iter().filter(|(on, ..)| *on == line) {
+    for &(_, word, style) in words.iter().filter(|(on, ..)| *on == line) {
         if let Some((before, after)) = rest.split_once(word) {
             spans.push(span(before, PLAIN));
             spans.push(span(word, style));
@@ -144,9 +193,8 @@ fn line_hints(line: u64) -> Vec<LineHint> {
         .collect()
 }
 
-/// What a server sends a client that opens the gallery, in order.
-pub fn messages() -> Vec<ServerNotification> {
-    let (line, column) = PANEL_AT;
+/// The palette, and a layout of one window.
+fn opening() -> Vec<ServerNotification> {
     vec![
         ServerNotification::StyleTable(StyleTableUpdate { entries: styles() }),
         ServerNotification::LayoutUpdate(Layout {
@@ -160,6 +208,14 @@ pub fn messages() -> Vec<ServerNotification> {
             }],
             focused: VIEW,
         }),
+    ]
+}
+
+/// What a server sends a client that opens the gallery, in order.
+pub fn messages() -> Vec<ServerNotification> {
+    let (line, column) = PANEL_AT;
+    let mut messages = opening();
+    messages.extend([
         ServerNotification::ViewInfo(ViewInfo {
             view: VIEW,
             path: None,
@@ -174,7 +230,7 @@ pub fn messages() -> Vec<ServerNotification> {
                 .zip(LINES)
                 .map(|(line, text)| LineUpdate {
                     line,
-                    spans: line_spans(line, text),
+                    spans: line_spans(line, text, WORDS),
                     hints: line_hints(line),
                 })
                 .collect(),
@@ -202,7 +258,44 @@ pub fn messages() -> Vec<ServerNotification> {
                 .collect(),
             selected: Some(SELECTED as u32),
         }),
-    ]
+    ]);
+    messages
+}
+
+/// The same for a client that opens the cell grid.
+pub fn grid_messages() -> Vec<ServerNotification> {
+    let (line, column) = GRID_CARET;
+    let filled = |line| GRID_FILLS.iter().filter(move |(on, _)| *on == line);
+    let mut messages = opening();
+    messages.extend([
+        ServerNotification::ViewInfo(ViewInfo {
+            view: VIEW,
+            path: None,
+            name: Some(GRID_NAME.to_owned()),
+            hints: vec![ViewHint::CellGrid],
+        }),
+        ServerNotification::ViewSnapshot(ViewSnapshot {
+            view: VIEW,
+            version: 1,
+            place: Place::default(),
+            lines: (0..)
+                .zip(GRID)
+                .map(|(line, text)| LineUpdate {
+                    line,
+                    spans: line_spans(line, text, GRID_WORDS),
+                    hints: filled(line)
+                        .map(|&(_, style)| LineHint::Fill(style))
+                        .collect(),
+                })
+                .collect(),
+            cursors: vec![CursorMarker {
+                line,
+                column,
+                primary: true,
+            }],
+        }),
+    ]);
+    messages
 }
 
 /// The same with line numbers beside the text and no wrapping, as in a file.

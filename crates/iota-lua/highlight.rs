@@ -54,6 +54,11 @@ pub struct StyleDef {
     pub underline: Option<UnderlineKind>,
     pub underline_color: Option<(u8, u8, u8)>,
     pub strikethrough: bool,
+    /// The foreground halfway to the background.
+    pub dim: bool,
+    /// Foreground and background swapped, each filled in by the client first
+    /// if the style leaves it out.
+    pub reverse: bool,
 }
 
 /// A changed-range span this wide or wider invalidates as an open tail
@@ -278,9 +283,10 @@ fn policy_styles_for(lua: &Lua) -> Option<Function> {
 
 /// Parse a theme spec table: `{ fg = "#rrggbb", bg = "#rrggbb", bold = true,
 /// italic = true, underline = true, underline_color = "#rrggbb",
-/// strikethrough = true }`. `underline` also accepts a kind string —
-/// `"line"`, `"curl"`, `"dotted"`, `"dashed"`, `"double"` — with `true`
-/// meaning `"line"`. Malformed colors and unknown kinds raise.
+/// strikethrough = true, dim = true, reverse = true }`. `underline` also
+/// accepts a kind string — `"line"`, `"curl"`, `"dotted"`, `"dashed"`,
+/// `"double"` — with `true` meaning `"line"`. Malformed colors and unknown
+/// kinds raise.
 fn parse_spec(spec: &Table) -> mlua::Result<StyleDef> {
     let color = |key: &str| -> mlua::Result<Option<(u8, u8, u8)>> {
         match spec.get::<Option<String>>(key)? {
@@ -320,6 +326,8 @@ fn parse_spec(spec: &Table) -> mlua::Result<StyleDef> {
         underline,
         underline_color: color("underline_color")?,
         strikethrough: spec.get::<Option<bool>>("strikethrough")?.unwrap_or(false),
+        dim: spec.get::<Option<bool>>("dim")?.unwrap_or(false),
+        reverse: spec.get::<Option<bool>>("reverse")?.unwrap_or(false),
     })
 }
 
@@ -1195,6 +1203,29 @@ mod tests {
         assert!(spec("{ underline = 4 }").is_err());
     }
 
+    /// The renderer tells styles apart by id alone.
+    #[test]
+    fn dim_and_reverse_make_a_style_of_their_own() {
+        let lua = Lua::new();
+        install(&lua);
+        let id = |src: &str| {
+            let def = parse_spec(&lua.load(src).eval::<Table>().unwrap()).unwrap();
+            ((def.dim, def.reverse), intern(&lua, def))
+        };
+        let specs = [
+            (r##"{ fg = "#e06c75" }"##, (false, false)),
+            (r##"{ fg = "#e06c75", dim = true }"##, (true, false)),
+            (r##"{ fg = "#e06c75", reverse = true }"##, (false, true)),
+            (
+                r##"{ fg = "#e06c75", dim = true, reverse = true }"##,
+                (true, true),
+            ),
+        ];
+        for (next, (src, bits)) in (1..).zip(specs) {
+            assert_eq!(id(src), (bits, next), "{src}");
+        }
+    }
+
     #[test]
     fn registry_interns_once_and_appends_new_entries() {
         let mut registry = StyleRegistry::default();
@@ -1390,6 +1421,8 @@ pub fn frobnicate(registry: &mut Registry) -> Result<(), Error> {
             underline: None,
             underline_color: None,
             strikethrough: false,
+            dim: false,
+            reverse: false,
         };
         lua.set_app_data(7u8);
         let guard = lua.app_data_ref::<u8>().unwrap();

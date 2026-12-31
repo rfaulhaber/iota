@@ -665,6 +665,9 @@ fn sgr(style: &Style) -> Option<String> {
     if style.bold {
         codes.push("1".to_owned());
     }
+    if style.dim() {
+        codes.push("2".to_owned());
+    }
     if style.italic {
         codes.push("3".to_owned());
     }
@@ -682,6 +685,9 @@ fn sgr(style: &Style) -> Option<String> {
             }
             .to_owned(),
         );
+    }
+    if style.reverse() {
+        codes.push("7".to_owned());
     }
     if style.strikethrough {
         codes.push("9".to_owned());
@@ -792,6 +798,19 @@ mod tests {
             }
             other => panic!("expected Keys, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn dim_and_reverse_are_sgr_parameters() {
+        let attrs = |attrs| Style {
+            attrs,
+            ..Style::default()
+        };
+        assert_eq!(sgr(&attrs(0)), None);
+        assert_eq!(sgr(&attrs(Style::DIM)).as_deref(), Some("2"));
+        assert_eq!(sgr(&attrs(Style::REVERSE)).as_deref(), Some("7"));
+        let both = attrs(Style::DIM | Style::REVERSE);
+        assert_eq!(sgr(&both).as_deref(), Some("2;7"));
     }
 
     #[test]

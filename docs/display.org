@@ -150,6 +150,10 @@ Ryan decided the approach, that both clients are supported equally, the timing b
 
 - DV-4 :: *=dim= and =reverse= are bits in =Style.attrs=, resolved by the client.* =reverse= swaps foreground and background after the client has filled in its own default colors. =dim= draws the foreground halfway to the background. The TUI uses the terminal's own attributes for both.
 
+  A fill in a reversed style (DV-5) is a row of swapped colors, and text on it that has neither a color nor a background of its own is swapped with it. The GUI's caret swaps back over swapped colors, where one in the text's color would not show.
+
+  Highlights replace each other as whole styles. A selection or a search match that sets only a background therefore looks the same over dim or reversed text as over any other: its background, with the client's default text color, neither dim nor swapped. That holds in both clients, because the server merges the styles before it sends them.
+
   /Rationale:/ Terminal programs use both constantly on text with default colors, and the server does not know a client's defaults. This revisits GU-1 in =docs/gui.org=, which declined them because no feature needed them. The bit set leaves room for the attributes a terminal emulator may want later.
 
   Colors stay RGB. A program that asks for "red" by its palette number gets the red of iota's theme, in both clients, and the TUI does not use the 16-color palette of the terminal it runs in.
@@ -163,7 +167,7 @@ Ryan decided the approach, that both clients are supported equally, the timing b
 
 - DV-8 :: *=Wrap= breaks a line that is wider than the window at the last space that fits, or between grapheme clusters when none does.* Continuation rows start at the left edge of the text, with no marker, and their gutter is blank. A wrapped view does not scroll horizontally. Clients need not break at the same places.
 
-- DV-9 :: *=CellGrid= places grapheme cluster =k= at the cell given by the total width of the clusters before it*, using the width rules in =docs/text-units.org=. It has no gutter, so the text width equals the window's width in cells. It overrides =Wrap=. The TUI already draws this way.
+- DV-9 :: *=CellGrid= places grapheme cluster =k= at the cell given by the total width of the clusters before it*, using the width rules in =docs/text-units.org=. It has no gutter, so the text width equals the window's width in cells. It overrides =Wrap=. The TUI already draws this way. A sign on a line of a grid has nowhere to go and is not shown, and a fill starts at the window's left edge. A line wider than the window scrolls sideways like any unwrapped one.
 
   In the GUI, cosmic-text's =set_monospace_width= corrects monospaced fallback fonts only (=shape.rs= skips glyphs whose font reports no monospace width), so the client must also place each cluster itself. A glyph wider than its cells is drawn from its cell and may overlap the next one.
 
@@ -288,7 +292,7 @@ DV-8 and the rest of DV-14, with =Wrap= in DV-18 and DV-21. The largest slice.
 DV-4 and DV-9. No feature uses them yet, so the display gallery is what exercises them.
 
 * 9. Testing
-- *One gallery, both clients.* A Lua file, =examples/display_gallery/init.lua=, builds a buffer that shows every hint, plus a panel. A matching set of protocol messages lives in =iota-client= as a test fixture. The TUI draws the fixture through =TestBackend=, and the GUI tests its rectangles and glyph positions. A new hint is not finished until it is in the gallery and asserted in both.
+- *One gallery, both clients.* A Lua file, =examples/display_gallery/init.lua=, builds a buffer that shows every hint, plus a panel, and a second buffer in a cell grid. A matching set of protocol messages lives in =iota-client= as a test fixture. The TUI draws the fixture through =TestBackend=, and the GUI tests its rectangles and glyph positions. A new hint is not finished until it is in the gallery and asserted in both.
 - *The shared layout and the server's places* are tested together, as a model of one server and up to three clients of different sizes. It delivers random keys, wheel turns, edits, deletions and resizes in random order, lets the messages run dry, and then checks:
   - every client shows the line the server has for it, the caret is visible in every window that follows, and a window whose view no user scrolled does follow;
   - after a scroll, all mirrors are on the same line;

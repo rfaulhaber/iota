@@ -18,3 +18,4 @@ test-support = []
 iota-protocol = { path = "../iota-protocol" }
 crossbeam-channel.workspace = true
 thiserror.workspace = true
+unicode-width.workspace = true

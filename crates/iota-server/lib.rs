@@ -7089,7 +7089,8 @@ mod tests {
                 |message: &ServerNotification| !matches!(message, ServerNotification::ViewDelta(_));
             assert!(!sent.iter().any(drawn), "{window:?}: {sent:?}");
             let sent = sent_about(window, wrap, grid);
-            assert_eq!(info_and_snapshots(&sent), [Some(&[][..]), None]);
+            let expected = [Some(&[ViewHint::CellGrid][..]), None];
+            assert_eq!(info_and_snapshots(&sent), expected, "{window:?}");
         }
         let mut stage = Stage::wrapped(&[10]);
         stage.wheel_to(0, 60);
@@ -7118,6 +7119,24 @@ mod tests {
                 let sent = sent_about(window, "", &format!("{wait}{on}"));
                 let expected = [Some(&[ViewHint::Wrap][..]), None];
                 assert_eq!(info_and_snapshots(&sent), expected, "{window:?}: {wait}");
+                let sent = sent_about(window, &on, &format!("{wait}{off}"));
+                let expected = [Some(&[][..]), None];
+                assert_eq!(info_and_snapshots(&sent), expected, "{window:?}: {wait}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_cell_grid_is_announced_once_with_a_snapshot() {
+        let set = |to: bool| format!("buf:set_cell_grid({to})");
+        for window in EVERY_WINDOW {
+            for wait in ["", "iota.async.sleep(1) "] {
+                let (on, off) = (set(true), set(false));
+                let sent = sent_about(window, "", &format!("{wait}{on}"));
+                let expected = [Some(&[ViewHint::CellGrid][..]), None];
+                assert_eq!(info_and_snapshots(&sent), expected, "{window:?}: {wait}");
+                let sent = sent_about(window, &on, &format!("{wait}{on}"));
+                assert_eq!(info_and_snapshots(&sent), [], "{window:?}: {wait}");
                 let sent = sent_about(window, &on, &format!("{wait}{off}"));
                 let expected = [Some(&[][..]), None];
                 assert_eq!(info_and_snapshots(&sent), expected, "{window:?}: {wait}");
@@ -9399,6 +9418,14 @@ mod tests {
     /// gallery itself; this is what makes those one thing.
     #[test]
     fn the_gallery_sends_what_the_clients_are_tested_on() {
+        let sent = gallery_shows("gallery", iota_client::gallery::messages());
+        assert!(sent.panel.is_some());
+        gallery_shows("gallery-grid", iota_client::gallery::grid_messages());
+    }
+
+    /// Run `command` of the display gallery and return what it shows, which is
+    /// what `messages` say.
+    fn gallery_shows(command: &str, messages: Vec<ServerNotification>) -> Shown {
         let (client, server) = in_process();
         let handle = std::thread::spawn(move || {
             let srv = Server::new().unwrap();
@@ -9412,12 +9439,12 @@ mod tests {
         let mut running = iota_client::Client::connect(client, "test").unwrap();
         let (columns, rows) = iota_client::gallery::SIZE;
         running.resize(columns, rows).unwrap();
-        running.execute_command("gallery", vec![]).unwrap();
+        running.execute_command(command, vec![]).unwrap();
         // One render answers each, and the command's brings all it shows.
         running.tick().unwrap();
         running.tick().unwrap();
         let sent = shown(&running);
-        assert!(sent.panel.is_some(), "no panel: {:?}", running.message());
+        assert_eq!(running.message(), "");
         running.goodbye().unwrap();
         handle.join().unwrap().unwrap();
 
@@ -9432,7 +9459,7 @@ mod tests {
                 result: Ok(ServerResponse::Hello(hello)),
             })
             .unwrap();
-        for message in iota_client::gallery::messages() {
+        for message in messages {
             server.send(FromServer::Notification(message)).unwrap();
         }
         let mut fixture = iota_client::Client::connect(client, "test").unwrap();
@@ -9443,6 +9470,7 @@ mod tests {
         }
         assert_eq!(sent.panel, expected.panel);
         assert_eq!(sent, expected);
+        sent
     }
 
     #[test]

@@ -161,14 +161,19 @@ pub(crate) fn render(
         selection_sig,
     };
     // Snapshot on a viewport change (resize / scroll / wrapping, each of which
-    // moves the `sent_range`), on — the multi-client observer case (P4-10) — a
-    // buffer that advanced while a sibling view already drained the damage, on
-    // an overlay change (set/clear/stale drop), which damages no lines but
-    // restyles any it covered, or on a selection change, which restyles lines
-    // the same way (K-10).
+    // moves the `sent_range`), when the text goes into or out of a cell grid,
+    // which lays every line out anew (docs/display.org DV-21), on — the
+    // multi-client observer case (P4-10) — a buffer that advanced while a
+    // sibling view already drained the damage, on an overlay change
+    // (set/clear/stale drop), which damages no lines but restyles any it
+    // covered, or on a selection change, which restyles lines the same way
+    // (K-10).
     let viewport_changed = last.as_ref().is_none_or(|l| {
         l.place.top_line != place.top_line || l.rows != rows || l.hints.wrap != hints.wrap
     });
+    let grid_changed = last
+        .as_ref()
+        .is_some_and(|l| l.hints.cell_grid != hints.cell_grid);
     let stale_without_damage =
         damage.is_empty() && last.as_ref().is_some_and(|l| l.version != version);
     let overlay_changed = last
@@ -185,6 +190,7 @@ pub(crate) fn render(
         .as_ref()
         .is_some_and(|l| l.selection_sig != selection_sig);
     if viewport_changed
+        || grid_changed
         || stale_without_damage
         || overlay_changed
         || diagnostics_changed
@@ -257,6 +263,9 @@ pub(crate) fn view_hints(hints: Hints) -> Vec<ViewHint> {
     if hints.wrap {
         named.push(ViewHint::Wrap);
     }
+    if hints.cell_grid {
+        named.push(ViewHint::CellGrid);
+    }
     named
 }
 
@@ -323,6 +332,7 @@ pub(crate) fn style_updates(defs: Vec<(u32, StyleDef)>) -> StyleTableUpdate {
         entries: defs
             .into_iter()
             .map(|(id, def)| {
+                let bit = |on, bit| if on { bit } else { 0 };
                 (
                     StyleId(id),
                     Style {
@@ -333,7 +343,7 @@ pub(crate) fn style_updates(defs: Vec<(u32, StyleDef)>) -> StyleTableUpdate {
                         underline: def.underline.map(underline),
                         underline_color: def.underline_color.map(rgb),
                         strikethrough: def.strikethrough,
-                        attrs: 0,
+                        attrs: bit(def.dim, Style::DIM) | bit(def.reverse, Style::REVERSE),
                     },
                 )
             })
@@ -756,6 +766,24 @@ mod tests {
             texts(&styled_spans("λx", Some(&spans))),
             vec![("λx".to_owned(), 0)]
         );
+    }
+
+    #[test]
+    fn dim_and_reverse_reach_the_palette_as_bits() {
+        for (dim, reverse) in [(false, false), (true, false), (false, true), (true, true)] {
+            let def = StyleDef {
+                dim,
+                reverse,
+                ..StyleDef::default()
+            };
+            let update = style_updates(vec![(3, def)]);
+            let [(StyleId(3), style)] = update.entries[..] else {
+                panic!("one entry: {update:?}");
+            };
+            assert_eq!((style.dim(), style.reverse()), (dim, reverse));
+            let plain = Style { attrs: 0, ..style };
+            assert_eq!(plain, Style::default());
+        }
     }
 
     // ── Overlay merge (docs/search.org §5) ────────────────────────────

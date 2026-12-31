@@ -5,12 +5,14 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use glyphon::cosmic_text::{LayoutGlyph, LayoutLine};
 use iota_client::ViewState;
 use iota_client::gutter::{fill_of, gutter_cells, sign_of};
 use iota_client::layout::{RowRef, wraps};
 use iota_client::panel::{PanelSpot, place_panel};
+use iota_client::width::{cluster_width, painted};
 use iota_protocol::{
     CursorShape, Layout, LineHint, Panel, PanelAnchor, PanelRow, Rgb, Style as ProtoStyle, StyleId,
     StyledSpan, ViewId,
@@ -18,7 +20,7 @@ use iota_protocol::{
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use crate::gfx::{DEFAULT_FG, Quad, base_attrs, lin};
+use crate::gfx::{BG_SRGB, DEFAULT_FG, Quad, base_attrs, lin};
 use crate::metrics::CellMetrics;
 use crate::{PROMPT_BG, PROMPT_BORDER};
 
@@ -33,7 +35,7 @@ use crate::{PROMPT_BG, PROMPT_BORDER};
 /// and `evict_distant` to bound growth over long scrolls.
 ///
 /// Generic over the cached value so invalidation is unit-testable without a
-/// font system (`T = ()` in tests, a shaped `glyphon::Buffer` in production).
+/// font system (`T = ()` in tests, a line in its [`Shaped`] form in production).
 pub(crate) struct LineCache<T> {
     entries: HashMap<(ViewId, Option<u32>, u64), Entry<T>>,
 }
@@ -105,12 +107,81 @@ impl<T> LineCache<T> {
     }
 }
 
-/// A span's `fg`, or the window default.
-pub(crate) fn span_color(style: &ProtoStyle) -> glyphon::Color {
-    style
-        .fg
-        .map_or(DEFAULT_FG, |Rgb { r, g, b }| glyphon::Color::rgb(r, g, b))
+// ── Colors (docs/display.org DV-4) ──────────────────────────────────────
+
+fn rgb(color: glyphon::Color) -> Rgb {
+    Rgb {
+        r: color.r(),
+        g: color.g(),
+        b: color.b(),
+    }
 }
+
+pub(crate) fn glyph_color(Rgb { r, g, b }: Rgb) -> glyphon::Color {
+    glyphon::Color::rgb(r, g, b)
+}
+
+/// The colors `style` comes to, background and text: the window's own where it
+/// has none, swapped for a reversed style, and then the text of a dim one
+/// halfway to what is behind it.
+pub(crate) fn resolve(style: &ProtoStyle) -> (Option<Rgb>, Rgb) {
+    let (mut bg, mut fg) = (style.bg, style.fg.unwrap_or(rgb(DEFAULT_FG)));
+    if style.reverse() {
+        (bg, fg) = (Some(fg), bg.unwrap_or(rgb(BG_SRGB)));
+    }
+    if style.dim() {
+        let behind = bg.unwrap_or(rgb(BG_SRGB));
+        fg = Rgb {
+            r: fg.r.midpoint(behind.r),
+            g: fg.g.midpoint(behind.g),
+            b: fg.b.midpoint(behind.b),
+        };
+    }
+    (bg, fg)
+}
+
+/// The color of text in `style`, or `None` when nothing in it says one and the
+/// text takes [`default_color`].
+fn own_color(style: &ProtoStyle) -> Option<Rgb> {
+    let plain = style.fg.is_none() && style.bg.is_none() && !style.dim() && !style.reverse();
+    (!plain).then(|| resolve(style).1)
+}
+
+/// The color of text without one of its own in a row filled in the style `fill`:
+/// on swapped colors it is swapped too, as it is in a terminal's cells.
+pub(crate) fn default_color(fill: Option<&ProtoStyle>) -> Rgb {
+    match fill {
+        Some(fill) if fill.reverse() => fill.bg.unwrap_or(rgb(BG_SRGB)),
+        _ => rgb(DEFAULT_FG),
+    }
+}
+
+/// The color of text in `style` in a row filled in the style `fill`.
+fn text_color(style: &ProtoStyle, fill: Option<&ProtoStyle>) -> Rgb {
+    own_color(style).unwrap_or_else(|| default_color(fill))
+}
+
+/// The colors of a caret over text in `style`, in a row filled in the style
+/// `fill`: the caret's own, and that of the glyph a block one covers. They are
+/// the window's swapped, and over swapped colors those before the swap.
+pub(crate) fn caret_colors(style: &ProtoStyle, fill: Option<&ProtoStyle>) -> (Rgb, Rgb) {
+    let on_swapped = style.bg.is_none() && fill.is_some_and(ProtoStyle::reverse);
+    let under = if style.reverse() || on_swapped {
+        ProtoStyle {
+            attrs: style.attrs & !ProtoStyle::REVERSE,
+            ..*style
+        }
+    } else {
+        ProtoStyle {
+            attrs: style.attrs | ProtoStyle::REVERSE,
+            ..ProtoStyle::default()
+        }
+    };
+    let (caret, glyph) = resolve(&under);
+    (caret.unwrap_or(rgb(BG_SRGB)), glyph)
+}
+
+// ── Shaping ─────────────────────────────────────────────────────────────
 
 /// `text` with the characters the shaper would start another row at replaced.
 /// It splits text at every bidi paragraph separator, while an editor line ends
@@ -131,16 +202,17 @@ fn one_row(text: &str) -> Cow<'_, str> {
 }
 
 /// Shape one logical line: a single shaping run over the concatenated span
-/// texts (GU-7 — span boundaries color glyphs, never split the shaping
-/// input, so ligatures survive a highlighter's span cuts), colored per span
-/// at shape time. Without a `wrap_width` the line is one row however long, and
-/// the paint bounds clip it, which also keeps resizes from invalidating it. With
-/// one it breaks where it would be wider: at a space, behind a `-` or `/`, or
-/// inside a word that no row can hold. Where exactly is for the shaper to say, and
-/// another client can break elsewhere (docs/display.org DV-8). Tabs shape to the
-/// next stop of `tab_width` (DP-15), counted from the start of the line on every
-/// row: the tab glyph's advance is the distance to its stop, so every reader of
-/// the layout — caret, click, accessibility — sees it.
+/// texts (GU-7 — span boundaries color glyphs, never split the shaping input,
+/// so ligatures survive a highlighter's span cuts), colored per span at shape
+/// time, but for text that takes its row's color. Without a `wrap_width` the
+/// line is one row however long, and the paint bounds clip it, which also keeps
+/// resizes from invalidating it. With one it breaks where it would be wider: at
+/// a space, behind a `-` or `/`, or inside a word that no row can hold. Where
+/// exactly is for the shaper to say, and another client can break elsewhere
+/// (docs/display.org DV-8). Tabs shape to the next stop of `tab_width` (DP-15),
+/// counted from the start of the line on every row: the tab glyph's advance is
+/// the distance to its stop, so every reader of the layout — caret, click,
+/// accessibility — sees it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn shape_line(
     font_system: &mut glyphon::FontSystem,
@@ -164,7 +236,10 @@ pub(crate) fn shape_line(
         .zip(&texts)
         .map(|(span, text)| {
             let style = style_of(span.style);
-            let mut attrs = base_attrs(family).color(span_color(&style));
+            let mut attrs = base_attrs(family);
+            if let Some(color) = own_color(&style) {
+                attrs = attrs.color(glyph_color(color));
+            }
             if style.bold {
                 attrs = attrs.weight(glyphon::Weight::BOLD);
             }
@@ -201,6 +276,285 @@ pub(crate) fn shape_plain(
     );
     buffer.shape_until_scroll(font_system, false);
     buffer
+}
+
+// ── The cell grid (docs/display.org DV-9) ───────────────────────────────
+
+/// A line as it is painted: shaped in one run, or every cluster in its cells.
+pub(crate) enum Shaped {
+    Text(glyphon::Buffer),
+    Grid(GridLine),
+}
+
+impl Shaped {
+    /// Add what there is to draw of the line at `(x, y)` within `bounds`, text
+    /// without a color of its own in `color`.
+    pub fn draw<'a>(
+        &'a self,
+        (x, y): (f32, f32),
+        bounds: glyphon::TextBounds,
+        color: glyphon::Color,
+        areas: &mut Vec<glyphon::TextArea<'a>>,
+    ) {
+        let area = |buffer, left, top, default_color| glyphon::TextArea {
+            buffer,
+            left,
+            top,
+            scale: 1.0,
+            bounds,
+            default_color,
+            custom_glyphs: &[],
+        };
+        let line = match self {
+            Shaped::Text(buffer) => return areas.push(area(buffer, x, y, color)),
+            Shaped::Grid(line) => line,
+        };
+        let mut end = 0;
+        for (&width, glyph) in line.widths.iter().zip(&line.glyphs) {
+            let start = end;
+            end += u32::from(width);
+            let left = x + start as f32 * line.cell_w;
+            if left >= bounds.right as f32 {
+                break;
+            }
+            let in_sight = x + end as f32 * line.cell_w > bounds.left as f32;
+            if let Some(glyph) = glyph.as_ref().filter(|_| in_sight) {
+                let Cluster { buffer, dx, dy } = &*glyph.cluster;
+                let color = glyph.color.unwrap_or(color);
+                areas.push(area(buffer, left + dx, y + dy, color));
+            }
+        }
+    }
+}
+
+/// A [`Shaped`] line, or a buffer that is one, for the readers of a layout.
+#[derive(Clone, Copy)]
+pub(crate) enum Laid<'a> {
+    Text(&'a glyphon::Buffer),
+    Grid(&'a GridLine),
+}
+
+impl<'a> From<&'a Shaped> for Laid<'a> {
+    fn from(line: &'a Shaped) -> Self {
+        match line {
+            Shaped::Text(buffer) => Laid::Text(buffer),
+            Shaped::Grid(line) => Laid::Grid(line),
+        }
+    }
+}
+
+impl<'a> From<&'a glyphon::Buffer> for Laid<'a> {
+    fn from(buffer: &'a glyphon::Buffer) -> Self {
+        Laid::Text(buffer)
+    }
+}
+
+/// A line of a cell grid, on one row.
+pub(crate) struct GridLine {
+    /// The byte each cluster starts at.
+    starts: Vec<usize>,
+    /// The bytes in the line.
+    len: usize,
+    /// The cells of each cluster.
+    widths: Vec<u16>,
+    /// What is drawn in them, `None` where that is nothing.
+    glyphs: Vec<Option<GridGlyph>>,
+    cell_w: f32,
+}
+
+struct GridGlyph {
+    cluster: Rc<Cluster>,
+    /// `None` for the color of the row's text.
+    color: Option<glyphon::Color>,
+}
+
+/// Where cluster `k` of `clusters`, their widths in cells, starts. A product
+/// and not a sum of advances, which would add up to something else.
+pub(crate) fn grid_x(clusters: &[u16], k: usize, cell_w: f32) -> f32 {
+    let before = clusters.iter().take(k).map(|&width| u32::from(width));
+    before.sum::<u32>() as f32 * cell_w
+}
+
+impl GridLine {
+    /// The cluster covering `byte`, or `None` past the end of the line.
+    fn cluster_at(&self, byte: usize) -> Option<usize> {
+        let begun = self.starts.partition_point(|&start| start <= byte);
+        begun.checked_sub(1).filter(|_| byte < self.len)
+    }
+
+    /// Where cluster `k` starts, or the line ends if there is none.
+    fn x(&self, k: usize) -> f32 {
+        grid_x(&self.widths, k, self.cell_w)
+    }
+
+    /// The bytes cluster `k` covers.
+    fn bytes(&self, k: usize) -> std::ops::Range<usize> {
+        let at = |k: usize| self.starts.get(k).copied().unwrap_or(self.len);
+        at(k)..at(k + 1)
+    }
+
+    /// The cluster whose cells contain `x`.
+    fn cluster_at_x(&self, x: f32) -> Option<usize> {
+        let mut end = 0;
+        self.widths.iter().position(|&width| {
+            end += u32::from(width);
+            x < end as f32 * self.cell_w
+        })
+    }
+}
+
+/// One cluster shaped by itself, to be drawn wherever it occurs.
+pub(crate) struct Cluster {
+    buffer: glyphon::Buffer,
+    /// The px it is moved right to begin at its cell's edge. Text that reads from
+    /// the right is laid out from the end of its row, which need not be a whole
+    /// number of advances away.
+    dx: f32,
+    /// The px it is moved down to stand on the baseline of the grid's own font: a
+    /// row is centered by the metrics of the font it is shaped in, and this may
+    /// be another.
+    dy: f32,
+}
+
+/// The clusters of the grids on screen, by their text and whether it is bold
+/// and italic: all of a style that matters to a shape. Callers `clear` it with
+/// the size of the font.
+pub(crate) struct ClusterCache {
+    faces: [HashMap<Box<str>, Rc<Cluster>>; 4],
+    /// The baseline of the grid's own font, once something was shaped.
+    baseline: Option<f32>,
+}
+
+impl ClusterCache {
+    /// How many clusters are kept that no line uses. A terminal shows few
+    /// different ones.
+    const CAP: usize = 4096;
+
+    pub fn new() -> Self {
+        ClusterCache {
+            faces: Default::default(),
+            baseline: None,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::new();
+    }
+
+    pub fn len(&self) -> usize {
+        self.faces.iter().map(HashMap::len).sum()
+    }
+
+    /// Drop the clusters no line uses, once there are too many to keep.
+    pub fn trim(&mut self) {
+        if self.len() > Self::CAP {
+            for face in &mut self.faces {
+                face.retain(|_, cluster| Rc::strong_count(cluster) > 1);
+            }
+        }
+    }
+}
+
+/// What a line of a cell grid is laid out with.
+pub(crate) struct GridFont<'a> {
+    pub font_system: &'a mut glyphon::FontSystem,
+    pub clusters: &'a mut ClusterCache,
+    pub family: Option<&'a str>,
+    pub font_size: f32,
+    pub m: CellMetrics,
+    pub tab_width: u16,
+}
+
+impl GridFont<'_> {
+    /// `text` shaped alone, by the cache if it was before.
+    fn cluster(&mut self, text: &str, bold: bool, italic: bool) -> Rc<Cluster> {
+        let face = usize::from(bold) * 2 + usize::from(italic);
+        if let Some(cluster) = self.clusters.faces[face].get(text) {
+            return Rc::clone(cluster);
+        }
+        let baseline = match self.clusters.baseline {
+            Some(baseline) => baseline,
+            None => {
+                let baseline = baseline(&self.shape("M", false, false));
+                *self.clusters.baseline.insert(baseline)
+            }
+        };
+        let buffer = self.shape(text, bold, italic);
+        let glyphs = rows(&buffer).first().map_or(&[][..], |row| &row.glyphs);
+        let start = glyphs.iter().map(|g| g.x).reduce(f32::min).unwrap_or(0.0);
+        let cluster = Rc::new(Cluster {
+            dx: -start,
+            dy: baseline - self::baseline(&buffer),
+            buffer,
+        });
+        self.clusters.faces[face].insert(text.into(), Rc::clone(&cluster));
+        cluster
+    }
+
+    fn shape(&mut self, text: &str, bold: bool, italic: bool) -> glyphon::Buffer {
+        let metrics = glyphon::Metrics::new(self.font_size, self.m.line_h);
+        let mut buffer = glyphon::Buffer::new(self.font_system, metrics);
+        buffer.set_size(None, Some(self.m.line_h));
+        buffer.set_monospace_width(Some(self.m.cell_w));
+        let mut attrs = base_attrs(self.family);
+        if bold {
+            attrs = attrs.weight(glyphon::Weight::BOLD);
+        }
+        if italic {
+            attrs = attrs.style(glyphon::Style::Italic);
+        }
+        buffer.set_text(&one_row(text), &attrs, glyphon::Shaping::Advanced, None);
+        buffer.shape_until_scroll(self.font_system, false);
+        buffer
+    }
+}
+
+/// How far below its top a line's glyphs stand, in the whole px they are drawn
+/// at.
+fn baseline(buffer: &glyphon::Buffer) -> f32 {
+    let run = buffer.layout_runs().next();
+    run.map_or(0.0, |run| run.line_y.round())
+}
+
+/// Lay a line of a cell grid out: every grapheme cluster in the cells a terminal
+/// gives it, whatever the font makes of it. A cluster takes the style of the
+/// span it starts in, as in the TUI.
+pub(crate) fn lay_grid(
+    font: &mut GridFont,
+    spans: &[StyledSpan],
+    style_of: impl Fn(StyleId) -> ProtoStyle,
+) -> GridLine {
+    let text: String = spans.iter().map(|span| span.text.as_str()).collect();
+    let mut line = GridLine {
+        starts: Vec::with_capacity(text.len()),
+        len: text.len(),
+        widths: Vec::with_capacity(text.len()),
+        glyphs: Vec::with_capacity(text.len()),
+        cell_w: font.m.cell_w,
+    };
+    let mut spans = spans.iter();
+    let mut span_end = 0;
+    let mut style = ProtoStyle::default();
+    let mut col = 0;
+    for (start, cluster) in text.grapheme_indices(true) {
+        while start >= span_end
+            && let Some(span) = spans.next()
+        {
+            span_end += span.text.len();
+            style = style_of(span.style);
+        }
+        let width = cluster_width(cluster, col, font.tab_width);
+        col += width;
+        let painted = painted(cluster, width);
+        let shows = width > 0 && !painted.bytes().all(|byte| byte == b' ');
+        line.starts.push(start);
+        line.widths.push(u16::try_from(width).unwrap_or(u16::MAX));
+        line.glyphs.push(shows.then(|| GridGlyph {
+            cluster: font.cluster(&painted, style.bold, style.italic),
+            color: own_color(&style).map(glyph_color),
+        }));
+    }
+    line
 }
 
 // ── IME composition splice (GC-3) ───────────────────────────────────────
@@ -373,7 +727,8 @@ pub(crate) fn splice_preedit(
 //
 // Everything below reads the shaped layout's glyph list — byte ranges and
 // pixel extents — never `column × cell_w`, so wide graphemes and ligatures
-// position identically for paint, caret, and click.
+// position identically for paint, caret, and click. A line of a cell grid has
+// its places by the cell instead ([`GridLine`]), and is read the same way.
 
 /// The byte offset of char-scalar column `col` in `text` (its length when the
 /// column is at or past the end).
@@ -413,7 +768,11 @@ fn row_end_x(row: &LayoutLine) -> f32 {
 /// The row `byte` is on: that of the glyph covering it, or for a blank the line
 /// broke at, that of the glyph before. Past the end of the line it is the last
 /// row, and for a cluster the line broke in the middle of, its first one.
-pub(crate) fn row_of_byte(buffer: &glyphon::Buffer, byte: usize) -> usize {
+pub(crate) fn row_of_byte<'a>(line: impl Into<Laid<'a>>, byte: usize) -> usize {
+    let buffer = match line.into() {
+        Laid::Text(buffer) => buffer,
+        Laid::Grid(_) => return 0,
+    };
     let rows = rows(buffer);
     let len = buffer.lines.first().map_or(0, |line| line.text().len());
     if rows.len() < 2 || byte >= len {
@@ -449,7 +808,14 @@ fn glyph_at_byte(buffer: &glyphon::Buffer, byte: usize) -> Option<&LayoutGlyph> 
 /// cluster covering it, or the row's advance width past the last glyph. A
 /// column inside a multi-char cluster (a ligature) sits at the cluster's left
 /// edge — the cluster is one glyph; there is no interior position to point at.
-pub(crate) fn x_of_byte(buffer: &glyphon::Buffer, byte: usize) -> (usize, f32) {
+pub(crate) fn x_of_byte<'a>(line: impl Into<Laid<'a>>, byte: usize) -> (usize, f32) {
+    let buffer = match line.into() {
+        Laid::Text(buffer) => buffer,
+        Laid::Grid(line) => {
+            let k = line.cluster_at(byte).unwrap_or(line.widths.len());
+            return (0, line.x(k));
+        }
+    };
     let row = row_of_byte(buffer, byte);
     let end_x = || rows(buffer).get(row).map_or(0.0, row_end_x);
     let x = glyph_at_byte(buffer, byte).map_or_else(end_x, |glyph| glyph.x);
@@ -457,15 +823,21 @@ pub(crate) fn x_of_byte(buffer: &glyphon::Buffer, byte: usize) -> (usize, f32) {
 }
 
 /// The advance width of a line shaped into one row.
-pub(crate) fn line_width(buffer: &glyphon::Buffer) -> f32 {
-    x_of_byte(buffer, usize::MAX).1
+pub(crate) fn line_width<'a>(line: impl Into<Laid<'a>>) -> f32 {
+    x_of_byte(line, usize::MAX).1
 }
 
 /// The advance width of the glyph cluster covering `byte` — the block caret's
 /// width, so the block spans the whole glyph on a double-width char. `None`
 /// past the end of the line and on a blank it broke at.
-pub(crate) fn advance_at_byte(buffer: &glyphon::Buffer, byte: usize) -> Option<f32> {
-    glyph_at_byte(buffer, byte).map(|glyph| glyph.w)
+pub(crate) fn advance_at_byte<'a>(line: impl Into<Laid<'a>>, byte: usize) -> Option<f32> {
+    match line.into() {
+        Laid::Text(buffer) => glyph_at_byte(buffer, byte).map(|glyph| glyph.w),
+        Laid::Grid(line) => {
+            let k = line.cluster_at(byte)?;
+            Some(f32::from(line.widths[k]) * line.cell_w)
+        }
+    }
 }
 
 /// The byte range and the x of the glyph cluster a block caret for `byte` covers
@@ -473,11 +845,20 @@ pub(crate) fn advance_at_byte(buffer: &glyphon::Buffer, byte: usize) -> Option<f
 /// the caret (a terminal's reverse-video cursor, done with paint). That is the
 /// one at `byte`, or the last of the row for a caret held inside the window
 /// ([`caret_extent`]). `None` where there is no glyph.
-pub(crate) fn cluster_under_caret(
-    buffer: &glyphon::Buffer,
+pub(crate) fn cluster_under_caret<'a>(
+    line: impl Into<Laid<'a>>,
     byte: usize,
     x: f32,
 ) -> Option<(usize, usize, f32)> {
+    let buffer = match line.into() {
+        Laid::Text(buffer) => buffer,
+        // A line on one row has no caret held at the window's edge.
+        Laid::Grid(line) => {
+            let k = line.cluster_at(byte)?;
+            let bytes = line.bytes(k);
+            return Some((bytes.start, bytes.end, line.x(k)));
+        }
+    };
     let (row, own_x) = x_of_byte(buffer, byte);
     let glyph = if own_x - x < 0.5 {
         glyph_at_byte(buffer, byte)?
@@ -497,7 +878,19 @@ fn glyph_at_x(row: &LayoutLine, x: f32) -> Option<&LayoutGlyph> {
 /// glyph targets that char), resolved through the shaped layout instead of
 /// cell division. Past the last glyph, the end-of-line column, or on a row that
 /// goes on below the last column that is still on it.
-pub(crate) fn char_column_at_x(buffer: &glyphon::Buffer, text: &str, row: usize, x: f32) -> u64 {
+pub(crate) fn char_column_at_x<'a>(
+    line: impl Into<Laid<'a>>,
+    text: &str,
+    row: usize,
+    x: f32,
+) -> u64 {
+    let buffer = match line.into() {
+        Laid::Text(buffer) => buffer,
+        Laid::Grid(line) => {
+            let k = line.cluster_at_x(x).unwrap_or(line.widths.len());
+            return char_column_of_byte(text, line.bytes(k).start);
+        }
+    };
     let rows = rows(buffer);
     if let Some(glyph) = rows.get(row).and_then(|row| glyph_at_x(row, x)) {
         return char_column_of_byte(text, glyph.start);
@@ -520,12 +913,21 @@ pub(crate) fn char_column_at_x(buffer: &glyphon::Buffer, text: &str, row: usize,
 /// row and the pixel extent `[x0, x1)` on it: for background and decoration quads
 /// over exactly the glyphs the span colored. A row can have several where text
 /// runs both ways, and has none where the span colors no glyph.
-pub(crate) fn span_extents(
-    buffer: &glyphon::Buffer,
+pub(crate) fn span_extents<'a>(
+    line: impl Into<Laid<'a>>,
     start: usize,
     len: usize,
 ) -> Vec<(usize, f32, f32)> {
     let end = start + len;
+    let buffer = match line.into() {
+        Laid::Text(buffer) => buffer,
+        // A cluster belongs to the span it starts in ([`lay_grid`]).
+        Laid::Grid(line) => {
+            let x = |byte| line.x(line.starts.partition_point(|&start| start < byte));
+            let (x0, x1) = (x(start), x(end));
+            return Vec::from_iter((x1 > x0).then_some((0, x0, x1)));
+        }
+    };
     // A cluster cut by a span belongs to the one that has its end.
     let inside = |glyph: &LayoutGlyph| glyph.end > start && glyph.end <= end;
     let within = if in_order(buffer) {
@@ -557,7 +959,11 @@ pub(crate) fn span_extents(
 /// byte range keep the last glyph's share (approximate, accepted); RTL runs
 /// break the LTR monotonicity the AT assumes (value and caret stay correct,
 /// geometry is approximate — recorded in the GC-5 shape).
-pub(crate) fn char_geometry(buffer: &glyphon::Buffer, text: &str) -> Vec<(usize, f32, f32)> {
+pub(crate) fn char_geometry<'a>(line: impl Into<Laid<'a>>, text: &str) -> Vec<(usize, f32, f32)> {
+    let buffer = match line.into() {
+        Laid::Text(buffer) => buffer,
+        Laid::Grid(line) => return grid_geometry(line, text),
+    };
     let bytes: Vec<usize> = text.char_indices().map(|(byte, _)| byte).collect();
     let mut placed: Vec<Option<(usize, f32, f32)>> = vec![None; bytes.len()];
     let rows = rows(buffer);
@@ -582,6 +988,20 @@ pub(crate) fn char_geometry(buffer: &glyphon::Buffer, text: &str) -> Vec<(usize,
         at
     });
     chars.collect()
+}
+
+/// [`char_geometry`] of a line in cells.
+fn grid_geometry(line: &GridLine, text: &str) -> Vec<(usize, f32, f32)> {
+    let mut placed = Vec::with_capacity(text.len());
+    let mut before = 0;
+    for (k, &width) in line.widths.iter().enumerate() {
+        let chars = text[line.bytes(k)].chars().count();
+        let each = f32::from(width) * line.cell_w / chars.max(1) as f32;
+        let x = before as f32 * line.cell_w;
+        placed.extend((0..chars).map(|at| (0, x + each * at as f32, each)));
+        before += u32::from(width);
+    }
+    placed
 }
 
 // ── Horizontal scroll (DP-16) ───────────────────────────────────────────
@@ -1094,13 +1514,14 @@ pub(crate) fn panel_quads(
     for (r, (row, extents)) in panel.rows.iter().zip(extents).enumerate() {
         let row_y = y + r as f32 * line_h;
         let spans = &row.spans;
-        let fill = fill_of(&row.hints).and_then(|style| style_of(style).bg);
+        let fill_style = fill_of(&row.hints).map(&style_of);
+        let fill = fill_style.as_ref().and_then(|style| resolve(style).0);
         if let Some(fill) = fill {
             quads.push(solid(x, row_y, w, line_h, fill));
         }
         for (i, (span, &(x0, x1))) in spans.iter().zip(extents).enumerate() {
             let style = style_of(span.style);
-            if let Some(bg) = style.bg {
+            if let Some(bg) = resolve(&style).0 {
                 let runs_on = fill.is_none();
                 let start = if runs_on && i == 0 { 0.0 } else { x0 };
                 let end = if runs_on && i + 1 == spans.len() {
@@ -1112,7 +1533,15 @@ pub(crate) fn panel_quads(
                     quads.push(solid(x + start, row_y, end - start, line_h, bg));
                 }
             }
-            decoration_quads(&style, x + x0, x + x1.min(w), row_y, line_h, &mut quads);
+            let extent = (x + x0, x + x1.min(w));
+            decoration_quads(
+                &style,
+                fill_style.as_ref(),
+                extent,
+                row_y,
+                line_h,
+                &mut quads,
+            );
         }
     }
     quads
@@ -1152,7 +1581,7 @@ pub(crate) fn fill_quads<'a>(
     lines
         .into_iter()
         .filter_map(|(at, hints)| {
-            let bg = style_of(fill_of(hints)?).bg?;
+            let bg = resolve(&style_of(fill_of(hints)?)).0?;
             let x = win.text_x();
             win.clip_to_fill(solid(x, at.y, win.edge - x, at.height(line_h), bg))
         })
@@ -1191,26 +1620,29 @@ pub(crate) fn sign_quads(
     over: &mut Vec<Quad>,
 ) {
     let x = win.text_x() - m.cell_w;
-    if let Some(bg) = style.bg {
+    if let Some(bg) = resolve(style).0 {
         under.push(solid(x, y, m.cell_w, m.line_h, bg));
     }
-    decoration_quads(style, x, win.text_x(), y, m.line_h, over);
+    decoration_quads(style, None, (x, win.text_x()), y, m.line_h, over);
 }
 
 /// Where a caret of `shape` stands in `win`, its text scrolled `left` px: the
 /// row of its line, and its px x and advance there. At a byte of its shaped line,
 /// or by `column` alone when the line is not at hand. Where lines wrap, a caret
 /// on or after a blank that hangs past the edge is held inside the window.
-pub(crate) fn caret_extent(
+pub(crate) fn caret_extent<'a>(
     win: &WinRect,
     left: f32,
     shape: CursorShape,
-    line: Option<(&glyphon::Buffer, usize)>,
+    line: Option<(impl Into<Laid<'a>>, usize)>,
     column: u64,
     m: CellMetrics,
 ) -> (usize, f32, f32) {
     let ((row, x), advance) = match line {
-        Some((buffer, byte)) => (x_of_byte(buffer, byte), advance_at_byte(buffer, byte)),
+        Some((line, byte)) => {
+            let line = line.into();
+            (x_of_byte(line, byte), advance_at_byte(line, byte))
+        }
         None => ((0, column as f32 * m.cell_w), None),
     };
     let (x, advance) = (win.origin_x(left) + x, advance.unwrap_or(m.cell_w));
@@ -1236,11 +1668,12 @@ pub(crate) fn ime_area(x: f32, y: f32, advance: f32, line_h: f32) -> (i32, i32, 
 /// Underline and strikethrough quads for one span extent, painted over the
 /// glyphs. Every `UnderlineKind` degrades to a plain line in GC-1 (the
 /// sanctioned lossy rendering — kind-faithful curls and dashes are later
-/// polish); `underline_color` is honored, defaulting to the span's own color.
+/// polish); `underline_color` is honored, defaulting to the color of the text,
+/// which can be that of the row's `fill`.
 pub(crate) fn decoration_quads(
     style: &ProtoStyle,
-    x0: f32,
-    x1: f32,
+    fill: Option<&ProtoStyle>,
+    (x0, x1): (f32, f32),
     y: f32,
     line_h: f32,
     out: &mut Vec<Quad>,
@@ -1250,26 +1683,19 @@ pub(crate) fn decoration_quads(
         return;
     }
     let th = rule_thickness(line_h);
+    let text = text_color(style, fill);
     if style.underline.is_some() {
-        let color = style.underline_color.or(style.fg).unwrap_or(Rgb {
-            r: 0xD8,
-            g: 0xDE,
-            b: 0xE9,
-        });
+        let color = style.underline_color.unwrap_or(text);
         out.push(solid(x0, y + line_h - th, width, th, color));
     }
     if style.strikethrough {
-        let color = style.fg.unwrap_or(Rgb {
-            r: 0xD8,
-            g: 0xDE,
-            b: 0xE9,
-        });
-        out.push(solid(x0, y + (line_h * 0.5 - th * 0.5), width, th, color));
+        out.push(solid(x0, y + (line_h * 0.5 - th * 0.5), width, th, text));
     }
 }
 
 /// The caret quad for one cursor (P4-25 shapes): `x`/`advance` come from the
-/// shaped layout, `alpha` distinguishes the primary caret from secondaries.
+/// shaped layout, `color` from [`caret_colors`], and `alpha` distinguishes the
+/// primary caret from secondaries.
 /// The block form paints *under* the glyphs (the pass draws it in the
 /// under-text range) so the covered glyph stays legible; bar and underline
 /// paint over.
@@ -1279,25 +1705,26 @@ pub(crate) fn caret_quad(
     y: f32,
     advance: f32,
     line_h: f32,
+    color: Rgb,
     alpha: f32,
 ) -> Quad {
-    let fg = [lin(0xD8), lin(0xDE), lin(0xE9), alpha];
+    let color = [lin(color.r), lin(color.g), lin(color.b), alpha];
     let th = bar_thickness(line_h);
     match shape {
         CursorShape::Block => Quad {
             pos: [x, y],
             size: [advance, line_h],
-            color: fg,
+            color,
         },
         CursorShape::Bar => Quad {
             pos: [x, y],
             size: [th, line_h],
-            color: fg,
+            color,
         },
         CursorShape::Underline => Quad {
             pos: [x, y + line_h - th],
             size: [advance, th],
-            color: fg,
+            color,
         },
     }
 }
@@ -2210,7 +2637,7 @@ mod tests {
                 let at = Some((&shaped, byte));
                 let (row, x, advance) = caret_extent(&win, 0.0, shape, at, 0, m);
                 assert_eq!(row, on, "{shape:?} at {byte}");
-                let quad = caret_quad(shape, x, 0.0, advance, m.line_h, 1.0);
+                let quad = caret_quad(shape, x, 0.0, advance, m.line_h, FG, 1.0);
                 assert!(quad.pos[0] >= win.text_x(), "{shape:?} at {byte}");
                 assert!(
                     quad.pos[0] + quad.size[0] <= right + 0.01,
@@ -2625,37 +3052,44 @@ mod tests {
         assert_eq!(char_column_of_byte("abc", 100), 3);
     }
 
+    /// The rows of the shared grapheme fixture (docs/text-units.org TU-8): a
+    /// label, the text, the scalar indices where clusters start with the scalar
+    /// count after them, and the cells a terminal gives the text.
+    fn fixture() -> Vec<(String, String, Vec<u64>, u16)> {
+        include_str!("../../tests/fixtures/graphemes.tsv")
+            .lines()
+            .map(|line| line.trim_end_matches('\r'))
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .map(|line| {
+                let mut fields = line.split('\t');
+                let label = fields.next().unwrap().to_owned();
+                let text = fields
+                    .next()
+                    .unwrap()
+                    .split_whitespace()
+                    .map(|hex| char::from_u32(u32::from_str_radix(hex, 16).unwrap()).unwrap())
+                    .collect();
+                let boundaries = fields
+                    .next()
+                    .unwrap()
+                    .split_whitespace()
+                    .map(|n| n.parse().unwrap())
+                    .collect();
+                let cells = fields.next().unwrap().parse().unwrap();
+                (label, text, boundaries, cells)
+            })
+            .collect()
+    }
+
     /// The shared grapheme fixture (docs/text-units.org TU-8): every cluster
     /// start the server can now land a caret on maps to a byte and back
     /// through the pure halves of the glyph walk. The glyph walk itself is
     /// the shaper's — a font-defined cluster this test cannot pin headlessly.
     #[test]
     fn fixture_cluster_starts_round_trip_through_the_column_halves() {
-        let rows: Vec<(String, String, Vec<u64>)> =
-            include_str!("../../tests/fixtures/graphemes.tsv")
-                .lines()
-                .map(|line| line.trim_end_matches('\r'))
-                .filter(|line| !line.is_empty() && !line.starts_with('#'))
-                .map(|line| {
-                    let mut fields = line.split('\t');
-                    let label = fields.next().unwrap().to_owned();
-                    let text = fields
-                        .next()
-                        .unwrap()
-                        .split_whitespace()
-                        .map(|hex| char::from_u32(u32::from_str_radix(hex, 16).unwrap()).unwrap())
-                        .collect();
-                    let boundaries = fields
-                        .next()
-                        .unwrap()
-                        .split_whitespace()
-                        .map(|n| n.parse().unwrap())
-                        .collect();
-                    (label, text, boundaries)
-                })
-                .collect();
+        let rows = fixture();
         assert!(rows.len() > 15, "fixture loaded");
-        for (label, text, boundaries) in &rows {
+        for (label, text, boundaries, _) in &rows {
             for col in boundaries {
                 let byte = byte_of_char_column(text, *col);
                 assert!(text.is_char_boundary(byte), "{label}: column {col}");
@@ -2667,6 +3101,395 @@ mod tests {
             }
             let total = *boundaries.last().unwrap();
             assert_eq!(byte_of_char_column(text, total), text.len(), "{label}: end");
+        }
+    }
+
+    // ── Colors (docs/display.org DV-4) ──────────────────────────────────
+
+    /// The window's own colors, text and background.
+    const FG: Rgb = Rgb {
+        r: 0xD8,
+        g: 0xDE,
+        b: 0xE9,
+    };
+    const BG: Rgb = Rgb {
+        r: 0x1E,
+        g: 0x1E,
+        b: 0x2E,
+    };
+
+    fn attrs(attrs: u32) -> ProtoStyle {
+        ProtoStyle {
+            attrs,
+            ..ProtoStyle::default()
+        }
+    }
+
+    #[test]
+    fn dim_and_reverse_are_colors_here() {
+        const DIM: u32 = ProtoStyle::DIM;
+        const REVERSE: u32 = ProtoStyle::REVERSE;
+        assert_eq!(resolve(&attrs(0)), (None, FG));
+        assert_eq!(resolve(&attrs(REVERSE)), (Some(FG), BG));
+        // Halfway to what is behind it, rounded down.
+        let between = Rgb {
+            r: 0x7B,
+            g: 0x7E,
+            b: 0x8B,
+        };
+        assert_eq!(resolve(&attrs(DIM)), (None, between));
+        assert_eq!(resolve(&attrs(DIM | REVERSE)), (Some(FG), between));
+
+        let rgb = |r, g, b| Rgb { r, g, b };
+        let colored = |attrs| {
+            resolve(&ProtoStyle {
+                fg: Some(rgb(200, 100, 255)),
+                bg: Some(rgb(101, 0, 0)),
+                attrs,
+                ..ProtoStyle::default()
+            })
+        };
+        assert_eq!(colored(0), (Some(rgb(101, 0, 0)), rgb(200, 100, 255)));
+        assert_eq!(colored(REVERSE), (Some(rgb(200, 100, 255)), rgb(101, 0, 0)));
+        assert_eq!(colored(DIM), (Some(rgb(101, 0, 0)), rgb(150, 50, 127)));
+        assert_eq!(
+            colored(DIM | REVERSE),
+            (Some(rgb(200, 100, 255)), rgb(150, 50, 127))
+        );
+    }
+
+    #[test]
+    fn text_without_a_color_takes_a_reversed_fills() {
+        let red = Rgb { r: 9, g: 0, b: 0 };
+        let filled = |bg| ProtoStyle {
+            bg,
+            ..attrs(ProtoStyle::REVERSE)
+        };
+        let colored = ProtoStyle {
+            fg: Some(red),
+            ..ProtoStyle::default()
+        };
+        assert_eq!(text_color(&attrs(0), None), FG);
+        assert_eq!(text_color(&attrs(0), Some(&colored)), FG);
+        assert_eq!(text_color(&attrs(0), Some(&filled(None))), BG);
+        assert_eq!(text_color(&attrs(0), Some(&filled(Some(red)))), red);
+        assert_eq!(text_color(&colored, Some(&filled(None))), red);
+        // One that is reversed too has its own colors, which are the same.
+        let reversed = attrs(ProtoStyle::REVERSE);
+        assert_eq!(text_color(&reversed, Some(&filled(None))), BG);
+        // On its own background text keeps to the window's color.
+        let marked = ProtoStyle {
+            bg: Some(red),
+            ..ProtoStyle::default()
+        };
+        assert_eq!(text_color(&marked, Some(&filled(None))), FG);
+    }
+
+    #[test]
+    fn a_reversed_style_is_a_background_wherever_one_is_painted() {
+        let style_of = |id: StyleId| attrs(if id.0 == 1 { ProtoStyle::REVERSE } else { 0 });
+        let color = solid(0.0, 0.0, 0.0, 0.0, FG).color;
+        let win = solo(&end_of(9, 12), 800.0);
+        let hints = [LineHint::Fill(StyleId(1))];
+        let at = LineBox {
+            line: 0,
+            y: 0.0,
+            rows: 1,
+        };
+        let fill = fill_quads(&win, [(at, &hints[..])], style_of, M.line_h);
+        assert_eq!((fill.len(), fill[0].color), (1, color));
+
+        let (mut under, mut over) = (Vec::new(), Vec::new());
+        sign_quads(&win, 0.0, M, &style_of(StyleId(1)), &mut under, &mut over);
+        assert_eq!((under.len(), under[0].color), (1, color));
+
+        let rows = vec![
+            row(vec![span("ab", 1)], vec![]),
+            row(vec![span("ab", 0)], hints.to_vec()),
+        ];
+        let panel = painted(V1, [100.0, 40.0, 200.0, 40.0], 20.0, rows);
+        let extents = [vec![(0.0, 20.0)], vec![(0.0, 20.0)]];
+        let quads = panel_quads(&panel, &extents, style_of);
+        let reversed: Vec<_> = quads.iter().filter(|q| q.color == color).collect();
+        assert_eq!(
+            reversed.iter().map(|q| (q.pos, q.size)).collect::<Vec<_>>(),
+            [
+                ([100.0, 40.0], [200.0, 20.0]),
+                ([100.0, 60.0], [200.0, 20.0])
+            ]
+        );
+    }
+
+    #[test]
+    fn a_line_through_text_has_the_texts_color() {
+        let ruled = |attrs, fill: Option<&ProtoStyle>| {
+            let style = ProtoStyle {
+                strikethrough: true,
+                underline: Some(iota_protocol::UnderlineKind::Line),
+                attrs,
+                ..ProtoStyle::default()
+            };
+            let mut out = Vec::new();
+            decoration_quads(&style, fill, (0.0, 10.0), 0.0, 20.0, &mut out);
+            assert_eq!((out.len(), out[0].color), (2, out[1].color));
+            out[0].color
+        };
+        let of = |color| solid(0.0, 0.0, 0.0, 0.0, color).color;
+        let reversed = attrs(ProtoStyle::REVERSE);
+        assert_eq!(ruled(0, None), of(FG));
+        assert_eq!(ruled(ProtoStyle::REVERSE, None), of(BG));
+        assert_eq!(ruled(0, Some(&reversed)), of(BG));
+        let dim = resolve(&attrs(ProtoStyle::DIM)).1;
+        assert_eq!(ruled(ProtoStyle::DIM, None), of(dim));
+    }
+
+    #[test]
+    fn a_caret_stands_out_from_what_it_covers() {
+        let (dim, reverse) = (attrs(ProtoStyle::DIM), attrs(ProtoStyle::REVERSE));
+        let half = resolve(&dim).1;
+        assert_eq!(caret_colors(&attrs(0), None), (FG, BG));
+        assert_eq!(caret_colors(&dim, None), (FG, half));
+        // On swapped colors a caret in the text's color would not show.
+        assert_eq!(caret_colors(&reverse, None), (BG, FG));
+        assert_eq!(caret_colors(&attrs(0), Some(&reverse)), (BG, FG));
+        assert_eq!(caret_colors(&dim, Some(&reverse)), (BG, half));
+        let red = Rgb { r: 9, g: 0, b: 0 };
+        let marked = ProtoStyle {
+            bg: Some(red),
+            ..ProtoStyle::default()
+        };
+        assert_eq!(caret_colors(&marked, Some(&reverse)), (FG, BG));
+        let reversed = ProtoStyle {
+            attrs: ProtoStyle::REVERSE,
+            ..marked
+        };
+        assert_eq!(caret_colors(&reversed, None), (red, FG));
+    }
+
+    // ── The cell grid (docs/display.org DV-9) ───────────────────────────
+
+    /// Lays lines out in the cells of the host's monospace font.
+    struct Grid {
+        fonts: glyphon::FontSystem,
+        clusters: ClusterCache,
+        m: CellMetrics,
+    }
+
+    impl Grid {
+        /// `None` where there are no fonts to shape with.
+        fn new() -> Option<Self> {
+            let Wrapper { fonts, cell } = Wrapper::new()?;
+            Some(Grid {
+                fonts,
+                clusters: ClusterCache::new(),
+                m: CellMetrics {
+                    cell_w: cell,
+                    line_h: 20.0,
+                },
+            })
+        }
+
+        fn lay(
+            &mut self,
+            spans: &[StyledSpan],
+            style_of: impl Fn(StyleId) -> ProtoStyle,
+        ) -> Shaped {
+            let mut font = GridFont {
+                font_system: &mut self.fonts,
+                clusters: &mut self.clusters,
+                family: None,
+                font_size: 14.0,
+                m: self.m,
+                tab_width: 8,
+            };
+            Shaped::Grid(lay_grid(&mut font, spans, style_of))
+        }
+
+        fn plain(&mut self, text: &str) -> Shaped {
+            self.lay(&[span(text, 0)], |_| ProtoStyle::default())
+        }
+    }
+
+    const EVERYWHERE: glyphon::TextBounds = glyphon::TextBounds {
+        left: 0,
+        top: 0,
+        right: i32::MAX,
+        bottom: i32::MAX,
+    };
+
+    /// What of `line` is drawn at x 100 and y 40: the x of each area, its top
+    /// and its color.
+    fn drawn(line: &Shaped, bounds: glyphon::TextBounds) -> Vec<(f32, f32, glyphon::Color)> {
+        let mut areas = Vec::new();
+        line.draw((100.0, 40.0), bounds, glyph_color(FG), &mut areas);
+        areas
+            .iter()
+            .map(|area| (area.left, area.top, area.default_color))
+            .collect()
+    }
+
+    #[test]
+    fn a_cluster_starts_after_the_cells_before_it() {
+        let widths = [1, 1, 2, 0, 1];
+        let at: Vec<f32> = (0..=5).map(|k| grid_x(&widths, k, 8.4)).collect();
+        assert_eq!(at, [0.0, 8.4, 2.0 * 8.4, 4.0 * 8.4, 4.0 * 8.4, 5.0 * 8.4]);
+        // Far out too, where advances added up would have drifted.
+        assert_eq!(grid_x(&[1; 200], 199, 8.4), 199.0 * 8.4);
+    }
+
+    #[test]
+    fn the_grid_holds_under_a_fallback_font() {
+        let Some(mut grid) = Grid::new() else { return };
+        let cell = grid.m.cell_w;
+        // Three times as wide as the font's, so no advance is right.
+        for cell in [cell, cell * 3.0] {
+            grid.m.cell_w = cell;
+            grid.clusters.clear();
+            let text = "ab漢c";
+            let style_of = |id: StyleId| ProtoStyle {
+                bg: (id.0 == 1).then_some(FG),
+                ..ProtoStyle::default()
+            };
+            let spans = [span("ab", 0), span("漢", 1), span("c", 0)];
+            let line = grid.lay(&spans, style_of);
+            let x = |cells: f32| cells * cell;
+
+            let areas = drawn(&line, EVERYWHERE);
+            let lefts: Vec<f32> = areas.iter().map(|&(left, ..)| left - 100.0).collect();
+            let expected: Vec<f32> = [0.0, 1.0, 2.0, 4.0]
+                .iter()
+                .map(|&cells| 100.0 + x(cells) - 100.0)
+                .collect();
+            assert_eq!(lefts, expected);
+
+            let c = "ab漢".len();
+            assert_eq!(x_of_byte(&line, c), (0, x(4.0)), "the caret");
+            assert_eq!(x_of_byte(&line, text.len()), (0, x(5.0)));
+            assert_eq!(advance_at_byte(&line, 2), Some(x(2.0)));
+            assert_eq!(advance_at_byte(&line, text.len()), None);
+            assert_eq!(cluster_under_caret(&line, 2, x(2.0)), Some((2, c, x(2.0))));
+            for (at, col) in [(0.5, 0), (2.0, 2), (3.9, 2), (4.0, 3), (4.9, 3), (5.0, 4)] {
+                assert_eq!(
+                    char_column_at_x(&line, text, 0, x(at)),
+                    col,
+                    "a click at {at}"
+                );
+            }
+            assert_eq!(span_extents(&line, 2, 3), [(0, x(2.0), x(4.0))]);
+            assert_eq!(span_extents(&line, c, 1), [(0, x(4.0), x(5.0))]);
+            assert_eq!(line_width(&line), x(5.0));
+            let chars = char_geometry(&line, text);
+            assert_eq!(chars[2..], [(0, x(2.0), x(2.0)), (0, x(4.0), x(1.0))]);
+        }
+    }
+
+    #[test]
+    fn the_clusters_of_a_line_share_its_baseline() {
+        let Some(mut grid) = Grid::new() else { return };
+        let line_y = |buffer: &glyphon::Buffer| buffer.layout_runs().next().unwrap().line_y;
+        let line = grid.plain("a漢\u{5d0}");
+        let mut areas = Vec::new();
+        line.draw((0.0, 0.0), EVERYWHERE, glyph_color(FG), &mut areas);
+        let on: Vec<f32> = areas
+            .iter()
+            .map(|area| area.top + line_y(area.buffer).round())
+            .collect();
+        assert_eq!(on, [on[0]; 3]);
+        // Each begins at its own left edge, one that reads from the right too.
+        for (area, cells) in areas.iter().zip([0.0, 1.0, 3.0]) {
+            let x = area.left + rows(area.buffer)[0].glyphs[0].x;
+            assert!((x - cells * grid.m.cell_w).abs() < 0.001, "{x}");
+        }
+    }
+
+    #[test]
+    fn only_clusters_in_sight_that_paint_something_are_drawn() {
+        let Some(mut grid) = Grid::new() else { return };
+        let cell = grid.m.cell_w;
+        let line = grid.plain("a b\t\u{1b}c\u{200b}");
+        // The tab ends at cell 8, and the escape is spelled out in two.
+        let lefts = |bounds| -> Vec<f32> {
+            let areas = drawn(&line, bounds);
+            let cells = areas.iter().map(|&(left, ..)| (left - 100.0) / cell);
+            cells.map(|cells| (cells * 10.0).round() / 10.0).collect()
+        };
+        assert_eq!(lefts(EVERYWHERE), [0.0, 2.0, 8.0, 10.0]);
+        // Half of the escape is in sight, and so it is drawn and cut.
+        let px = |cells: f32| (100.0 + cells * cell) as i32;
+        let bounds = glyphon::TextBounds {
+            left: px(9.0),
+            right: px(10.0),
+            ..EVERYWHERE
+        };
+        assert_eq!(lefts(bounds), [8.0]);
+    }
+
+    #[test]
+    fn a_cluster_has_the_style_it_starts_in() {
+        let Some(mut grid) = Grid::new() else { return };
+        let cell = grid.m.cell_w;
+        let red = Rgb { r: 9, g: 0, b: 0 };
+        let style_of = |id: StyleId| ProtoStyle {
+            fg: (id.0 == 1).then_some(red),
+            ..ProtoStyle::default()
+        };
+        // The accent is in the second span, its letter in the first.
+        let spans = [span("xe", 1), span("", 0), span("\u{301}y", 0)];
+        let line = grid.lay(&spans, style_of);
+        let colors: Vec<_> = drawn(&line, EVERYWHERE).iter().map(|area| area.2).collect();
+        assert_eq!(
+            colors,
+            [glyph_color(red), glyph_color(red), glyph_color(FG)]
+        );
+        assert_eq!(span_extents(&line, 0, 2), [(0, 0.0, 2.0 * cell)]);
+        assert_eq!(span_extents(&line, 2, 3), [(0, 2.0 * cell, 3.0 * cell)]);
+        assert_eq!(span_extents(&line, 2, 0), []);
+    }
+
+    #[test]
+    fn a_cluster_is_shaped_once_for_every_cell_and_color() {
+        let Some(mut grid) = Grid::new() else { return };
+        let first = grid.lay(&[span("aab", 0), span("a", 1)], |id| ProtoStyle {
+            fg: (id.0 == 1).then_some(BG),
+            ..ProtoStyle::default()
+        });
+        assert_eq!(grid.clusters.len(), 2);
+        let bold = grid.lay(&[span("a", 0)], |_| ProtoStyle {
+            bold: true,
+            ..ProtoStyle::default()
+        });
+        assert_eq!(grid.clusters.len(), 3);
+
+        // What lines still use stays, however full the cache is.
+        let letters = ('\u{4e00}'..).take(ClusterCache::CAP);
+        for c in letters {
+            grid.plain(&c.to_string());
+        }
+        assert!(grid.clusters.len() > ClusterCache::CAP);
+        grid.clusters.trim();
+        assert_eq!(grid.clusters.len(), 3);
+        drop((first, bold));
+        grid.clusters.trim();
+        assert_eq!(grid.clusters.len(), 3, "not while it is small");
+        grid.clusters.clear();
+        assert_eq!(grid.clusters.len(), 0);
+    }
+
+    /// The shared fixture (docs/text-units.org TU-8) in cells: as wide as in
+    /// the TUI, and every cell answers with the start of a cluster.
+    #[test]
+    fn fixture_rows_take_the_cells_of_a_terminal() {
+        let Some(mut grid) = Grid::new() else { return };
+        for (label, text, boundaries, cells) in &fixture() {
+            let line = grid.plain(text);
+            let cell = grid.m.cell_w;
+            assert_eq!(line_width(&line), f32::from(*cells) * cell, "{label}");
+            for x in 0..*cells {
+                let col = char_column_at_x(&line, text, 0, (f32::from(x) + 0.5) * cell);
+                assert!(boundaries.contains(&col), "{label}: cell {x}, column {col}");
+                let (_, back) = x_of_byte(&line, byte_of_char_column(text, col));
+                assert!(back <= f32::from(x) * cell, "{label}: cell {x}");
+            }
         }
     }
 

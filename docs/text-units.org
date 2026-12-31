@@ -112,7 +112,8 @@ axis and does not move (review pin I4, =KNOWN-ISSUES.org=).
   segments each style span on its own, so =render_text= moves a span
   edge that falls inside a cluster to the cluster's end before painting
   — one symbol, one style — and the caret math over the whole line
-  stays the painter's. The GUI has no width tables: its caret, click
+  stays the painter's. Outside a cell grid (=docs/display.org= DV-9), whose
+  places come from the TUI's rule in =iota_client::width=, the GUI has no width tables: its caret, click
   and AccessKit geometry come from glyphon's shaped glyph clusters, a
   font-defined unit that agrees with UAX #29 for well-supported text
   and is checked only through its pure byte/column halves.

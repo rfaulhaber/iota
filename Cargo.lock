@@ -1535,6 +1535,7 @@ dependencies = [
  "crossbeam-channel",
  "iota-protocol",
  "thiserror 2.0.21",
+ "unicode-width 0.2.0",
 ]
 
 [[package]]
@@ -1683,7 +1684,6 @@ dependencies = [
  "libc",
  "ratatui",
  "unicode-segmentation",
- "unicode-width 0.2.0",
 ]
 
 [[package]]

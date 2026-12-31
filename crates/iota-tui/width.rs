@@ -15,42 +15,15 @@
 //! and `\t` is expanded to the next stop of the client's tab width
 //! (docs/documentation_and_polish.org DP-15), so a tab's cells depend on the
 //! column it starts at, and every function here takes the tab width to agree
-//! with that expansion. The conversion — and its inverse, for mapping a mouse
+//! with that expansion. What one cluster takes is `iota_client::width`, which
+//! the GUI lays a cell grid out by. The conversion — and its inverse, for mapping a mouse
 //! click's screen column back to a char column — lives here, client-side,
 //! rather than on the wire. `render_text` keeps style-span edges on cluster
 //! boundaries so the painter never splits a cluster these sums count whole.
 
-use std::borrow::Cow;
-
+pub(crate) use iota_client::width::{cluster_width, painted};
 use iota_client::wrap::{Cell, break_rows};
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
-
-/// The cells one cluster paints when it starts at display column `col`: a
-/// tab reaches the next multiple of `tab_width`, anything else the string
-/// width of what [`painted`] writes for it. A `tab_width` of 0 is treated as
-/// 1 (every column is a stop) so the math never divides by zero; the flag
-/// clamps to 1..16 long before this.
-pub(crate) fn cluster_width(cluster: &str, col: usize, tab_width: u16) -> usize {
-    if cluster == "\t" {
-        let stop = usize::from(tab_width.max(1));
-        stop - col % stop
-    } else {
-        iota_client::printable(cluster).width()
-    }
-}
-
-/// What the painter writes for a cluster [`cluster_width`] sized at `width`
-/// cells: a tab as that many blanks, a line ending as one (`Paragraph` drops a
-/// bare `\n` and writes a CR LF pair through to the terminal), a control
-/// character spelled out.
-pub(crate) fn painted(cluster: &str, width: usize) -> Cow<'_, str> {
-    match cluster {
-        "\t" => Cow::Owned(" ".repeat(width)),
-        "\n" | "\r\n" => Cow::Borrowed(" "),
-        _ => iota_client::printable(cluster),
-    }
-}
 
 /// A whole line as it may be written to the terminal: every cluster
 /// [`painted`], tab stops counted from the line's start.

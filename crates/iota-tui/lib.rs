@@ -1048,6 +1048,61 @@ mod tests {
     }
 
     #[test]
+    fn the_gallery_has_words_that_are_dim_reversed_or_both() {
+        use ratatui::style::Modifier;
+        let painted = painted_gallery(80);
+        let buffer = painted.terminal.backend().buffer();
+        let words = painted.cells(4, 7, 76);
+        for (word, modifier) in [
+            ("covered", Modifier::empty()),
+            ("dim", Modifier::DIM),
+            ("reversed", Modifier::REVERSED),
+            ("both", Modifier::DIM | Modifier::REVERSED),
+        ] {
+            let x = 4 + words.find(word).unwrap() as u16;
+            for x in x..x + word.len() as u16 {
+                assert_eq!(buffer[(x, 7)].modifier, modifier, "{word}, column {x}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_galleries_cell_grid_starts_at_the_windows_edge() {
+        use ratatui::style::{Color, Modifier};
+        let size = (gallery::SIZE.0 as u16, gallery::SIZE.1 as u16 + 1);
+        let mut painted = Painted::showing(gallery::grid_messages(), size);
+        // The box is closed at one column, whatever is in it.
+        for y in 0..4 {
+            let sides: Vec<String> = [0, 16, 24].map(|x| painted.cells(x, y, 1)).into();
+            let expected = match y {
+                0 => ["┌", "┬", "┐"],
+                3 => ["└", "┴", "┘"],
+                _ => ["│", "│", "│"],
+            };
+            assert_eq!(sides, expected, "row {y}");
+        }
+        let caret = painted.terminal.get_cursor_position().unwrap();
+        assert_eq!(caret, (6, 1).into());
+        assert_eq!(painted.click(6, 1), [text_click(1, 5)]);
+        let buffer = painted.terminal.backend().buffer();
+        // Without line numbers nothing marks the rows below the text.
+        assert_eq!(painted.cells(0, 5, 3), "   ");
+        // The fill covers the row from edge to edge, and the word on it has its
+        // color where the row's other text has the background's.
+        for x in 0..size.0 {
+            let cell = &buffer[(x, 4)];
+            assert!(cell.modifier.contains(Modifier::REVERSED), "column {x}");
+            let on_word = (24..29).contains(&x);
+            let text = if on_word {
+                color(0xa02020)
+            } else {
+                Color::Reset
+            };
+            assert_eq!((cell.fg, cell.bg), (Color::Reset, text), "column {x}");
+        }
+    }
+
+    #[test]
     fn an_unnumbered_buffer_marks_no_row_past_its_end() {
         let mut painted = Painted::new(&["one", "two"], 0, vec![]);
         assert_eq!(painted.cells(0, 2, 5), "~    ");

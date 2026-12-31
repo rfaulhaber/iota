@@ -7,14 +7,19 @@ use std::borrow::Cow;
 
 use iota_protocol::{LineHint, StyleId, StyledSpan, ViewHint};
 
+use crate::layout::is_cell_grid;
 use crate::{ViewState, printable_line};
 
 /// The gutter's width in a window of `rows` rows from line `first_line`, each
 /// `width` cells: the line numbers, right-aligned, and one last cell for signs.
 /// With numbers at least 4 cells (vim's `numberwidth=4` look), more only when a
 /// line in the window has a number that needs them; without, the signs' cell
-/// alone. None in a window that would be left without a cell of text.
+/// alone. None in a window that would be left without a cell of text, nor in a
+/// cell grid, whose first column is the window's.
 pub fn gutter_cells(view: &ViewState, first_line: u64, rows: u16, width: u16) -> u16 {
+    if is_cell_grid(view) {
+        return 0;
+    }
     let gutter = if has_line_numbers(view) {
         let end = first_line.saturating_add(u64::from(rows));
         let last_present = view.lines.range(first_line..end).next_back();
@@ -112,6 +117,15 @@ mod tests {
         assert_eq!(gutter_cells(&view, 9_990, 24, 2), 1);
         assert_eq!(gutter_cells(&view, 9_990, 24, 1), 0);
         assert_eq!(gutter_cells(&view, 9_990, 24, 0), 0);
+    }
+
+    #[test]
+    fn a_cell_grid_has_no_gutter() {
+        let mut view = view(0..10_000);
+        for others in [&[][..], &[ViewHint::NoLineNumbers], &[ViewHint::Wrap]] {
+            view.hints = [others, &[ViewHint::CellGrid]].concat();
+            assert_eq!(gutter_cells(&view, 9_990, 24, 80), 0, "{others:?}");
+        }
     }
 
     #[test]

@@ -169,7 +169,7 @@ buffer resources: free one when done.
 - ~Buffer:set_file_path(path)~ :: Set the path (nil to detach it).
 - ~Buffer:name()~ :: The name given to the buffer, or nil. =iota.buffer.name= is what to call any buffer.
 - ~Buffer:set_name(name)~ :: Name a buffer whose content is not simply a file, like a program's output. Windows show the name in place of the path; what is read and written stays the path's. A name may hold any text and need not be unique. nil or an empty name takes it away.
-- ~Buffer:set_cell_grid(on)~ :: Whether the buffer's text is laid out in cells, like a terminal's screen, so that each character has to be drawn exactly at the column the ones before it add up to.
+- ~Buffer:set_cell_grid(on)~ :: Whether the buffer's text is laid out in cells, like a terminal's screen, so that each character is drawn exactly at the column the ones before it add up to, whatever font draws it. A window on such a buffer has no gutter: it shows neither line numbers nor signs, and its lines do not wrap, whatever the settings say.
 - ~Buffer:is_modified()~ :: Whether the text differs from what was last
   loaded or saved.
 - ~Buffer:is_lossy_load()~ :: Whether the file held bytes that were
@@ -828,7 +828,7 @@ indentation over the buffer's syntax methods and Node handles.
   name maps to: the exact name, else progressively dropping trailing
   =.segment=s; nil when nothing matches.
 - ~iota.syntax.style_for_group(group)~ :: The theme spec for a group
-  name, or nil: what ~View:set_overlay~ spans resolve through.
+  name, or nil: what ~View:set_overlay~ spans resolve through. A spec has any of ~fg~, ~bg~ and ~underline_color~ ("#rrggbb"), ~bold~, ~italic~, ~strikethrough~, ~dim~ and ~reverse~ (true), and ~underline~ (true, or "line", "curl", "dotted", "dashed" or "double"). ~reverse~ swaps text and background, the client's own colors included, and ~dim~ draws the text fainter.
 - ~iota.syntax.styles_for(captures)~ :: Theme specs for a list of
   capture names in bulk, omitting captures no group or theme covers.
 - ~iota.syntax.highlights_query(language)~ :: The bundled highlights
