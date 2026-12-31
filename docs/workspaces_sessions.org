@@ -129,7 +129,7 @@ Positions and history are shared by the whole process, so every session file car
 
 ** When a session is saved
 
-A session counts as changed when a file is opened, the window layout changes, a command or search is added to the history, or a position is recorded. Moving a cursor does not count. There is one such mark for the process, and writing any workspace's session clears it.
+A session counts as changed when a file is opened, the window layout changes, a command or search is added to the history, or a position is recorded. Moving a cursor does not count. There is one such mark for the process, and only writing the default workspace's session clears it.
 
 | Occasion               | What is saved                                                  |
 |------------------------+----------------------------------------------------------------|
