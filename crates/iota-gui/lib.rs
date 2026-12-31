@@ -41,7 +41,7 @@ use iota_client::gutter::{fill_of, has_line_numbers, view_label};
 use iota_client::layout::{Geometry, RowRef, is_cell_grid, unwrapped};
 use iota_client::{Client, ClientError, ViewState};
 use iota_protocol::{
-    ClientResponse, CursorShape, FromServer, KeyEvent, Modifiers, PanelAnchor, Rgb,
+    ClientResponse, CursorShape, FromServer, KeyEvent, Modifiers, PanelAnchor, PanelRow, Rgb,
     ServerNotification, ServerRequest, Style, StyleId, StyledSpan, ViewHint, ViewId,
 };
 use winit::application::ApplicationHandler;
@@ -377,8 +377,9 @@ struct App<'a> {
 }
 
 /// Shape `line` for `win` into the cache if its current span vector isn't
-/// already there. A free function over disjoint `App` fields so callers can hold
-/// the client and cache borrows side by side.
+/// already there, in the colors it has on `fill` ([`paint::fill_behind`]). A
+/// free function over disjoint `App` fields so callers can hold the client and
+/// cache borrows side by side.
 fn ensure_shaped(
     cache: &mut LineCache<Shaped>,
     gfx: &mut Gfx,
@@ -386,22 +387,38 @@ fn ensure_shaped(
     win: &paint::WinRect,
     line: u64,
     spans: &[StyledSpan],
+    fill: Option<StyleId>,
 ) {
-    if cache.get(win.view, win.wrap, line, spans).is_none() {
-        let shaped = shape_for(gfx, client, win, spans, |id| client.style(id));
-        cache.insert(win.view, win.wrap, line, spans.to_vec(), shaped);
+    if !cache.is_painted(win.view, win.wrap, line, spans, fill) {
+        let shaped = shape_for(gfx, client, win, spans, fill, |id| client.style(id));
+        cache.insert(win.view, win.wrap, line, (spans.to_vec(), fill), shaped);
     }
 }
 
+/// The style behind the text of `line`, if `spans` in it are colored by it.
+fn fill_behind(
+    client: &Client,
+    view: &ViewState,
+    line: u64,
+    spans: &[StyledSpan],
+) -> Option<StyleId> {
+    let hints = view.line_hints.get(&line)?;
+    paint::fill_behind(hints, spans, |id| client.style(id))
+}
+
 /// Shape `spans` the way `win` shows its lines: in one run that breaks where the
-/// window ends, or cluster by cluster when its text is a cell grid.
+/// window ends, or cluster by cluster when its text is a cell grid. Dim text
+/// takes its color from the style `fill` it stands on.
 fn shape_for(
     gfx: &mut Gfx,
     client: &Client,
     win: &paint::WinRect,
     spans: &[StyledSpan],
+    fill: Option<StyleId>,
     style_of: impl Fn(StyleId) -> Style,
 ) -> Shaped {
+    let fill = fill.map(|id| client.style(id));
+    let style_of = |id| paint::on_fill(style_of(id), fill.as_ref());
     if client.view(win.view).is_some_and(is_cell_grid) {
         return Shaped::Grid(paint::lay_grid(&mut gfx.grid_font(), spans, style_of));
     }
@@ -450,7 +467,7 @@ fn ensure_number(
             &(line + 1).to_string(),
             GUTTER_FG,
         );
-        cache.insert(win.view, win.wrap, line, Vec::new(), number);
+        cache.insert(win.view, win.wrap, line, (Vec::new(), None), number);
     }
 }
 
@@ -481,7 +498,9 @@ impl Shaper<'_> {
         if let Some(shaped) = composed {
             return shaped.row_of(byte);
         }
-        ensure_shaped(self.cache, self.gfx, self.client, win, line, spans);
+        let view = self.client.view(win.view);
+        let fill = view.and_then(|view| fill_behind(self.client, view, line, spans));
+        ensure_shaped(self.cache, self.gfx, self.client, win, line, spans, fill);
         let shaped = self.cache.get(win.view, win.wrap, line, spans);
         shaped.map_or(0, |buffer| paint::row_of_byte(buffer, byte) as u32)
     }
@@ -1180,7 +1199,9 @@ impl App<'_> {
                 &preedit.text,
                 preedit.cursor,
             );
-            let buffer = shape_for(gfx, self.client, &win, &spliced.spans, |id| {
+            let hints = view.line_hints.get(&cursor.line).map_or(&[][..], |h| h);
+            let fill = paint::fill_behind(hints, &spliced.spans, |id| spliced.style(id));
+            let buffer = shape_for(gfx, self.client, &win, &spliced.spans, fill, |id| {
                 spliced.style(id)
             });
             self.preedit_shaped = Some(PreeditShaped {
@@ -1230,7 +1251,8 @@ impl App<'_> {
         let left = left_of(&win, &self.hscroll);
         let line_h = gfx.metrics.line_h;
         let column_at = |at: RowRef, spans: &[StyledSpan], x| {
-            ensure_shaped(cache, gfx, client, &win, at.line, spans);
+            let fill = fill_behind(client, view, at.line, spans);
+            ensure_shaped(cache, gfx, client, &win, at.line, spans, fill);
             let text = view.line_text(at.line);
             cache
                 .get(win.view, win.wrap, at.line, spans)
@@ -1466,7 +1488,8 @@ impl App<'_> {
                 let mut lines: Vec<access::AccessLine> = Vec::new();
                 for LineBox { line, y, .. } in in_sight {
                     let spans = held.spans(line).unwrap_or_default();
-                    ensure_shaped(cache, gfx, client, win, line, spans);
+                    let fill = fill_behind(client, view, line, spans);
+                    ensure_shaped(cache, gfx, client, win, line, spans, fill);
                     let Some(buffer) = cache.get(win.view, win.wrap, line, spans) else {
                         continue;
                     };
@@ -1611,13 +1634,15 @@ impl App<'_> {
             };
             for at in win_visible {
                 let spans = lines.spans(at.line).unwrap_or_default();
-                ensure_shaped(cache, gfx, client, win, at.line, spans);
+                let style_of = |id| client.style(id);
+                let fill = paint::fill_behind(lines.hints(at.line), spans, style_of);
+                ensure_shaped(cache, gfx, client, win, at.line, spans, fill);
                 if win.gutter_w > 0.0 {
                     if has_line_numbers(lines.view) {
                         ensure_number(numbers, gfx, win, at.line);
                     }
                     if let Some(sign) = paint::sign_cell(lines.hints(at.line)) {
-                        ensure_shaped(signs, gfx, client, win, at.line, &[sign]);
+                        ensure_shaped(signs, gfx, client, win, at.line, &[sign], None);
                     }
                 }
             }
@@ -1800,12 +1825,14 @@ impl App<'_> {
             if let PanelAnchor::Text { line, .. } = panel.anchor
                 && let Some(spans) = view.lines.get(&line)
             {
-                ensure_shaped(cache, gfx, client, win, line, spans);
+                let fill = fill_behind(client, view, line, spans);
+                ensure_shaped(cache, gfx, client, win, line, spans, fill);
             }
             let (rows, left) = (&at_rest[wi], lefts[wi]);
             let anchor_at =
                 |line, col| anchor_cell(win, view, rows, cache, left, m.cell_w, (line, col));
-            let shape = |spans: &[StyledSpan]| {
+            let shape = |row: &PanelRow| {
+                let behind = paint::behind_row(&row.hints, |id| client.style(id));
                 paint::shape_line(
                     &mut gfx.font_system,
                     gfx.family.as_deref(),
@@ -1813,8 +1840,8 @@ impl App<'_> {
                     m.line_h,
                     gfx.tab_width,
                     None,
-                    spans,
-                    |id| client.style(id),
+                    &row.spans,
+                    |id| paint::on_fill(client.style(id), Some(&behind)),
                 )
             };
             let Some(panel) = paint::PaintedPanel::lay_out(panel, win, m, anchor_at, shape) else {
@@ -2002,18 +2029,12 @@ impl App<'_> {
                                         glyph,
                                         paint::glyph_color(glyph_color),
                                     )),
-                                    Shaped::Grid(_) => {
-                                        let span = StyledSpan {
-                                            text: glyph.to_owned(),
-                                            style: StyleId(0),
-                                        };
-                                        let colored = |_| Style {
-                                            fg: Some(glyph_color),
-                                            ..Style::default()
-                                        };
-                                        let mut font = gfx.grid_font();
-                                        Shaped::Grid(paint::lay_grid(&mut font, &[span], colored))
-                                    }
+                                    Shaped::Grid(_) => Shaped::Grid(paint::lay_covered(
+                                        &mut gfx.grid_font(),
+                                        glyph,
+                                        &style,
+                                        glyph_color,
+                                    )),
                                 };
                                 let left = origin_x + glyph_x;
                                 // A caret held inside the window can cover
@@ -2793,7 +2814,7 @@ mod tests {
     /// The gallery's panel as a frame paints it, its rows shaped by `shape`.
     fn painted(
         client: &Client,
-        shape: impl FnMut(&[StyledSpan]) -> glyphon::Buffer,
+        shape: impl FnMut(&PanelRow) -> glyphon::Buffer,
     ) -> paint::PaintedPanel {
         let win = gallery_win(client);
         let panel = client.panel(gallery::VIEW).unwrap();
@@ -2806,7 +2827,7 @@ mod tests {
     }
 
     /// A row nothing has been shaped for: every click on it is past its text.
-    fn unshaped(_: &[StyledSpan]) -> glyphon::Buffer {
+    fn unshaped(_: &PanelRow) -> glyphon::Buffer {
         glyphon::Buffer::new_empty(glyphon::Metrics::new(16.0, M.line_h))
     }
 
@@ -3880,7 +3901,7 @@ mod tests {
                 win.view,
                 win.wrap,
                 line,
-                spans.clone(),
+                (spans.clone(), None),
                 Shaped::Text(shaped),
             );
         }
@@ -3897,8 +3918,8 @@ mod tests {
         assert_eq!(at(11, 0), None, "it is below the window");
         let panel = client.panel(gallery::VIEW).unwrap();
         assert!(paint::panel_shows(panel, &win, m, at));
-        let spans = |spans: &[StyledSpan]| shape(None, spans);
-        let panel = paint::PaintedPanel::lay_out(panel, &win, m, at, spans).unwrap();
+        let row = |row: &PanelRow| shape(None, &row.spans);
+        let panel = paint::PaintedPanel::lay_out(panel, &win, m, at, row).unwrap();
         assert_eq!(panel.rect[1], 4.0 * m.line_h);
     }
 
@@ -4005,7 +4026,7 @@ mod tests {
         let mut slide = Slide::new();
         let mut cache = LineCache::new();
         for line in 1_000..2_000 {
-            cache.insert(gallery::VIEW, None, line, Vec::new(), ());
+            cache.insert(gallery::VIEW, None, line, (Vec::new(), None), ());
         }
         for turn in 1..=4 {
             slide.show(5, 40 + turn * 3);
@@ -4015,7 +4036,7 @@ mod tests {
             for (line, _) in slide.rows() {
                 let spans = slide.lines().spans(line).unwrap();
                 if cache.get(gallery::VIEW, None, line, spans).is_none() {
-                    cache.insert(gallery::VIEW, None, line, spans.to_vec(), ());
+                    cache.insert(gallery::VIEW, None, line, (spans.to_vec(), None), ());
                     shaped += 1;
                 }
             }
@@ -4228,10 +4249,17 @@ mod tests {
             return; // no fonts to shape with on this host
         }
         let (client, server) = gallery_client();
-        let panels = [painted(&client, |spans| {
-            paint::shape_line(&mut fonts, None, 16.0, M.line_h, 8, None, spans, |id| {
-                client.style(id)
-            })
+        let panels = [painted(&client, |row| {
+            paint::shape_line(
+                &mut fonts,
+                None,
+                16.0,
+                M.line_h,
+                8,
+                None,
+                &row.spans,
+                |id| client.style(id),
+            )
         })];
         // The second row is 漢字, two spaces and "Wide, selected".
         let (_, wide) = paint::x_of_byte(&panels[0].buffers[1], "漢字  ".len());

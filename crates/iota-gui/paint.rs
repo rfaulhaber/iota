@@ -4,10 +4,11 @@
 //! because they all read the same shaped line).
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use glyphon::cosmic_text::{LayoutGlyph, LayoutLine};
+use glyphon::cosmic_text::{LayoutGlyph, LayoutLine, fontdb};
 use iota_client::ViewState;
 use iota_client::gutter::{fill_of, gutter_cells, sign_of};
 use iota_client::layout::{RowRef, wraps};
@@ -25,14 +26,15 @@ use crate::metrics::CellMetrics;
 use crate::{PROMPT_BG, PROMPT_BORDER};
 
 /// Shaped-layout cache: one entry per (view, wrap width, absolute buffer line),
-/// keyed by the span vector that produced it. The width is in whole px, `None`
-/// where lines are not broken, and tells two windows of one view apart that
-/// break its lines at different places. Staleness is a key comparison at lookup
-/// time — measured adequate at GC-0 (warm-cache prep ~330 µs for a full screen,
-/// comparisons included) and simpler to keep correct than delta-driven
-/// eviction: presence never has to be trusted. Callers `clear` on anything
-/// that changes shaping globally (font size, scale, style-table redefinition)
-/// and `evict_distant` to bound growth over long scrolls.
+/// keyed by the span vector that produced it and the fill its colors depend on
+/// ([`fill_behind`]). The width is in whole px, `None` where lines are not
+/// broken, and tells two windows of one view apart that break its lines at
+/// different places. Staleness is a key comparison at lookup time — measured
+/// adequate at GC-0 (warm-cache prep ~330 µs for a full screen, comparisons
+/// included) and simpler to keep correct than delta-driven eviction: presence
+/// never has to be trusted. Callers `clear` on anything that changes shaping
+/// globally (font size, scale, style-table redefinition) and `evict_distant` to
+/// bound growth over long scrolls.
 ///
 /// Generic over the cached value so invalidation is unit-testable without a
 /// font system (`T = ()` in tests, a line in its [`Shaped`] form in production).
@@ -42,6 +44,7 @@ pub(crate) struct LineCache<T> {
 
 struct Entry<T> {
     key: Vec<StyledSpan>,
+    fill: Option<StyleId>,
     value: T,
 }
 
@@ -69,16 +72,30 @@ impl<T> LineCache<T> {
             .map(|entry| &entry.value)
     }
 
+    /// Whether the entry [`get`](Self::get) answers with has its colors from
+    /// `fill` too. They move nothing, so a reader of the layout need not ask.
+    pub fn is_painted(
+        &self,
+        view: ViewId,
+        wrap: Option<u32>,
+        line: u64,
+        spans: &[StyledSpan],
+        fill: Option<StyleId>,
+    ) -> bool {
+        let entry = self.entries.get(&(view, wrap, line));
+        entry.is_some_and(|entry| entry.fill == fill && entry.key.as_slice() == spans)
+    }
+
     pub fn insert(
         &mut self,
         view: ViewId,
         wrap: Option<u32>,
         line: u64,
-        key: Vec<StyledSpan>,
+        (key, fill): (Vec<StyledSpan>, Option<StyleId>),
         value: T,
     ) {
         self.entries
-            .insert((view, wrap, line), Entry { key, value });
+            .insert((view, wrap, line), Entry { key, fill, value });
     }
 
     pub fn clear(&mut self) {
@@ -156,20 +173,52 @@ pub(crate) fn default_color(fill: Option<&ProtoStyle>) -> Rgb {
     }
 }
 
+/// Whether text in `style` is dim and fades toward the fill of its row, having
+/// no background of its own to fade toward.
+fn fades(style: &ProtoStyle) -> bool {
+    style.dim() && style.bg.is_none() && !style.reverse()
+}
+
+/// `style` as text has it in a row filled in the style `fill`: dim text gets the
+/// colors it is mixed from. Other text without a color keeps [`default_color`],
+/// which is given to a line when it is drawn.
+pub(crate) fn on_fill(style: ProtoStyle, fill: Option<&ProtoStyle>) -> ProtoStyle {
+    if !fades(&style) {
+        return style;
+    }
+    ProtoStyle {
+        fg: style.fg.or_else(|| Some(default_color(fill))),
+        bg: fill.and_then(|fill| resolve(fill).0),
+        ..style
+    }
+}
+
+/// The style in `hints` that a line of `spans` is filled in, if its shaped colors
+/// depend on it ([`on_fill`]).
+pub(crate) fn fill_behind(
+    hints: &[LineHint],
+    spans: &[StyledSpan],
+    style_of: impl Fn(StyleId) -> ProtoStyle,
+) -> Option<StyleId> {
+    fill_of(hints).filter(|_| spans.iter().any(|span| fades(&style_of(span.style))))
+}
+
 /// The color of text in `style` in a row filled in the style `fill`.
 fn text_color(style: &ProtoStyle, fill: Option<&ProtoStyle>) -> Rgb {
-    own_color(style).unwrap_or_else(|| default_color(fill))
+    own_color(&on_fill(*style, fill)).unwrap_or_else(|| default_color(fill))
 }
 
 /// The colors of a caret over text in `style`, in a row filled in the style
 /// `fill`: the caret's own, and that of the glyph a block one covers. They are
-/// the window's swapped, and over swapped colors those before the swap.
+/// the window's swapped, and over swapped colors those before the swap. The
+/// glyph of dim text fades toward the caret, which is what it stands on.
 pub(crate) fn caret_colors(style: &ProtoStyle, fill: Option<&ProtoStyle>) -> (Rgb, Rgb) {
-    let on_swapped = style.bg.is_none() && fill.is_some_and(ProtoStyle::reverse);
-    let under = if style.reverse() || on_swapped {
+    let swapped_fill = fill.filter(|fill| style.bg.is_none() && fill.reverse());
+    let swapped = Some(style).filter(|style| style.reverse()).or(swapped_fill);
+    let under = if let Some(swapped) = swapped {
         ProtoStyle {
             attrs: style.attrs & !ProtoStyle::REVERSE,
-            ..*style
+            ..*swapped
         }
     } else {
         ProtoStyle {
@@ -319,7 +368,7 @@ impl Shaped {
             }
             let in_sight = x + end as f32 * line.cell_w > bounds.left as f32;
             if let Some(glyph) = glyph.as_ref().filter(|_| in_sight) {
-                let Cluster { buffer, dx, dy } = &*glyph.cluster;
+                let Cluster { buffer, dx, dy, .. } = &*glyph.cluster;
                 let color = glyph.color.unwrap_or(color);
                 areas.push(area(buffer, left + dx, y + dy, color));
             }
@@ -414,6 +463,8 @@ pub(crate) struct Cluster {
     /// row is centered by the metrics of the font it is shaped in, and this may
     /// be another.
     dy: f32,
+    /// The cache's clock when it was last laid out.
+    used: Cell<u64>,
 }
 
 /// The clusters of the grids on screen, by their text and whether it is bold
@@ -423,17 +474,28 @@ pub(crate) struct ClusterCache {
     faces: [HashMap<Box<str>, Rc<Cluster>>; 4],
     /// The baseline of the grid's own font, once something was shaped.
     baseline: Option<f32>,
+    /// The font that had the last character looked for, where the next one often
+    /// is too.
+    face: Option<fontdb::ID>,
+    /// Ticks for every use.
+    clock: u64,
 }
 
 impl ClusterCache {
-    /// How many clusters are kept that no line uses. A terminal shows few
-    /// different ones.
-    const CAP: usize = 4096;
+    /// How many clusters stay when some are dropped: as many as two screens of
+    /// 200 by 50 cells have that are different in every one, so that going back
+    /// and forth between them shapes nothing.
+    const KEPT: usize = 20_000;
+    /// How many it takes for that. Looking for those to drop goes through them
+    /// all, which half a screen of others pays for.
+    const CAP: usize = Self::KEPT + 5_000;
 
     pub fn new() -> Self {
         ClusterCache {
             faces: Default::default(),
             baseline: None,
+            face: None,
+            clock: 0,
         }
     }
 
@@ -445,11 +507,46 @@ impl ClusterCache {
         self.faces.iter().map(HashMap::len).sum()
     }
 
-    /// Drop the clusters no line uses, once there are too many to keep.
+    fn tick(&mut self) -> u64 {
+        self.clock += 1;
+        self.clock
+    }
+
+    fn get(&mut self, face: usize, text: &str) -> Option<Rc<Cluster>> {
+        let now = self.tick();
+        let cluster = self.faces[face].get(text)?;
+        cluster.used.set(now);
+        Some(Rc::clone(cluster))
+    }
+
+    fn insert(&mut self, face: usize, text: &str, cluster: Cluster) -> Rc<Cluster> {
+        cluster.used.set(self.tick());
+        let cluster = Rc::new(cluster);
+        self.faces[face].insert(text.into(), Rc::clone(&cluster));
+        cluster
+    }
+
+    /// Once there are too many clusters to keep, drop those unused for the
+    /// longest, but none that a line holds.
     pub fn trim(&mut self) {
-        if self.len() > Self::CAP {
+        let len = self.len();
+        if len <= Self::CAP {
+            return;
+        }
+        let mut unheld = Vec::new();
+        for cluster in self.faces.iter().flat_map(HashMap::values) {
+            if Rc::strong_count(cluster) > 1 {
+                self.clock += 1;
+                cluster.used.set(self.clock);
+            } else {
+                unheld.push(cluster.used.get());
+            }
+        }
+        unheld.sort_unstable();
+        unheld.truncate(len - Self::KEPT);
+        if let Some(&last) = unheld.last() {
             for face in &mut self.faces {
-                face.retain(|_, cluster| Rc::strong_count(cluster) > 1);
+                face.retain(|_, cluster| cluster.used.get() > last);
             }
         }
     }
@@ -469,8 +566,8 @@ impl GridFont<'_> {
     /// `text` shaped alone, by the cache if it was before.
     fn cluster(&mut self, text: &str, bold: bool, italic: bool) -> Rc<Cluster> {
         let face = usize::from(bold) * 2 + usize::from(italic);
-        if let Some(cluster) = self.clusters.faces[face].get(text) {
-            return Rc::clone(cluster);
+        if let Some(cluster) = self.clusters.get(face, text) {
+            return cluster;
         }
         let baseline = match self.clusters.baseline {
             Some(baseline) => baseline,
@@ -482,13 +579,13 @@ impl GridFont<'_> {
         let buffer = self.shape(text, bold, italic);
         let glyphs = rows(&buffer).first().map_or(&[][..], |row| &row.glyphs);
         let start = glyphs.iter().map(|g| g.x).reduce(f32::min).unwrap_or(0.0);
-        let cluster = Rc::new(Cluster {
+        let cluster = Cluster {
             dx: -start,
             dy: baseline - self::baseline(&buffer),
             buffer,
-        });
-        self.clusters.faces[face].insert(text.into(), Rc::clone(&cluster));
-        cluster
+            used: Cell::default(),
+        };
+        self.clusters.insert(face, text, cluster)
     }
 
     fn shape(&mut self, text: &str, bold: bool, italic: bool) -> glyphon::Buffer {
@@ -503,10 +600,46 @@ impl GridFont<'_> {
         if italic {
             attrs = attrs.style(glyphon::Style::Italic);
         }
-        buffer.set_text(&one_row(text), &attrs, glyphon::Shaping::Advanced, None);
+        // Looking for a glyph that is not there means shaping with every font
+        // there is, close to a ms for each cluster, and leads to the same box.
+        let shaping = if self.has_glyph(text, attrs.weight) {
+            glyphon::Shaping::Advanced
+        } else {
+            glyphon::Shaping::Basic
+        };
+        buffer.set_text(&one_row(text), &attrs, shaping, None);
         buffer.shape_until_scroll(self.font_system, false);
         buffer
     }
+
+    /// Whether some font may have a glyph for a character of `text`.
+    fn has_glyph(&mut self, text: &str, weight: glyphon::Weight) -> bool {
+        let mut faces = Vec::from_iter(self.clusters.face);
+        faces.extend(self.font_system.db().faces().map(|face| face.id));
+        text.chars().any(|c| {
+            let font = faces.iter().copied().find(|&id| {
+                let font = self.font_system.get_font(id, weight);
+                font.is_some_and(|font| font.as_swash().charmap().map(c) != 0)
+            });
+            self.clusters.face = font.or(self.clusters.face);
+            font.is_some() || can_be_replaced(c)
+        })
+    }
+}
+
+/// Whether the shaper has other ways than a glyph to write `c`: it leaves out
+/// what is not to be seen, and writes a blank, U+2011 and what has a canonical
+/// decomposition with other characters. These are the blocks those are in, which
+/// hold others too.
+fn can_be_replaced(c: char) -> bool {
+    matches!(
+        c,
+        '\0'..='\u{30ff}'
+            | '\u{ac00}'..='\u{d7a3}'
+            | '\u{f900}'..='\u{1d1ff}'
+            | '\u{2f800}'..='\u{2fa1f}'
+            | '\u{e0000}'..='\u{e0fff}'
+    )
 }
 
 /// How far below its top a line's glyphs stand, in the whole px they are drawn
@@ -555,6 +688,26 @@ pub(crate) fn lay_grid(
         }));
     }
     line
+}
+
+/// The cluster `text` that a block caret covers, laid out once more to be drawn
+/// on it in `color`, in the face of the `style` it has.
+pub(crate) fn lay_covered(
+    font: &mut GridFont,
+    text: &str,
+    style: &ProtoStyle,
+    color: Rgb,
+) -> GridLine {
+    let span = StyledSpan {
+        text: text.to_owned(),
+        style: StyleId(0),
+    };
+    lay_grid(font, &[span], |_| ProtoStyle {
+        fg: Some(color),
+        bold: style.bold,
+        italic: style.italic,
+        ..ProtoStyle::default()
+    })
 }
 
 // ── IME composition splice (GC-3) ───────────────────────────────────────
@@ -835,7 +988,8 @@ pub(crate) fn advance_at_byte<'a>(line: impl Into<Laid<'a>>, byte: usize) -> Opt
         Laid::Text(buffer) => glyph_at_byte(buffer, byte).map(|glyph| glyph.w),
         Laid::Grid(line) => {
             let k = line.cluster_at(byte)?;
-            Some(f32::from(line.widths[k]) * line.cell_w)
+            // A caret on a cluster of no cells has to show.
+            Some(f32::from(line.widths[k].max(1)) * line.cell_w)
         }
     }
 }
@@ -854,7 +1008,10 @@ pub(crate) fn cluster_under_caret<'a>(
         Laid::Text(buffer) => buffer,
         // A line on one row has no caret held at the window's edge.
         Laid::Grid(line) => {
+            // On a cluster of no cells it covers the one that comes after.
             let k = line.cluster_at(byte)?;
+            let widths = line.widths.iter().skip(k);
+            let k = k + widths.take_while(|&&width| width == 0).count();
             let bytes = line.bytes(k);
             return Some((bytes.start, bytes.end, line.x(k)));
         }
@@ -1330,12 +1487,11 @@ impl PaintedPanel {
         win: &WinRect,
         m: CellMetrics,
         anchor_at: impl FnOnce(u64, u64) -> Option<(usize, f32)>,
-        shape: impl FnMut(&[StyledSpan]) -> glyphon::Buffer,
+        shape: impl FnMut(&PanelRow) -> glyphon::Buffer,
     ) -> Option<Self> {
         let spot = panel_spot(panel.anchor, win, m, anchor_at)?;
         let mut rows = panel.rows.clone();
-        let spans = rows.iter().map(|row| row.spans.as_slice());
-        let mut buffers: Vec<glyphon::Buffer> = spans.map(shape).collect();
+        let mut buffers: Vec<glyphon::Buffer> = rows.iter().map(shape).collect();
         let width = buffers.iter().map(line_width).fold(0.0, f32::max);
         let mut rect = panel_rect(win, m, spot, width, rows.len())?;
         if spot == PanelSpot::Echo {
@@ -1494,6 +1650,19 @@ fn bordered([x, y, w, h]: [f32; 4], win: &WinRect) -> [f32; 4] {
     [left, top, right - left, bottom - top]
 }
 
+/// What the text of a panel row with these `hints` stands on: its fill, or the
+/// panel's own background where that leaves it as it is.
+pub(crate) fn behind_row(
+    hints: &[LineHint],
+    style_of: impl Fn(StyleId) -> ProtoStyle,
+) -> ProtoStyle {
+    let fill = fill_of(hints).map_or_else(ProtoStyle::default, style_of);
+    ProtoStyle {
+        bg: fill.bg.or((!fill.reverse()).then_some(PROMPT_BG)),
+        ..fill
+    }
+}
+
 /// Everything of a panel but its glyphs, back to front: its `frame`, the box
 /// `rect` in it, then each row's fill, span backgrounds and decorations.
 /// `extents` are the spans' px extents from the box's left edge. In a row
@@ -1514,8 +1683,8 @@ pub(crate) fn panel_quads(
     for (r, (row, extents)) in panel.rows.iter().zip(extents).enumerate() {
         let row_y = y + r as f32 * line_h;
         let spans = &row.spans;
-        let fill_style = fill_of(&row.hints).map(&style_of);
-        let fill = fill_style.as_ref().and_then(|style| resolve(style).0);
+        let behind = behind_row(&row.hints, &style_of);
+        let fill = fill_of(&row.hints).and_then(|id| resolve(&style_of(id)).0);
         if let Some(fill) = fill {
             quads.push(solid(x, row_y, w, line_h, fill));
         }
@@ -1534,14 +1703,7 @@ pub(crate) fn panel_quads(
                 }
             }
             let extent = (x + x0, x + x1.min(w));
-            decoration_quads(
-                &style,
-                fill_style.as_ref(),
-                extent,
-                row_y,
-                line_h,
-                &mut quads,
-            );
+            decoration_quads(&style, Some(&behind), extent, row_y, line_h, &mut quads);
         }
     }
     quads
@@ -1812,7 +1974,7 @@ mod tests {
     #[test]
     fn cache_hits_only_on_an_identical_span_vector() {
         let mut cache: LineCache<u32> = LineCache::new();
-        cache.insert(V1, None, 5, vec![span("hello", 0)], 42);
+        cache.insert(V1, None, 5, (vec![span("hello", 0)], None), 42);
         assert_eq!(cache.get(V1, None, 5, &[span("hello", 0)]), Some(&42));
         // Same text, different style id: a highlight change must reshape.
         assert_eq!(cache.get(V1, None, 5, &[span("hello", 1)]), None);
@@ -1828,10 +1990,25 @@ mod tests {
     #[test]
     fn cache_keys_views_independently() {
         let mut cache: LineCache<u32> = LineCache::new();
-        cache.insert(V1, None, 0, vec![span("one", 0)], 1);
-        cache.insert(V2, None, 0, vec![span("two", 0)], 2);
+        cache.insert(V1, None, 0, (vec![span("one", 0)], None), 1);
+        cache.insert(V2, None, 0, (vec![span("two", 0)], None), 2);
         assert_eq!(cache.get(V1, None, 0, &[span("one", 0)]), Some(&1));
         assert_eq!(cache.get(V2, None, 0, &[span("two", 0)]), Some(&2));
+    }
+
+    /// The fill under a line can change and none of its spans.
+    #[test]
+    fn a_line_on_another_fill_is_painted_anew_and_lies_as_before() {
+        let mut cache: LineCache<u32> = LineCache::new();
+        let line = [span("x", 0)];
+        let fill = Some(StyleId(1));
+        cache.insert(V1, None, 0, (line.to_vec(), fill), 7);
+        assert!(cache.is_painted(V1, None, 0, &line, fill));
+        assert!(!cache.is_painted(V1, None, 0, &line, None));
+        assert!(!cache.is_painted(V1, None, 0, &line, Some(StyleId(2))));
+        assert!(!cache.is_painted(V1, None, 0, &[span("y", 0)], fill));
+        assert!(!cache.is_painted(V2, None, 0, &line, fill));
+        assert_eq!(cache.get(V1, None, 0, &line), Some(&7));
     }
 
     /// Two windows of one view can be of different widths.
@@ -1840,7 +2017,7 @@ mod tests {
         let mut cache: LineCache<u32> = LineCache::new();
         let line = [span("x", 0)];
         for wrap in [None, Some(300), Some(400)] {
-            cache.insert(V1, wrap, 0, line.to_vec(), wrap.unwrap_or(0));
+            cache.insert(V1, wrap, 0, (line.to_vec(), None), wrap.unwrap_or(0));
         }
         assert_eq!(cache.get(V1, None, 0, &line), Some(&0));
         assert_eq!(cache.get(V1, Some(300), 0, &line), Some(&300));
@@ -1848,7 +2025,7 @@ mod tests {
         assert_eq!(cache.get(V1, Some(401), 0, &line), None);
         // Those of a width the window no longer has go first.
         for line in 1..600 {
-            cache.insert(V1, Some(300), line, Vec::new(), 0);
+            cache.insert(V1, Some(300), line, (Vec::new(), None), 0);
         }
         cache.evict_distant(&[(V1, Some(400), 0)], 12);
         assert_eq!(cache.get(V1, Some(300), 0, &line), None);
@@ -1858,7 +2035,7 @@ mod tests {
     #[test]
     fn cache_survives_scroll_and_clear_empties_it() {
         let mut cache: LineCache<u32> = LineCache::new();
-        cache.insert(V1, None, 100, vec![span("x", 0)], 1);
+        cache.insert(V1, None, 100, (vec![span("x", 0)], None), 1);
         // A scroll changes which lines are *read*, never entry validity.
         assert_eq!(cache.get(V1, None, 100, &[span("x", 0)]), Some(&1));
         cache.clear();
@@ -1869,7 +2046,7 @@ mod tests {
     fn eviction_keeps_the_viewport_neighborhood() {
         let mut cache: LineCache<u32> = LineCache::new();
         for line in 0..2000 {
-            cache.insert(V1, None, line, vec![span("x", 0)], 0);
+            cache.insert(V1, None, line, (vec![span("x", 0)], None), 0);
         }
         // 40 visible rows: the cap ((rows*8).max(256)) is exceeded, so only
         // the neighborhood [top - 3*rows, top + 4*rows) survives.
@@ -1884,8 +2061,8 @@ mod tests {
     fn eviction_drops_views_no_anchor_names() {
         let mut cache: LineCache<u32> = LineCache::new();
         for line in 0..600 {
-            cache.insert(V1, None, line, vec![span("x", 0)], 0);
-            cache.insert(V2, None, line, vec![span("x", 0)], 0);
+            cache.insert(V1, None, line, (vec![span("x", 0)], None), 0);
+            cache.insert(V2, None, line, (vec![span("x", 0)], None), 0);
         }
         // Only V1 is still on screen: V2's entries (its window closed) age
         // out entirely once the cap trips.
@@ -1898,7 +2075,7 @@ mod tests {
     fn eviction_below_cap_is_a_no_op() {
         let mut cache: LineCache<u32> = LineCache::new();
         for line in 0..100 {
-            cache.insert(V1, None, line, vec![span("x", 0)], 0);
+            cache.insert(V1, None, line, (vec![span("x", 0)], None), 0);
         }
         cache.evict_distant(&[(V1, None, 5000)], 10);
         assert_eq!(cache.get(V1, None, 0, &[span("x", 0)]), Some(&0));
@@ -2850,7 +3027,7 @@ mod tests {
         let (mut panel, win) = gallery_panel();
         panel.anchor = PanelAnchor::EchoArea;
         let unshaped =
-            |_: &[StyledSpan]| glyphon::Buffer::new_empty(glyphon::Metrics::new(16.0, M.line_h));
+            |_: &PanelRow| glyphon::Buffer::new_empty(glyphon::Metrics::new(16.0, M.line_h));
         let painted = PaintedPanel::lay_out(&panel, &win, M, |_, _| None, unshaped).unwrap();
         assert_eq!(painted.text_x, 5.0);
         assert_eq!(painted.rect, [0.0, 140.0, 25.0, 80.0]);
@@ -2860,7 +3037,7 @@ mod tests {
     fn a_panels_border_ends_where_its_window_does() {
         let (mut panel, win) = gallery_panel();
         let unshaped =
-            |_: &[StyledSpan]| glyphon::Buffer::new_empty(glyphon::Metrics::new(16.0, M.line_h));
+            |_: &PanelRow| glyphon::Buffer::new_empty(glyphon::Metrics::new(16.0, M.line_h));
         let at = |x| move |line, _| Some((line as usize, x));
         let inside = PaintedPanel::lay_out(&panel, &win, M, at(250.0), unshaped).unwrap();
         let [x, y, w, h] = inside.rect;
@@ -3186,6 +3363,123 @@ mod tests {
     }
 
     #[test]
+    fn dim_text_fades_toward_the_fill_it_stands_on() {
+        let rgb = |r, g, b| Rgb { r, g, b };
+        let (red, yellow) = (rgb(255, 0, 0), rgb(255, 255, 0));
+        let filled = |attrs| ProtoStyle {
+            fg: Some(red),
+            bg: Some(yellow),
+            attrs,
+            ..ProtoStyle::default()
+        };
+        let (plain, reversed) = (filled(0), filled(ProtoStyle::REVERSE));
+        let dim = attrs(ProtoStyle::DIM);
+        // Yellow on red, halfway to the red; the window's text, to the yellow.
+        assert_eq!(text_color(&dim, Some(&reversed)), rgb(255, 127, 0));
+        assert_eq!(text_color(&dim, Some(&plain)), rgb(0xEB, 0xEE, 0x74));
+        // So does a color of its own.
+        let blue = ProtoStyle {
+            fg: Some(rgb(0, 0, 200)),
+            ..dim
+        };
+        assert_eq!(text_color(&blue, Some(&reversed)), rgb(127, 0, 100));
+        assert_eq!(text_color(&blue, Some(&plain)), rgb(127, 127, 100));
+        // A fill that is only a color of text leaves the window's background.
+        let colored = ProtoStyle { bg: None, ..plain };
+        assert_eq!(text_color(&dim, Some(&colored)), resolve(&dim).1);
+        // On a background of its own nothing of the fill is behind it.
+        for own in [
+            ProtoStyle {
+                bg: Some(rgb(0, 100, 0)),
+                ..dim
+            },
+            attrs(ProtoStyle::DIM | ProtoStyle::REVERSE),
+        ] {
+            assert_eq!(text_color(&own, Some(&reversed)), resolve(&own).1);
+        }
+    }
+
+    #[test]
+    fn dim_text_in_a_panel_fades_toward_the_panel() {
+        let style_of = |id: StyleId| match id.0 {
+            1 => ProtoStyle {
+                strikethrough: true,
+                ..attrs(ProtoStyle::DIM)
+            },
+            2 => ProtoStyle {
+                fg: Some(BG),
+                ..ProtoStyle::default()
+            },
+            _ => ProtoStyle {
+                bg: Some(BG),
+                ..ProtoStyle::default()
+            },
+        };
+        let half = |a: Rgb, b: Rgb| Rgb {
+            r: a.r.midpoint(b.r),
+            g: a.g.midpoint(b.g),
+            b: a.b.midpoint(b.b),
+        };
+        for (hints, behind) in [
+            (vec![], PROMPT_BG),
+            (vec![LineHint::Fill(StyleId(2))], PROMPT_BG),
+            (vec![LineHint::Fill(StyleId(3))], BG),
+        ] {
+            let rows = vec![row(vec![span("ab", 1)], hints)];
+            let panel = painted(V1, [100.0, 40.0, 200.0, 20.0], 20.0, rows);
+            let quads = panel_quads(&panel, &[vec![(0.0, 20.0)]], style_of);
+            let expected = solid(0.0, 0.0, 0.0, 0.0, half(FG, behind)).color;
+            assert_eq!(quads.last().unwrap().color, expected);
+        }
+    }
+
+    /// Each client-side form of a line has the mixed color in it, while text that
+    /// is not dim is left to take its row's when it is drawn.
+    #[test]
+    fn a_line_is_laid_out_in_the_colors_it_has_on_its_fill() {
+        let Some(mut grid) = Grid::new() else { return };
+        let red = Rgb { r: 255, g: 0, b: 0 };
+        let fill = ProtoStyle {
+            fg: Some(red),
+            bg: Some(FG),
+            ..attrs(ProtoStyle::REVERSE)
+        };
+        let style_of = |id: StyleId| on_fill(attrs(id.0), Some(&fill));
+        let dim = glyph_color(text_color(&attrs(ProtoStyle::DIM), Some(&fill)));
+        let spans = [span("a", 0), span("b", ProtoStyle::DIM)];
+
+        let line = shape_line(&mut grid.fonts, None, 14.0, 20.0, 8, None, &spans, style_of);
+        let glyphs = &rows(&line)[0].glyphs;
+        assert_eq!(glyphs[0].color_opt, None);
+        assert_eq!(glyphs[1].color_opt, Some(dim));
+
+        let line = grid.lay(&spans, style_of);
+        let colors: Vec<_> = drawn(&line, EVERYWHERE).iter().map(|area| area.2).collect();
+        assert_eq!(colors, [glyph_color(FG), dim]);
+    }
+
+    #[test]
+    fn a_fill_is_behind_a_line_only_where_dim_text_shows_it() {
+        let style_of = |id: StyleId| match id.0 {
+            3 => ProtoStyle {
+                bg: Some(FG),
+                ..attrs(ProtoStyle::DIM)
+            },
+            id => attrs(id),
+        };
+        let (dim, reversed) = (ProtoStyle::DIM, ProtoStyle::REVERSE);
+        let hints = [LineHint::Fill(StyleId(7))];
+        let behind = |hints: &[LineHint], ids: &[u32]| {
+            let spans: Vec<_> = ids.iter().map(|&id| span("x", id)).collect();
+            fill_behind(hints, &spans, style_of)
+        };
+        assert_eq!(behind(&hints, &[0, dim]), Some(StyleId(7)));
+        assert_eq!(behind(&[], &[dim]), None);
+        // Reversed or on its own background, text has nothing of the fill.
+        assert_eq!(behind(&hints, &[0, reversed, 3]), None);
+    }
+
+    #[test]
     fn a_reversed_style_is_a_background_wherever_one_is_painted() {
         let style_of = |id: StyleId| attrs(if id.0 == 1 { ProtoStyle::REVERSE } else { 0 });
         let color = solid(0.0, 0.0, 0.0, 0.0, FG).color;
@@ -3253,6 +3547,20 @@ mod tests {
         assert_eq!(caret_colors(&reverse, None), (BG, FG));
         assert_eq!(caret_colors(&attrs(0), Some(&reverse)), (BG, FG));
         assert_eq!(caret_colors(&dim, Some(&reverse)), (BG, half));
+        let (dark, light) = (
+            Rgb { r: 9, g: 9, b: 9 },
+            Rgb {
+                r: 200,
+                g: 200,
+                b: 0,
+            },
+        );
+        let fill = ProtoStyle {
+            fg: Some(dark),
+            bg: Some(light),
+            ..reverse
+        };
+        assert_eq!(caret_colors(&attrs(0), Some(&fill)), (light, dark));
         let red = Rgb { r: 9, g: 0, b: 0 };
         let marked = ProtoStyle {
             bg: Some(red),
@@ -3294,15 +3602,18 @@ mod tests {
             spans: &[StyledSpan],
             style_of: impl Fn(StyleId) -> ProtoStyle,
         ) -> Shaped {
-            let mut font = GridFont {
+            Shaped::Grid(lay_grid(&mut self.font(), spans, style_of))
+        }
+
+        fn font(&mut self) -> GridFont<'_> {
+            GridFont {
                 font_system: &mut self.fonts,
                 clusters: &mut self.clusters,
                 family: None,
                 font_size: 14.0,
                 m: self.m,
                 tab_width: 8,
-            };
-            Shaped::Grid(lay_grid(&mut font, spans, style_of))
+            }
         }
 
         fn plain(&mut self, text: &str) -> Shaped {
@@ -3447,6 +3758,37 @@ mod tests {
     }
 
     #[test]
+    fn a_caret_in_a_grid_takes_at_least_a_cell() {
+        let Some(mut grid) = Grid::new() else { return };
+        let cell = grid.m.cell_w;
+        // A mark with nothing to stand on is a cluster of no cells.
+        let line = grid.plain("\u{301}a漢");
+        assert_eq!(advance_at_byte(&line, 0), Some(cell));
+        assert_eq!(advance_at_byte(&line, 2), Some(cell));
+        assert_eq!(advance_at_byte(&line, 3), Some(2.0 * cell));
+        // The letter is in the cell the caret takes, and is repainted on it.
+        assert_eq!(cluster_under_caret(&line, 0, 0.0), Some((2, 3, 0.0)));
+        assert_eq!(cluster_under_caret(&line, 2, 0.0), Some((2, 3, 0.0)));
+    }
+
+    #[test]
+    fn a_covered_cluster_keeps_its_face() {
+        let Some(mut grid) = Grid::new() else { return };
+        let style = ProtoStyle {
+            bold: true,
+            italic: true,
+            ..attrs(ProtoStyle::DIM)
+        };
+        let line = grid.lay(&[span("a", 0)], |_| style);
+        let Shaped::Grid(line) = &line else { panic!() };
+        let covered = lay_covered(&mut grid.font(), "a", &style, BG);
+        let glyph = |line: &GridLine| Rc::clone(&line.glyphs[0].as_ref().unwrap().cluster);
+        assert!(Rc::ptr_eq(&glyph(line), &glyph(&covered)));
+        let color = covered.glyphs[0].as_ref().unwrap().color;
+        assert_eq!(color, Some(glyph_color(BG)));
+    }
+
+    #[test]
     fn a_cluster_is_shaped_once_for_every_cell_and_color() {
         let Some(mut grid) = Grid::new() else { return };
         let first = grid.lay(&[span("aab", 0), span("a", 1)], |id| ProtoStyle {
@@ -3459,20 +3801,79 @@ mod tests {
             ..ProtoStyle::default()
         });
         assert_eq!(grid.clusters.len(), 3);
-
-        // What lines still use stays, however full the cache is.
-        let letters = ('\u{4e00}'..).take(ClusterCache::CAP);
-        for c in letters {
-            grid.plain(&c.to_string());
-        }
-        assert!(grid.clusters.len() > ClusterCache::CAP);
-        grid.clusters.trim();
-        assert_eq!(grid.clusters.len(), 3);
         drop((first, bold));
         grid.clusters.trim();
         assert_eq!(grid.clusters.len(), 3, "not while it is small");
         grid.clusters.clear();
         assert_eq!(grid.clusters.len(), 0);
+    }
+
+    /// Lay out a screen of 200 by 50 cells that are all different, the one for
+    /// `page`, and hold it.
+    fn screen(clusters: &mut ClusterCache, page: usize) -> Vec<Rc<Cluster>> {
+        let empty = || Cluster {
+            buffer: glyphon::Buffer::new_empty(glyphon::Metrics::new(14.0, 20.0)),
+            dx: 0.0,
+            dy: 0.0,
+            used: Cell::default(),
+        };
+        let mut lay = |cell: usize| {
+            let text = format!("{page} {cell}");
+            let kept = clusters.get(0, &text);
+            kept.unwrap_or_else(|| clusters.insert(0, &text, empty()))
+        };
+        (0..10_000).map(&mut lay).collect()
+    }
+
+    #[test]
+    fn two_screens_stay_and_the_longest_unused_goes() {
+        let mut clusters = ClusterCache::new();
+        let kept = |clusters: &ClusterCache| {
+            [0, 1, 2, 3].map(|page| {
+                let page = page.to_string();
+                let texts = clusters.faces[0].keys();
+                texts.filter(|text| text.starts_with(&page)).count()
+            })
+        };
+        for page in [0, 1, 0, 1, 0] {
+            drop(screen(&mut clusters, page));
+            clusters.trim();
+        }
+        assert_eq!(kept(&clusters), [10_000, 10_000, 0, 0]);
+        // The second screen is the one that was laid out longer ago.
+        let third = screen(&mut clusters, 2);
+        clusters.trim();
+        assert_eq!(kept(&clusters), [10_000, 0, 10_000, 0]);
+        // What is still on screen stays, though the first was used after it.
+        drop(screen(&mut clusters, 0));
+        drop(screen(&mut clusters, 3));
+        clusters.trim();
+        assert_eq!(kept(&clusters), [0, 0, 10_000, 10_000]);
+        drop(third);
+    }
+
+    /// Skipping the search for a glyph changes nothing that is drawn, whether the
+    /// fonts of the host have these characters or not.
+    #[test]
+    fn a_character_no_font_has_is_drawn_as_the_same_box() {
+        let Some(mut grid) = Grid::new() else { return };
+        let mut font = grid.font();
+        assert!(font.has_glyph("\u{10fffd}a", glyphon::Weight::NORMAL));
+        // Private use, not assigned, rare; and one that decomposes, one that is a
+        // blank, and two that are not to be seen.
+        for c in "\u{10fffd}\u{e123}\u{2ffff}\u{2ceb0}\u{2fa1d}\u{2003}\u{fff0}\u{e01ff}".chars() {
+            let c = c.to_string();
+            let glyphs = |buffer: &glyphon::Buffer| {
+                let glyphs = rows(buffer)[0].glyphs.iter();
+                let glyphs = glyphs.map(|glyph| (glyph.font_id, glyph.glyph_id));
+                glyphs.collect::<Vec<_>>()
+            };
+            let spans = [span(&c, 0)];
+            let plain = |_| ProtoStyle::default();
+            let searched = shape_line(font.font_system, None, 14.0, 20.0, 8, None, &spans, plain);
+            let shaped = font.shape(&c, false, false);
+            assert_eq!(glyphs(&shaped), glyphs(&searched), "{c:?}");
+        }
     }
 
     /// The shared fixture (docs/text-units.org TU-8) in cells: as wide as in

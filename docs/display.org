@@ -152,6 +152,8 @@ Ryan decided the approach, that both clients are supported equally, the timing b
 
   A fill in a reversed style (DV-5) is a row of swapped colors, and text on it that has neither a color nor a background of its own is swapped with it. The GUI's caret swaps back over swapped colors, where one in the text's color would not show.
 
+  Dim text on a fill fades toward the fill, whether its color is its own or the one the fill gives it: yellow on red becomes orange. Only text with a background of its own, or a reversed style, fades toward that instead. In a row of a panel without a fill, it fades toward the panel.
+
   Highlights replace each other as whole styles. A selection or a search match that sets only a background therefore looks the same over dim or reversed text as over any other: its background, with the client's default text color, neither dim nor swapped. That holds in both clients, because the server merges the styles before it sends them.
 
   /Rationale:/ Terminal programs use both constantly on text with default colors, and the server does not know a client's defaults. This revisits GU-1 in =docs/gui.org=, which declined them because no feature needed them. The bit set leaves room for the attributes a terminal emulator may want later.
