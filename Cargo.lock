@@ -1635,6 +1635,8 @@ dependencies = [
  "serde",
  "tempfile",
  "thiserror 2.0.21",
+ "widestring",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

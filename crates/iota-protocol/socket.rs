@@ -38,12 +38,14 @@ use crossbeam_channel::{
     Receiver, RecvTimeoutError, Sender, TryRecvError, TrySendError, bounded, unbounded,
 };
 use interprocess::local_socket::traits::{Listener as _, Stream as _};
-use interprocess::local_socket::{GenericFilePath, ListenerOptions, Stream, ToFsName};
+use interprocess::local_socket::{GenericFilePath, Listener, ListenerOptions, Stream, ToFsName};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::codec::{decode, encode};
 use crate::message::{FromClient, FromServer};
+#[cfg(windows)]
+use crate::pipe;
 use crate::transport::{ClientTransport, Disconnected, ServerTransport};
 
 /// Reject a length prefix larger than this rather than allocating for it, so a
@@ -460,7 +462,7 @@ impl SocketEnd<FromServer> {
 /// A bound socket a daemon accepts connections on. Removes its socket file on
 /// drop so a clean shutdown leaves no stale path behind.
 pub struct SocketListener {
-    inner: interprocess::local_socket::Listener,
+    inner: Listener,
     path: String,
 }
 
@@ -487,30 +489,42 @@ pub fn remove_socket_file(path: &str) {
     }
 }
 
-/// The name actually bound or connected for socket `path`. Unix local
-/// sockets are filesystem objects, so the path *is* the name. Windows named
-/// pipes live in a flat `\\.\pipe\` namespace with no directories, so the
-/// path is flattened into a pipe name instead, with separators and the drive
-/// colon replaced by `-`. Not every pair of paths stays distinct: `a/b-c` and
-/// `a-b/c` map to one name. `cfg!` rather than an attribute so both branches
-/// compile on every host. The Windows security model differs too (pipe ACLs,
-/// not directory modes; the directory hardening is Unix-only) and
-/// `resolve_socket_path`'s uid-0 fallback makes the mapped name machine-global
-/// there.
-fn platform_socket_name(path: &str) -> std::borrow::Cow<'_, str> {
-    if cfg!(windows) {
-        std::borrow::Cow::Owned(format!(
-            r"\\.\pipe\iota.{}",
-            path.replace(['\\', '/', ':'], "-")
-        ))
-    } else {
-        std::borrow::Cow::Borrowed(path)
-    }
+/// The name actually bound or connected for socket `path`. A Unix socket is a
+/// file, so the path is the name. A Windows pipe has a [`pipe_name`] made from it.
+#[cfg(not(windows))]
+fn socket_name(path: &str) -> io::Result<String> {
+    Ok(path.to_owned())
+}
+
+#[cfg(windows)]
+fn socket_name(path: &str) -> io::Result<String> {
+    Ok(pipe_name(path, &pipe::current_user()?))
+}
+
+/// The Windows pipe that stands for socket `path` of the user with SID `user`.
+/// All pipes of a machine share one flat namespace, so the name says whose it
+/// is. A path does not fit into a name: separators are not allowed, and the
+/// length is limited. Its hash stands for it. Spellings that Windows takes for
+/// one path, by the case or the direction of the slashes, share a name.
+#[cfg(any(windows, test))]
+fn pipe_name(path: &str, user: &str) -> String {
+    let path = path.replace('\\', "/").to_lowercase();
+    format!(r"\\.\pipe\iota.{user}.{:016x}", fnv1a(path.as_bytes()))
+}
+
+/// 64-bit FNV-1a. Client and daemon can be different builds, and the standard
+/// library's hasher may change between them.
+#[cfg(any(windows, test))]
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+    })
 }
 
 /// Bind a listener at `path`. Secures the containing directory (per-user,
 /// `0o700`, owner-verified), removes any stale socket file left by a
-/// crashed daemon, binds, and restricts the socket file to `0o600`.
+/// crashed daemon, binds, and restricts the socket file to `0o600`. On Windows
+/// the pipe itself is restricted to this user.
 ///
 /// Fails with `AddrInUse` when a daemon already answers at `path`: unlinking
 /// its socket would leave it running, holding unsaved buffers, with no way for
@@ -518,14 +532,36 @@ fn platform_socket_name(path: &str) -> std::borrow::Cow<'_, str> {
 pub fn listen(path: &str) -> io::Result<SocketListener> {
     secure_socket_dir(path, current_uid())?;
     clear_stale_socket(path)?;
-    let bind_name = platform_socket_name(path);
-    let name = bind_name.as_ref().to_fs_name::<GenericFilePath>()?;
-    let inner = ListenerOptions::new().name(name).create_sync()?;
+    let bind_name = socket_name(path)?;
+    let name = bind_name.as_str().to_fs_name::<GenericFilePath>()?;
+    let inner = create_listener(ListenerOptions::new().name(name), path)?;
     restrict_socket_file(path)?;
     Ok(SocketListener {
         inner,
         path: path.to_owned(),
     })
+}
+
+#[cfg(not(windows))]
+fn create_listener(options: ListenerOptions<'_>, _path: &str) -> io::Result<Listener> {
+    options.create_sync()
+}
+
+/// Windows refuses access to a name that is taken, whoever took it.
+#[cfg(windows)]
+fn create_listener(options: ListenerOptions<'_>, path: &str) -> io::Result<Listener> {
+    use interprocess::os::windows::local_socket::ListenerOptionsExt;
+
+    options
+        .security_descriptor(pipe::owned_by(&pipe::current_user()?)?)
+        .create_sync()
+        .map_err(|err| match err.kind() {
+            io::ErrorKind::PermissionDenied => io::Error::new(
+                io::ErrorKind::AddrInUse,
+                format!("another process already has the pipe for {path}"),
+            ),
+            _ => err,
+        })
 }
 
 /// Remove the socket file at `path` if nothing answers on it. A file that is
@@ -566,7 +602,8 @@ fn clear_stale_socket(_path: &str) -> io::Result<()> {
 /// Connect to a daemon's socket at `path` and wrap it as a client transport.
 /// The containing directory must pass the check [`listen`] makes: the `/tmp`
 /// fallback path is predictable, and another user who made that directory
-/// first could otherwise serve this client and read what it types.
+/// first could otherwise serve this client and read what it types. On Windows
+/// the pipe must belong to this user, for the same reason.
 pub fn connect(path: &str) -> io::Result<ClientTransport> {
     #[cfg(unix)]
     if let Some(dir) = socket_dir(path) {
@@ -577,9 +614,11 @@ pub fn connect(path: &str) -> io::Result<ClientTransport> {
             _ => {}
         }
     }
-    let bind_name = platform_socket_name(path);
-    let name = bind_name.as_ref().to_fs_name::<GenericFilePath>()?;
+    let bind_name = socket_name(path)?;
+    let name = bind_name.as_str().to_fs_name::<GenericFilePath>()?;
     let stream = Stream::connect(name)?;
+    #[cfg(windows)]
+    pipe::verify_owner(&stream, &pipe::current_user()?)?;
     Ok(ClientTransport::Socket(SocketEnd::new(stream)))
 }
 
@@ -737,6 +776,65 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_pipe_name_tells_users_and_paths_apart() {
+        let name = pipe_name("C:/run/a/b-c.sock", "S-1-5-21-1");
+        assert!(name.starts_with(r"\\.\pipe\iota.S-1-5-21-1."), "{name}");
+        assert_ne!(name, pipe_name("C:/run/a-b/c.sock", "S-1-5-21-1"));
+        assert_ne!(name, pipe_name("C:/run/a/b-c.sock", "S-1-5-21-2"));
+        assert_eq!(name, pipe_name(r"c:\Run\a\b-c.sock", "S-1-5-21-1"));
+
+        // The limit is 256 characters, and no SID is longer than 184.
+        let long = pipe_name(&"x/".repeat(500), &"9".repeat(184));
+        assert!(long.len() <= 256, "{}", long.len());
+        // A build must find the daemon of another, so the hash cannot change.
+        assert_eq!(fnv1a(b"iota"), 0xfcb7_ffc5_7e1d_1ffa);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_pipe_belongs_to_the_user_who_made_it() {
+        let path = format!("owner-{}.sock", std::process::id());
+        let _listener = listen(&path).unwrap();
+        let name = socket_name(&path).unwrap();
+        let name = name.as_str().to_fs_name::<GenericFilePath>().unwrap();
+        let stream = Stream::connect(name).unwrap();
+        assert!(pipe::verify_owner(&stream, &pipe::current_user().unwrap()).is_ok());
+        let err = pipe::verify_owner(&stream, "S-1-5-18").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    /// The Administrators group stands in for another user. Only an elevated
+    /// process, as in CI, can make a pipe that belongs to it, so elsewhere this
+    /// checks nothing.
+    #[cfg(windows)]
+    #[test]
+    fn connect_refuses_a_pipe_that_belongs_to_someone_else() {
+        use interprocess::os::windows::local_socket::ListenerOptionsExt;
+
+        let path = format!("foreign-{}.sock", std::process::id());
+        let name = socket_name(&path).unwrap();
+        let name = name.as_str().to_fs_name::<GenericFilePath>().unwrap();
+        let options = ListenerOptions::new()
+            .name(name)
+            .security_descriptor(pipe::owned_by("S-1-5-32-544").unwrap());
+        let Ok(_listener) = options.create_sync() else {
+            return;
+        };
+        let err = connect(&path).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(err.to_string().contains("S-1-5-32-544"), "{err}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_pipe_that_is_taken_is_not_listened_on_twice() {
+        let path = format!("taken-{}.sock", std::process::id());
+        let _first = listen(&path).unwrap();
+        let err = listen(&path).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+    }
+
     #[cfg(unix)]
     #[test]
     fn secure_socket_dir_refuses_a_world_accessible_directory() {
@@ -866,8 +964,8 @@ mod tests {
         let listener = listen(&path).unwrap();
         let client_path = path.clone();
         let handle = std::thread::spawn(move || {
-            let bind_name = platform_socket_name(&client_path);
-            let name = bind_name.as_ref().to_fs_name::<GenericFilePath>().unwrap();
+            let bind_name = socket_name(&client_path).unwrap();
+            let name = bind_name.as_str().to_fs_name::<GenericFilePath>().unwrap();
             Stream::connect(name).unwrap()
         });
         let server = listener.accept().unwrap();
@@ -930,8 +1028,8 @@ mod tests {
         let path = format!("{}/run/s.sock", dir.path().display());
         let listener = listen(&path).unwrap();
         let handle = std::thread::spawn(move || {
-            let bind_name = platform_socket_name(&path);
-            let name = bind_name.as_ref().to_fs_name::<GenericFilePath>().unwrap();
+            let bind_name = socket_name(&path).unwrap();
+            let name = bind_name.as_str().to_fs_name::<GenericFilePath>().unwrap();
             Stream::connect(name).unwrap()
         });
         let ServerTransport::Socket(server) = listener.accept().unwrap() else {

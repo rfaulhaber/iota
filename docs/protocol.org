@@ -46,7 +46,9 @@ A Unix socket path longer than about 108 bytes cannot be bound.
 
 On Unix, the directory holding the socket must be a real directory (not a symlink), owned by the user, with no access for group or others. The daemon creates it with mode =0700= and restricts the socket file to =0600=. A client makes the same directory check before connecting, because the =/tmp= path is predictable and another user could create it first and read what the client types.
 
-At startup the daemon looks at whatever is already at the path:
+A Windows pipe is not a file, and the pipes of all users share one namespace. The pipe is called =\\.\pipe\iota.<sid>.<hash>=, with the user's SID and a 64-bit FNV-1a hash of the socket path. The path is hashed in lowercase with forward slashes, so spellings that Windows takes for one path lead to one pipe. A daemon does not start when the name is taken. It makes a pipe that its user owns and only that user can open. Since another user could still create the name first, a client reads the owner of the pipe it has reached, and leaves without sending anything when that is not its own user.
+
+At startup on Unix, the daemon looks at whatever is already at the path:
 
 - another daemon answers there :: it refuses to start, since replacing the socket would leave that daemon unreachable with its unsaved buffers
 - a stale socket :: removed
@@ -241,9 +243,8 @@ What a client owes the server about scrolling and =ViewportMoved= is in =docs/di
 - Only the debug client can attach and detach while running (=:mirror= and =:detach=). The terminal and GUI clients mirror only if started with =--mirror=.
 - One Lua thread serves all clients, so a long command that never yields delays every client.
 - Queues of incoming messages are not bounded.
-- The daemon does not catch signals. One that is killed skips the last journal and file writes and leaves its socket file, which the next daemon removes.
+- A daemon that is killed outright (=SIGKILL=), or by any signal on Windows, skips the last journal and file writes. On Unix it leaves its socket file, which the next daemon removes.
 - There is no authentication beyond the permissions of the socket, and no transport over a network.
-- On Windows the socket path is turned into a pipe name by replacing =\=, =/= and =:= with =-=, so two different paths can name the same pipe. The directory and file permission checks are Unix only.
 
 * Tests
 The golden corpus is in =crates/iota-protocol/tests/golden.rs=. Framing, backpressure, socket path and permission tests sit beside the code in =crates/iota-protocol/=. Tests in =crates/iota-server/lib.rs= drive the server with several clients to cover sessions, mirroring, server requests and teardown, and =crates/iota-client/lib.rs= tests how a client applies messages.

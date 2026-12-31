@@ -20,6 +20,8 @@ pub mod codec;
 pub mod ids;
 pub mod input;
 pub mod message;
+#[cfg(windows)]
+mod pipe;
 pub mod render;
 pub mod socket;
 pub mod transport;

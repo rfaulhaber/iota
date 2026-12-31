@@ -118,7 +118,7 @@ The first tagged release. The 0.1.0 alpha was never tagged, so this section list
 
 ** Daemon and protocol
 - The wire protocol is at version 3.0. It carries panels, soft wrap, line fills and signs, buffer names, and dim, reverse, strikethrough and colored or shaped underlines.
-- A client checks who owns the socket directory before it connects, and a daemon refuses to take over the socket of a running one.
+- A client checks who owns the socket directory before it connects, and a daemon refuses to take over the socket of a running one. On Windows every user has a pipe of their own, only that user can open it, and a client refuses a pipe that someone else made.
 - =IOTA_STATE= moves the state directory, which holds sessions and journals (=$XDG_STATE_HOME/iota= or =~/.local/state/iota= by default). =IOTA_STATS=1= logs startup times and memory use.
 
 ** Lua API
