@@ -195,7 +195,8 @@ mod tests {
     fn scroll_to(ed: &mut Editor, view: ViewId, line: usize) {
         let (view, buffer) = ed.view_and_buffer_mut(view).unwrap();
         let offset = buffer.line_to_byte(line).unwrap();
-        view.set_scroll_top(buffer, offset);
+        let rows = view.viewport_height();
+        view.set_visible(buffer, offset, rows);
     }
 
     /// The text of the view's top line, and its number.

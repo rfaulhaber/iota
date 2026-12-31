@@ -18,10 +18,6 @@
 //! ([`iota_protocol::ViewId`]) to `iota-core` slotmap keys; clients never see a
 //! core type (Protocol Discipline Rule 1).
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "renders use the scroll position of the view")
-)]
 mod place;
 mod render;
 pub mod stats;
@@ -55,10 +51,12 @@ use iota_lua::{keymap, register};
 use iota_protocol::{
     ClientNotification, ClientRequest, ClientResponse, CursorShape, CursorStyle, Disconnected,
     FromClient, FromServer, HelloResult, KeyCode, KeyEvent, Layout, Modifiers, MouseButton,
-    MouseKind, PROTOCOL_VERSION, ProtocolError, ProtocolVersion, RequestId, ServerNotification,
-    ServerRequest, ServerResponse, ServerTransport, ViewId as WireViewId, ViewInfo, Window,
-    WindowId,
+    MouseKind, PROTOCOL_VERSION, Place, ProtocolError, ProtocolVersion, RequestId,
+    ServerNotification, ServerRequest, ServerResponse, ServerTransport, ViewId as WireViewId,
+    ViewInfo, Window, WindowId,
 };
+
+use crate::place::{Reported, ViewportMoved, WindowPlace};
 
 /// A failure setting up the server before its loop runs.
 #[derive(Debug, thiserror::Error)]
@@ -355,6 +353,18 @@ impl Server {
         listener: Option<iota_protocol::SocketListener>,
         initial: Vec<ServerTransport>,
     ) -> Result<(), Disconnected> {
+        match self.into_loop(listener) {
+            Some((mut serve, events_rx)) => serve.run(&events_rx, initial),
+            None => Ok(()),
+        }
+    }
+
+    /// The loop [`serve`](Self::serve) runs, and the events that drive it.
+    /// `None` without an editor.
+    fn into_loop(
+        self,
+        listener: Option<iota_protocol::SocketListener>,
+    ) -> Option<(ServeLoop, crossbeam_channel::Receiver<ServerEvent>)> {
         let Server {
             runtime,
             dispatcher,
@@ -394,11 +404,11 @@ impl Server {
             Some(mut editor) => editor.create_buffer_from_text(""),
             None => {
                 log::error!("editor not initialized");
-                return Ok(());
+                return None;
             }
         };
 
-        ServeLoop {
+        let serve = ServeLoop {
             runtime,
             dispatcher,
             input,
@@ -413,8 +423,8 @@ impl Server {
             pending_requests: HashMap::new(),
             command_owners: HashMap::new(),
             detaching: HashSet::new(),
-        }
-        .run(&events_rx, initial)
+        };
+        Some((serve, events_rx))
     }
 }
 
@@ -1468,8 +1478,9 @@ impl ServeLoop {
     /// needs it (G3-5): a window **mirroring** the acting view (same core view —
     /// F-3, so a shared cursor/scroll change shows up), or an **observer** on the
     /// same buffer whose version advanced (P4-10, it re-syncs with a snapshot
-    /// since the acting delta drained the damage). Only stale windows render, so
-    /// no unchanged sibling emits an empty delta. A send failure tears down that
+    /// since the acting delta drained the damage). A user's scroll of the acting
+    /// session is handed on first, to hidden windows too. Only stale windows
+    /// render, so no unchanged sibling emits an empty delta. A send failure tears down that
     /// session. `acting` is `None` for an owner-less wake segment (AL1-5):
     /// nobody is skipped, and everything stays behind the staleness gate.
     fn broadcast_to_observers(&mut self, acting: Option<ConnId>, acting_core: Option<CoreViewId>) {
@@ -1478,9 +1489,16 @@ impl ServeLoop {
             let Self {
                 runtime, sessions, ..
             } = &mut *self;
+            let acting_conn = acting.and_then(|id| sessions.get_mut(&id));
+            let scrolled = acting_conn.and_then(|session| session.conn.user_scroll.take());
             for (&id, session) in sessions.iter_mut() {
                 if Some(id) == acting {
                     continue;
+                }
+                if let Some((core, line)) = scrolled
+                    && let Some(mut editor) = runtime.lua().app_data_mut::<Editor>()
+                {
+                    jump_windows(&mut editor, &mut session.conn, core, line, None);
                 }
                 for (wire, core) in visible_views(&session.conn) {
                     if !needs_resync(&session.conn, runtime, wire, core, acting_core) {
@@ -1525,8 +1543,7 @@ impl ServeLoop {
     /// Apply a `UiEffect::Layout` to the connection it names (G3-3). For that
     /// connection: register wire ids for views it has not seen, re-point focus to
     /// the effect's focused view, cache the fractional layout, multiply it to
-    /// cell rects, stamp each view's viewport height (window height minus its
-    /// status row, G3-6), and emit `LayoutUpdate`. Then run the G3-4 visibility
+    /// cell rects, and emit `LayoutUpdate`. Then run the G3-4 visibility
     /// diff — a view this connection stopped showing that no connection still
     /// shows (and is not the session primary) is closed and unregistered.
     ///
@@ -1583,16 +1600,13 @@ impl ServeLoop {
                     .iter()
                     .map(|window| (window.view, window.fx, window.fy, window.fw, window.fh)),
             );
-            let split = cells.len() >= 2;
-            for (core, window) in &cells {
-                set_view_height(runtime, *core, viewport_rows(window.height, split));
-            }
+            show_viewports(runtime, conn);
             match conn.focused {
                 Some(focused_wire) => session
                     .transport
                     .send(FromServer::Notification(ServerNotification::LayoutUpdate(
                         Layout {
-                            windows: cells.into_iter().map(|(_, window)| window).collect(),
+                            windows: cells,
                             focused: focused_wire,
                         },
                     )))
@@ -1628,8 +1642,9 @@ impl ServeLoop {
             .into_iter()
             .collect();
         if !to_close.is_empty() {
-            if let Some(session) = sessions.get_mut(&id) {
-                unregister_views(&mut session.conn, &to_close);
+            // Another session may have one of them registered without showing it.
+            for session in sessions.values_mut() {
+                unregister_views(runtime, &mut session.conn, &to_close);
             }
             let mut snapshots = HashMap::new();
             if let Some(mut editor) = runtime.lua().app_data_mut::<Editor>() {
@@ -1692,9 +1707,12 @@ impl ServeLoop {
                 self.dispatcher.resolve(command, None);
             }
         }
-        let Some(session) = self.sessions.remove(&id) else {
+        let Some(mut session) = self.sessions.remove(&id) else {
             return;
         };
+        for (_, place) in session.conn.places.drain() {
+            release_place(&self.runtime, place);
+        }
         self.note_attached();
         if session.transport.evicted() {
             // F-6: this connection was dropped for not draining its socket, not
@@ -1886,7 +1904,7 @@ struct Connection {
     /// returns focus, and the "already connected" guard for a second `Hello`
     /// (P4-20). `None` until the handshake completes.
     own_view: Option<WireViewId>,
-    /// Viewport height in lines (updated by `Resize`).
+    /// Height of the drawable area in lines (updated by `Resize`), at least 1.
     height: u64,
     /// Viewport width in columns (updated by `Resize`); the `LayoutUpdate`
     /// window's width (P4-26).
@@ -1901,9 +1919,12 @@ struct Connection {
     /// What was last rendered per view — the snapshot-vs-delta decision
     /// compares against it (DESIGN §6.3).
     last_render: HashMap<WireViewId, render::RenderState>,
-    /// The highest scroll report (`ViewportMoved` serial) handled per view;
-    /// every render of the view acknowledges it.
-    reports: HashMap<WireViewId, u64>,
+    /// Where each window is scrolled to (docs/display.org DV-13), from its
+    /// first render until its wire id goes ([`Connection::forget_view`]).
+    places: HashMap<WireViewId, WindowPlace>,
+    /// The view this client just scrolled and the line it scrolled to, until
+    /// the other clients showing it are taken along.
+    user_scroll: Option<(CoreViewId, u64)>,
     /// The version this connection negotiated at `Hello` (P4-20): the minimum
     /// of both minors under the shared major. What a lower minor has no arm
     /// for is to be withheld against it, by
@@ -1929,7 +1950,8 @@ impl Connection {
             width: 80,
             layout: None,
             last_render: HashMap::new(),
-            reports: HashMap::new(),
+            places: HashMap::new(),
+            user_scroll: None,
             negotiated: ProtocolVersion::new(PROTOCOL_VERSION.major, 0),
             style_mark: 0,
         }
@@ -1948,12 +1970,46 @@ impl Connection {
     }
 
     /// The wire id this connection registered for `core`, if any. A connection
-    /// normally holds one wire id per core; a mirror (F-3) is a second
-    /// registration of the primary, so first-match is the window's own id.
+    /// normally holds one wire id per core. When it mirrors the view it opened
+    /// itself (F-3) it holds two, and the later one is what it is looking at.
     fn wire_for(&self, core: CoreViewId) -> Option<WireViewId> {
         self.views
             .iter()
-            .find_map(|(&wire, &c)| (c == core).then_some(wire))
+            .filter_map(|(&wire, &c)| (c == core).then_some(wire))
+            .max()
+    }
+
+    /// The rows of text in the window showing `wire`: the smaller one's when a
+    /// layout shows it twice, so that what is in sight there is in sight in
+    /// both. A view the layout does not name has the whole area to itself.
+    fn rows_of(&self, wire: WireViewId) -> u64 {
+        let frames = self.layout.iter().flatten().copied();
+        let cells = compute_cells(self, self.width, self.height, frames);
+        let split = cells.len() >= 2;
+        cells
+            .iter()
+            .filter(|window| window.view == wire)
+            .map(|window| viewport_rows(window.height, split))
+            .min()
+            .unwrap_or(self.height)
+    }
+
+    /// Drop a view's wire id and all that is kept by it.
+    fn forget_view(&mut self, runtime: &LuaRuntime, wire: WireViewId) {
+        self.views.remove(&wire);
+        self.last_render.remove(&wire);
+        if let Some(place) = self.places.remove(&wire) {
+            release_place(runtime, place);
+        }
+    }
+}
+
+/// Free what `place` holds in its buffer, which may be closed by now.
+fn release_place(runtime: &LuaRuntime, place: WindowPlace) {
+    if let Some(mut editor) = runtime.lua().app_data_mut::<Editor>()
+        && let Some(buffer) = editor.buffer_mut(place.buffer())
+    {
+        place.release(buffer);
     }
 }
 
@@ -2088,9 +2144,7 @@ fn handle_request(
             conn.focused = Some(wire_view);
             conn.own_view = Some(wire_view);
             iota_lua::view::seed_windows(runtime.lua(), client, core_view);
-            // G1-2: the focuser stamps its size on the view (last writer wins);
-            // before any `Resize`, this is the default height.
-            set_view_height(runtime, core_view, conn.height);
+            show_viewport(runtime, conn, wire_view, core_view);
 
             // P4-20: agree to the lower minor under the shared major, the
             // version the server actually speaks to this client — and keep
@@ -2131,12 +2185,19 @@ fn handle_request(
             let Some(core_view) = *primary_view else {
                 return transport.send(reject("no view to mirror yet", id));
             };
+            // Attaching again takes the place of the last time.
+            let mirrors = conn.views.iter();
+            let replaced: Vec<WireViewId> = mirrors
+                .filter(|&(&wire, &core)| core == core_view && Some(wire) != conn.own_view)
+                .map(|(&wire, _)| wire)
+                .collect();
+            for wire in replaced {
+                conn.forget_view(runtime, wire);
+            }
             let wire_view = conn.register_view(core_view);
             conn.focused = Some(wire_view);
             iota_lua::view::seed_windows(runtime.lua(), client, core_view);
-            // G1-2: the mirroring client sizes the shared view too (last writer
-            // wins — mirrors at different terminal sizes resolve to the latest).
-            set_view_height(runtime, core_view, conn.height);
+            show_viewport(runtime, conn, wire_view, core_view);
             transport.send(FromServer::Response {
                 id,
                 result: Ok(ServerResponse::AttachView { view: wire_view }),
@@ -2196,15 +2257,14 @@ fn viewport_rows(window_height: u32, split: bool) -> u64 {
 }
 
 /// Multiply a connection's fractional windows by its `width`×`height` cell area
-/// into concrete [`Window`] rects (G3-3), pairing each with its core view for the
-/// viewport-height stamp. A window whose core has no wire id is skipped (it was
-/// dropped between caching and this call).
+/// into concrete [`Window`] rects (G3-3). A window whose core has no wire id is
+/// skipped (it was dropped between caching and this call).
 fn compute_cells(
     conn: &Connection,
     width: u64,
     height: u64,
     frames: impl Iterator<Item = LayoutFrame>,
-) -> Vec<(CoreViewId, Window)> {
+) -> Vec<Window> {
     let mut cells = Vec::new();
     for (index, (core, fx, fy, fw, fh)) in frames.enumerate() {
         let Some(wire) = conn.wire_for(core) else {
@@ -2212,44 +2272,32 @@ fn compute_cells(
         };
         let x = frac_to_cell(fx, width);
         let y = frac_to_cell(fy, height);
-        cells.push((
-            core,
-            Window {
-                id: WindowId(index as u64),
-                view: wire,
-                x,
-                y,
-                width: frac_to_cell(fx + fw, width).saturating_sub(x),
-                height: frac_to_cell(fy + fh, height).saturating_sub(y),
-            },
-        ));
+        cells.push(Window {
+            id: WindowId(index as u64),
+            view: wire,
+            x,
+            y,
+            width: frac_to_cell(fx + fw, width).saturating_sub(x),
+            height: frac_to_cell(fy + fh, height).saturating_sub(y),
+        });
     }
     cells
 }
 
 /// Reflow a split connection's cached fractions to the current cell size (G3-3):
-/// re-multiply, restamp each view's viewport height, and re-emit `LayoutUpdate`.
-/// Visibility does not change on a resize, so no diff runs. A never-split
-/// connection (`layout` is `None`) is handled by [`layout_notification`] instead.
-fn reflow(
-    runtime: &LuaRuntime,
-    conn: &mut Connection,
-    transport: &ServerTransport,
-) -> Result<(), Disconnected> {
+/// re-multiply and re-emit `LayoutUpdate`. Visibility does not change on a
+/// resize, so no diff runs. A never-split connection (`layout` is `None`) is handled by [`layout_notification`] instead.
+fn reflow(conn: &Connection, transport: &ServerTransport) -> Result<(), Disconnected> {
     let Some(layout) = conn.layout.clone() else {
         return Ok(());
     };
     let cells = compute_cells(conn, conn.width, conn.height, layout.into_iter());
-    let split = cells.len() >= 2;
-    for (core, window) in &cells {
-        set_view_height(runtime, *core, viewport_rows(window.height, split));
-    }
     let Some(focused) = conn.focused else {
         return Ok(());
     };
     transport.send(FromServer::Notification(ServerNotification::LayoutUpdate(
         Layout {
-            windows: cells.into_iter().map(|(_, window)| window).collect(),
+            windows: cells,
             focused,
         },
     )))
@@ -2259,16 +2307,14 @@ fn reflow(
 /// remove every wire id registered for each, and clear `own_view` if it named
 /// one. A later `DetachView` with no `own_view` then no-ops (documented in
 /// [`handle_notification`]).
-fn unregister_views(conn: &mut Connection, cores: &HashSet<CoreViewId>) {
+fn unregister_views(runtime: &LuaRuntime, conn: &mut Connection, cores: &HashSet<CoreViewId>) {
     let stale: Vec<WireViewId> = conn
         .views
         .iter()
         .filter_map(|(&wire, core)| cores.contains(core).then_some(wire))
         .collect();
     for wire in stale {
-        conn.views.remove(&wire);
-        conn.last_render.remove(&wire);
-        conn.reports.remove(&wire);
+        conn.forget_view(runtime, wire);
         if conn.own_view == Some(wire) {
             conn.own_view = None;
         }
@@ -2306,6 +2352,7 @@ fn handle_notification(
         // No focused view yet (client misbehaved): nothing to do.
         return Ok(Flow::Continue);
     };
+    show_viewports(runtime, conn);
 
     match notification {
         ClientNotification::Key(key) => {
@@ -2333,30 +2380,36 @@ fn handle_notification(
             conn.width = u64::from(width).max(1);
             if conn.layout.is_some() {
                 // G3-3: a split connection reflows with no Lua round trip —
-                // re-multiply the cached fractions, restamp each window's
-                // viewport height, and re-emit `LayoutUpdate`.
-                reflow(runtime, conn, transport)?;
-            } else {
-                // G1-2/G1-5: a never-split connection sizes the focused view (the
-                // clamp and page motions read the view's height), last writer
-                // wins, and re-emits the one-window layout (P4-26). Both precede
-                // the after-input render, which stays the sync point.
-                set_view_height(runtime, core_view, conn.height);
-                if let Some(layout) = layout_notification(conn) {
-                    transport.send(FromServer::Notification(layout))?;
-                }
+                // re-multiply the cached fractions and re-emit `LayoutUpdate`.
+                reflow(conn, transport)?;
+            } else if let Some(layout) = layout_notification(conn) {
+                // A never-split one gets its one-window layout again (P4-26).
+                // Either precedes the after-input render, which stays the sync
+                // point.
+                transport.send(FromServer::Notification(layout))?;
             }
+            show_viewports(runtime, conn);
         }
         ClientNotification::ViewportMoved {
             view,
             serial,
+            version,
+            placement,
             first_line,
-            ..
+            line_count,
+            by_user,
         } => {
+            let moved = ViewportMoved {
+                serial,
+                version,
+                placement,
+                first_line,
+                line_count,
+                by_user,
+            };
             if let Some(&core) = conn.views.get(&view) {
-                set_scroll(runtime, core, first_line);
-                let report = conn.reports.entry(view).or_default();
-                *report = serial.max(*report);
+                take_report(runtime, conn, view, core, &moved);
+                show_viewport(runtime, conn, view, core);
             }
         }
         // An unmodified left press is the only panel click with a meaning; the
@@ -2405,9 +2458,7 @@ fn handle_notification(
                 && conn.focused != Some(own)
             {
                 if let Some(focused) = conn.focused {
-                    conn.views.remove(&focused);
-                    conn.last_render.remove(&focused);
-                    conn.reports.remove(&focused);
+                    conn.forget_view(runtime, focused);
                 }
                 conn.focused = Some(own);
             }
@@ -2470,28 +2521,105 @@ fn execute_command(
     Ok(())
 }
 
-/// Stamp `height` onto `core`'s viewport height (G1-2): the render clamp and
-/// page motions read the view's own height, and whoever last focuses or resizes
-/// it wins (mirrors at different terminal sizes: last `Resize` wins, the rule
-/// scroll already follows).
-fn set_view_height(runtime: &LuaRuntime, core: CoreViewId, height: u64) {
-    if let Some(mut editor) = runtime.lua().app_data_mut::<Editor>()
-        && let Some(view) = editor.view_mut(core)
-    {
-        view.set_viewport_height(height as usize);
+/// The place of the window that shows `core` as `wire`. A window begins at the
+/// line the view was last seen at, so a mirror opens where the window it joins
+/// is, or as near to it as shows the caret.
+fn place_of<'a>(
+    places: &'a mut HashMap<WireViewId, WindowPlace>,
+    editor: &mut Editor,
+    wire: WireViewId,
+    core: CoreViewId,
+) -> Option<&'a mut WindowPlace> {
+    use std::collections::hash_map::Entry;
+    match places.entry(wire) {
+        Entry::Occupied(entry) => Some(entry.into_mut()),
+        Entry::Vacant(entry) => {
+            let (view, buffer) = editor.view_and_buffer_mut(core)?;
+            let id = view.buffer_id();
+            let top = view.scroll_top(buffer);
+            let caret = view.primary().head_offset(buffer).unwrap_or(0);
+            // A client waits for its render, so a place that cannot be made
+            // where it should be is made at the start of the text, which every
+            // buffer has. The render then takes it to the caret.
+            let place = WindowPlace::new(core, id, buffer, top, caret)
+                .or_else(|err| {
+                    log::error!("cannot place a window at byte {top}: {err}");
+                    WindowPlace::new(core, id, buffer, 0, 0)
+                })
+                .ok()?;
+            Some(entry.insert(place))
+        }
     }
 }
 
-/// Scroll `core` to `first_line`, or to the last line when there is no such
-/// line: a wheel turn near the end can ask for one past it.
-fn set_scroll(runtime: &LuaRuntime, core: CoreViewId, first_line: u64) {
+/// Take in what `conn` reports of its window `wire` on `core`. Its other
+/// windows on the view go along with a user's scroll at once; those of other
+/// clients do before they are next rendered ([`Connection::user_scroll`]).
+fn take_report(
+    runtime: &LuaRuntime,
+    conn: &mut Connection,
+    wire: WireViewId,
+    core: CoreViewId,
+    moved: &ViewportMoved,
+) {
+    let Some(mut editor) = runtime.lua().app_data_mut::<Editor>() else {
+        return;
+    };
+    let Some(place) = place_of(&mut conn.places, &mut editor, wire, core) else {
+        return;
+    };
+    let Some(buffer) = editor.buffer_mut(place.buffer()) else {
+        return;
+    };
+    if let Reported::UserScroll(line) = place.reported(buffer, moved) {
+        conn.user_scroll = Some((core, line));
+        jump_windows(&mut editor, conn, core, line, Some(wire));
+    }
+}
+
+/// Scroll every window of `conn` on `core` but `except` to `line`, because
+/// another one was.
+fn jump_windows(
+    editor: &mut Editor,
+    conn: &mut Connection,
+    core: CoreViewId,
+    line: u64,
+    except: Option<WireViewId>,
+) {
+    let Some((_, buffer)) = editor.view_and_buffer_mut(core) else {
+        return;
+    };
+    for (wire, place) in &mut conn.places {
+        if conn.views.get(wire) == Some(&core) && Some(*wire) != except {
+            place.jump(buffer, line);
+        }
+    }
+}
+
+/// Have `view:viewport()` answer for `conn`, the client whose input is about to
+/// run or has just moved or sized its windows (docs/display.org DV-16).
+fn show_viewports(runtime: &LuaRuntime, conn: &Connection) {
+    for (wire, core) in visible_views(conn).into_iter().chain(conn.focused_core()) {
+        show_viewport(runtime, conn, wire, core);
+    }
+}
+
+/// [`show_viewports`] for one window.
+fn show_viewport(runtime: &LuaRuntime, conn: &Connection, wire: WireViewId, core: CoreViewId) {
+    let Some(buffer_id) = view_buffer(runtime, core) else {
+        return;
+    };
+    // This can run the user's Lua, so it comes before the editor is borrowed.
+    let wraps = iota_lua::display::hints(runtime.lua(), buffer_id).wrap;
+    let rows = conn.rows_of(wire);
     if let Some(mut editor) = runtime.lua().app_data_mut::<Editor>()
         && let Some((view, buffer)) = editor.view_and_buffer_mut(core)
     {
-        let last_line = buffer.len_lines().saturating_sub(1) as u64;
-        if let Ok(offset) = buffer.line_to_byte(first_line.min(last_line) as usize) {
-            view.set_scroll_top(buffer, offset);
-        }
+        let (top, lines) = match conn.places.get(&wire) {
+            Some(place) => place.visible(buffer, rows, wraps),
+            None => (view.scroll_top(buffer), rows),
+        };
+        view.set_visible(buffer, top, lines as usize);
     }
 }
 
@@ -2524,14 +2652,21 @@ fn render_view(
     core_view: CoreViewId,
 ) -> Result<(), Disconnected> {
     let previous = conn.last_render.get(&wire_view).cloned();
-    let report = conn.reports.get(&wire_view).copied().unwrap_or(0);
-    let rendered = render::render(
-        runtime.lua(),
-        core_view,
-        wire_view,
-        previous.clone(),
-        report,
-    );
+    let rows = conn.rows_of(wire_view);
+    let place = runtime
+        .lua()
+        .app_data_mut::<Editor>()
+        .and_then(|mut editor| place_of(&mut conn.places, &mut editor, wire_view, core_view));
+    let rendered = place.and_then(|place| {
+        render::render(
+            runtime.lua(),
+            core_view,
+            wire_view,
+            previous.clone(),
+            place,
+            rows,
+        )
+    });
     let Some((message, state)) = rendered else {
         return Ok(());
     };
@@ -2613,10 +2748,10 @@ fn render_connection(
 /// when the window: mirrors the acting view (F-3, a shared caret/scroll moved
 /// with no version bump); was never rendered or its buffer advanced (P4-10, the
 /// acting delta drained the damage so this re-syncs with a snapshot); was
-/// restyled without an edit; is called or laid out differently (DV-21); owes
-/// its client the acknowledgment of a scroll report; or its rect changed (a
-/// split/resize restamped this view's height, G3-3). The snapshot-vs-delta
-/// decision itself stays inside `render`.
+/// restyled without an edit; is called or laid out differently (DV-21); was
+/// scrolled, here or in another window on the view, or owes its client the
+/// acknowledgment of a report; or its height changed (a split or a resize,
+/// G3-3). The snapshot-vs-delta decision itself stays inside `render`.
 fn needs_resync(
     conn: &Connection,
     runtime: &LuaRuntime,
@@ -2647,13 +2782,8 @@ fn needs_resync(
     if last.is_some_and(|state| view_info_changed(runtime, core, state)) {
         return true;
     }
-    if last.map_or(0, |state| state.report) != conn.reports.get(&wire).copied().unwrap_or(0) {
-        return true;
-    }
-    match (last, view_viewport(runtime, core)) {
-        (Some(last), Some((top, height))) => last.top_line != top || last.height != height,
-        _ => false,
-    }
+    last.map(|state| (Some(state.place), state.rows))
+        != Some((window_place(runtime, conn, wire), conn.rows_of(wire)))
 }
 
 /// The [`highlight::epoch`](iota_lua::highlight::epoch) of `core`'s buffer.
@@ -2688,16 +2818,12 @@ fn view_buffer(runtime: &LuaRuntime, core: CoreViewId) -> Option<BufferId> {
     editor.view(core).map(|view| view.buffer_id())
 }
 
-/// A view's current viewport origin and height — the `(top_line, height)` the
-/// next render will use — for the [`needs_resync`] rect-change check. `None` when
-/// the view or its buffer is gone.
-fn view_viewport(runtime: &LuaRuntime, core: CoreViewId) -> Option<(u64, u64)> {
+/// Where the window `wire` of `conn` is at this moment, `None` before its first
+/// render and once its buffer is closed.
+fn window_place(runtime: &LuaRuntime, conn: &Connection, wire: WireViewId) -> Option<Place> {
     let editor = runtime.lua().app_data_ref::<Editor>()?;
-    let view = editor.view(core)?;
-    let height = view.viewport_height() as u64;
-    let buffer = editor.buffer(view.buffer_id())?;
-    let top = buffer.byte_to_line(view.scroll_top(buffer)).unwrap_or(0) as u64;
-    Some((top, height))
+    let place = conn.places.get(&wire)?;
+    Some(place.wire(editor.buffer(place.buffer())?))
 }
 
 // ── Key normalization (keymap design §3) ─────────────────────────────
@@ -5642,9 +5768,9 @@ mod tests {
 
     #[test]
     fn resize_updates_the_view_height() {
-        // G1-2/G1-5: a `Resize` restamps the view height, and the clamp math then
-        // uses the new height — a 10-row window puts a caret on line 15 at the
-        // bottom, so top_line = 15 - 9 = 6.
+        // G1-5: after a `Resize` the window follows its caret by the new
+        // height — a 10-row window puts a caret on line 15 at the bottom, so
+        // top_line = 15 - 9 = 6.
         let (client, server) = in_process();
         let handle = std::thread::spawn(move || Server::new().unwrap().run(server));
 
@@ -5678,9 +5804,9 @@ mod tests {
 
     #[test]
     fn mirror_shares_the_scroll() {
-        // G1-1 + F-3: scroll is shared view state, so a client that mirrors A's
-        // view sees A's scroll — B's attach snapshot carries the top A scrolled
-        // to. A scrolls first (before B connects) to keep the sequence tight.
+        // F-3: a client that mirrors A's view opens its window where A's is —
+        // B's attach snapshot carries the top A scrolled to. A scrolls first
+        // (before B connects) to keep the sequence tight.
         let (client_a, server_a) = in_process();
         let (client_b, server_b) = in_process();
         let handle = std::thread::spawn(move || {
@@ -5716,6 +5842,390 @@ mod tests {
         drop(client_a);
         drop(client_b);
         handle.join().unwrap().unwrap();
+    }
+
+    // ── Places of windows (docs/display.org DV-13, DV-16) ─────────────────
+
+    /// A serve loop stepped by hand, on `line 0` up to `line 199`, for tests
+    /// that look inside it between two messages.
+    struct Stage {
+        serve: ServeLoop,
+        events: crossbeam_channel::Receiver<ServerEvent>,
+        clients: Vec<iota_protocol::ClientTransport>,
+        /// What each client last saw of its focused window.
+        seen: Vec<Seen>,
+    }
+
+    #[derive(Debug, Clone, Default)]
+    struct Seen {
+        place: Option<Place>,
+        caret: u64,
+        renders: usize,
+    }
+
+    fn resize_to(height: u32) -> FromClient {
+        FromClient::Notification(ClientNotification::Resize { width: 80, height })
+    }
+
+    fn page_down_key() -> FromClient {
+        FromClient::Notification(ClientNotification::Key(KeyEvent::new(
+            KeyCode::PageDown,
+            Modifiers::NONE,
+        )))
+    }
+
+    impl Stage {
+        /// One client for each of `heights`. The first opens the view that is
+        /// there to mirror.
+        fn new(heights: &[u32]) -> Self {
+            let (serve, events) = Server::new().unwrap().into_loop(None).unwrap();
+            let text: String = (0..200).map(|line| format!("line {line}\n")).collect();
+            serve.runtime.lua().globals().set("text", text).unwrap();
+            serve
+                .runtime
+                .exec("iota.buffers()[1]:insert(0, text)")
+                .unwrap();
+            let mut stage = Self {
+                serve,
+                events,
+                clients: Vec::new(),
+                seen: Vec::new(),
+            };
+            for &height in heights {
+                let client = stage.join();
+                stage.send(client, resize_to(height));
+            }
+            stage
+        }
+
+        /// Mirrors of one view, one for each of `heights`.
+        fn mirrors(heights: &[u32]) -> Self {
+            let mut stage = Self::new(heights);
+            for client in 1..heights.len() {
+                stage.attach(client);
+            }
+            stage
+        }
+
+        fn join(&mut self) -> usize {
+            let (client, server) = in_process();
+            self.serve.register_session(server);
+            self.clients.push(client);
+            self.seen.push(Seen::default());
+            let hello = ClientRequest::Hello {
+                client_name: "test".to_owned(),
+                version: PROTOCOL_VERSION,
+            };
+            self.request(self.clients.len() - 1, hello);
+            self.clients.len() - 1
+        }
+
+        fn attach(&mut self, client: usize) {
+            let view = WireViewId(0);
+            self.request(client, ClientRequest::AttachView { view });
+        }
+
+        fn request(&mut self, client: usize, request: ClientRequest) {
+            let id = RequestId(0);
+            self.send(client, FromClient::Request { id, request });
+        }
+
+        fn send(&mut self, client: usize, message: FromClient) {
+            self.serve.handle_client_message(client as ConnId, message);
+            for session in self.serve.sessions.values() {
+                let conn = &session.conn;
+                assert!(conn.places.keys().all(|wire| conn.views.contains_key(wire)));
+            }
+            self.look();
+        }
+
+        /// Let the clients take in what they were sent.
+        fn look(&mut self) {
+            for (id, client) in self.clients.iter().enumerate() {
+                let seen = &mut self.seen[id];
+                seen.renders = 0;
+                while let Ok(Some(message)) = client.try_recv() {
+                    if render_parts(&message).is_none() {
+                        continue;
+                    }
+                    let (view, place, _) = render_place(&message);
+                    let cursors = match &message {
+                        FromServer::Notification(ServerNotification::ViewSnapshot(s)) => &s.cursors,
+                        FromServer::Notification(ServerNotification::ViewDelta(d)) => &d.cursors,
+                        _ => continue,
+                    };
+                    let focused = self.serve.sessions.get(&(id as ConnId));
+                    if focused.and_then(|session| session.conn.focused) == Some(view) {
+                        seen.place = Some(place);
+                        seen.caret = cursors.iter().find(|cursor| cursor.primary).unwrap().line;
+                        seen.renders += 1;
+                    }
+                }
+            }
+        }
+
+        /// The end of a client that hung up.
+        fn hang_up(&mut self, client: usize) {
+            self.serve.remove_session(client as ConnId);
+        }
+
+        fn conn(&self, client: usize) -> &Connection {
+            &self.serve.sessions[&(client as ConnId)].conn
+        }
+
+        fn focused(&self, client: usize) -> WireViewId {
+            self.conn(client).focused.unwrap()
+        }
+
+        fn top(&self, client: usize) -> u64 {
+            self.seen[client].place.unwrap().top_line
+        }
+
+        fn wheel_to(&mut self, client: usize, line: u64) {
+            let serial = self.seen[client].place.unwrap().report + 1;
+            self.send(client, scroll_to(self.focused(client), serial, line));
+        }
+
+        /// The marks and the scroll anchors on the text every test starts on.
+        fn held(&self) -> (usize, usize) {
+            let editor = self.serve.runtime.lua().app_data_ref::<Editor>().unwrap();
+            let text = editor.buffer(self.serve.shared_buffer).unwrap();
+            (text.mark_count(), text.scroll_anchor_count())
+        }
+
+        /// Run what the background has finished, until `done`.
+        fn background_until(&mut self, done: impl Fn(&Self) -> bool) {
+            while !done(self) {
+                self.events.recv_timeout(Duration::from_secs(5)).unwrap();
+                self.serve.drain_background();
+                self.look();
+            }
+        }
+    }
+
+    #[test]
+    fn mirrors_of_different_heights_each_show_the_caret() {
+        let mut stage = Stage::mirrors(&[10, 40]);
+        for _ in 0..45 {
+            stage.send(0, down_key());
+        }
+        assert_eq!((stage.seen[0].caret, stage.seen[1].caret), (45, 45));
+        assert_eq!((stage.top(0), stage.top(1)), (36, 6));
+        for _ in 0..12 {
+            stage.send(1, up_key());
+        }
+        assert_eq!((stage.top(0), stage.top(1)), (33, 6));
+    }
+
+    /// The server settles where a mirror goes and counts that, so that the
+    /// mirror's client does not take it for an edit. The view's own caret
+    /// brings either one back.
+    #[test]
+    fn a_scroll_moves_the_other_mirror() {
+        let mut stage = Stage::mirrors(&[10, 40]);
+        let before = stage.seen[1].place.unwrap();
+        stage.wheel_to(0, 60);
+        assert_eq!((stage.top(0), stage.top(1)), (60, 60));
+        let (own, other) = (stage.seen[0].place.unwrap(), stage.seen[1].place.unwrap());
+        assert_eq!((own.report, other.report), (1, 0));
+        assert_eq!(other.placement, before.placement + 1);
+        assert!(!own.following && !other.following);
+
+        // Nothing is left of the scroll: a motion takes both to the caret, and
+        // an unrelated input of the other client is not a second scroll.
+        stage.send(1, down_key());
+        assert_eq!((stage.top(0), stage.top(1)), (1, 1));
+        stage.wheel_to(1, 30);
+        stage.send(0, resize_to(12));
+        assert_eq!((stage.top(0), stage.top(1)), (30, 30));
+    }
+
+    /// Scrolling to where the window is already ends the following, which its
+    /// mirror has to hear of although no line on its screen changes.
+    #[test]
+    fn a_scroll_that_moves_nothing_reaches_the_other_mirror_once() {
+        let mut stage = Stage::mirrors(&[10, 40]);
+        let elsewhere = stage.join();
+        stage.wheel_to(0, 0);
+        assert_eq!(stage.seen[1].renders, 1);
+        assert!(!stage.seen[1].place.unwrap().following);
+        stage.wheel_to(elsewhere, 5);
+        assert_eq!((stage.seen[0].renders, stage.seen[1].renders), (0, 0));
+    }
+
+    #[test]
+    fn an_edit_above_a_scrolled_window_keeps_its_first_line() {
+        // The second client has a view of its own.
+        let mut stage = Stage::new(&[10, 40]);
+        stage.wheel_to(0, 60);
+        stage.send(1, text_input("one\ntwo\n"));
+        assert_eq!(stage.top(0), 62);
+
+        // A command that waited edits for whoever is looking by then.
+        stage
+            .serve
+            .runtime
+            .exec(
+                r#"iota.command.define("late", function(ctx)
+                     iota.async.sleep(1)
+                     iota.buffers()[1]:insert(0, "three\n")
+                   end)"#,
+            )
+            .unwrap();
+        stage.send(1, execute("late"));
+        assert_eq!(stage.top(0), 62);
+        stage.background_until(|stage| stage.top(0) != 62);
+        assert_eq!(stage.top(0), 63);
+        // Text put before the very first line is on screen where that was.
+        assert_eq!((stage.top(1), stage.seen[1].caret), (0, 3));
+    }
+
+    #[test]
+    fn viewport_answers_for_the_client_typing() {
+        let mut stage = Stage::mirrors(&[10, 40]);
+        stage.send(0, page_down_key());
+        assert_eq!((stage.seen[0].caret, stage.top(0)), (10, 1));
+        stage.send(1, page_down_key());
+        assert_eq!((stage.seen[1].caret, stage.top(1)), (50, 11));
+        stage.send(0, page_down_key());
+        assert_eq!((stage.seen[0].caret, stage.top(0)), (60, 51));
+    }
+
+    /// A command sees the window it scrolls without waiting for the render,
+    /// and where the client scrolled it to.
+    #[test]
+    fn viewport_follows_edits_and_scrolls_of_the_window() {
+        let mut stage = Stage::mirrors(&[10, 40]);
+        stage
+            .serve
+            .runtime
+            .exec(
+                r#"iota.command.define("look", function(ctx)
+                     local view = ctx.view:viewport()
+                     iota.buffers()[1]:insert(0, "one\n")
+                     local edited = ctx.view:viewport()
+                     LOOK = { view.top_line, view.height, edited.top_line }
+                   end)"#,
+            )
+            .unwrap();
+        let looked = |stage: &Stage| -> Vec<u64> {
+            let lua = stage.serve.runtime.lua();
+            lua.globals().get("LOOK").unwrap()
+        };
+        stage.wheel_to(1, 60);
+        stage.send(0, execute("look"));
+        assert_eq!(looked(&stage), [60, 10, 61]);
+        stage.send(1, execute("look"));
+        assert_eq!(looked(&stage), [61, 40, 62]);
+    }
+
+    /// One wire view shown twice has one place, and what is in sight in the
+    /// smaller window is in sight in both.
+    #[test]
+    fn a_view_in_two_windows_is_as_high_as_the_smaller() {
+        let mut stage = Stage::new(&[30]);
+        stage
+            .serve
+            .runtime
+            .exec(
+                r#"iota.command.define("twice", function(ctx)
+                     iota.window.__emit(ctx.client, ctx.view, {
+                       { view = ctx.view, fx = 0, fy = 0, fw = 1, fh = 2 / 3 },
+                       { view = ctx.view, fx = 0, fy = 2 / 3, fw = 1, fh = 1 / 3 },
+                     })
+                   end)"#,
+            )
+            .unwrap();
+        stage.send(0, execute("twice"));
+        assert_eq!(stage.conn(0).rows_of(stage.focused(0)), 9);
+        for _ in 0..12 {
+            stage.send(0, down_key());
+        }
+        assert_eq!(stage.top(0), 4);
+    }
+
+    /// The session's own view, opened a second time by attaching to it: the
+    /// window that is gone does not come back with a split.
+    #[test]
+    fn a_client_mirroring_itself_keeps_the_later_window() {
+        let mut stage = Stage::new(&[24]);
+        stage.wheel_to(0, 60);
+        stage.attach(0);
+        let mirror = stage.focused(0);
+        assert_ne!(Some(mirror), stage.conn(0).own_view);
+        assert_eq!(stage.top(0), 0, "a window opens with the caret in it");
+        stage.wheel_to(0, 90);
+        stage.send(0, execute("split"));
+        let own = stage.conn(0).own_view.unwrap();
+        let conn = stage.conn(0);
+        assert!(!visible_views(conn).iter().any(|&(wire, _)| wire == own));
+        assert_eq!(conn.places.len(), 3);
+    }
+
+    #[test]
+    fn a_closed_window_leaves_no_marks() {
+        let mut stage = Stage::new(&[24]);
+        // The buffer keeps the caret of the last view closed on it.
+        stage.send(0, execute("split"));
+        stage.send(0, execute("close-window"));
+        let alone = stage.held();
+
+        stage.send(0, execute("split"));
+        assert_ne!(stage.held(), alone);
+        stage.send(0, execute("close-window"));
+        assert_eq!(stage.held(), alone, "a closed split");
+
+        let other = stage.join();
+        let two = stage.held();
+        assert_ne!(two, alone);
+        stage.attach(other);
+        let mirrored = stage.held();
+        assert_ne!(mirrored, two);
+        stage.attach(other);
+        assert_eq!(stage.held(), mirrored, "attached again");
+        let view = stage.focused(other);
+        let detach = ClientNotification::DetachView { view };
+        stage.send(other, FromClient::Notification(detach));
+        assert_eq!(stage.held(), two, "detached");
+
+        stage.attach(other);
+        stage.hang_up(other);
+        assert_eq!(stage.held(), alone, "hung up");
+
+        // The mirrored view outlives the client.
+        let other = stage.join();
+        stage.attach(other);
+        stage.send(other, FromClient::Notification(ClientNotification::Goodbye));
+        assert_eq!(stage.held(), alone, "said goodbye");
+        let other = stage.join();
+        stage.attach(other);
+        stage.send(other, execute("quit"));
+        assert_eq!(stage.held(), alone, "quit");
+
+        let other = stage.join();
+        stage.send(other, execute_with("edit", &["/nonexistent/place.txt"]));
+        stage.background_until(|stage| stage.held().1 == alone.1);
+        // The jump list keeps the place the client left.
+        assert_eq!(stage.held().0, alone.0 + 1, "another buffer");
+        assert_eq!(stage.conn(other).places.len(), 1);
+    }
+
+    /// The views of a killed buffer go with it, and so do the marks. Every
+    /// window that showed it goes on elsewhere.
+    #[test]
+    fn a_place_goes_with_its_buffer() {
+        let mut stage = Stage::mirrors(&[10, 40]);
+        stage.send(0, execute("split"));
+        stage.wheel_to(0, 60);
+        stage.send(0, execute_with("kill-buffer", &["!"]));
+        let editor = stage.serve.runtime.lua().app_data_ref::<Editor>().unwrap();
+        assert!(editor.buffer(stage.serve.shared_buffer).is_none());
+        for client in 0..2 {
+            let conn = stage.conn(client);
+            for (wire, _) in visible_views(conn) {
+                assert!(editor.buffer(conn.places[&wire].buffer()).is_some());
+            }
+        }
     }
 
     // ── Slice G-3: splits & windows ───────────────────────────────────────
@@ -6090,7 +6600,15 @@ mod tests {
         // alone, and the epoch `RenderState` carries is the merged one.
         let (runtime, core) = policy_runtime("hello\n");
         let wire = iota_protocol::ViewId(0);
-        let (_, first) = render::render(runtime.lua(), core, wire, None, 0).unwrap();
+        let mut places = HashMap::new();
+        let mut draw = |last| {
+            let lua = runtime.lua();
+            let mut editor = lua.app_data_mut::<Editor>().unwrap();
+            let place = place_of(&mut places, &mut editor, wire, core).unwrap();
+            drop(editor);
+            render::render(lua, core, wire, last, place, 24).unwrap().1
+        };
+        let first = draw(None);
         assert_eq!(first.panel_epoch, 0);
         assert!(render::panel(runtime.lua(), core, wire).is_none());
 
@@ -6100,8 +6618,7 @@ mod tests {
                      anchor = { line = 0, col = 2 }, rows = { "doc" } })"#,
             )
             .unwrap();
-        let (_, second) =
-            render::render(runtime.lua(), core, wire, Some(first.clone()), 0).unwrap();
+        let second = draw(Some(first.clone()));
         assert!(second.panel_epoch > first.panel_epoch);
         let panel = render::panel(runtime.lua(), core, wire).unwrap();
         assert_eq!(panel.view, wire);
@@ -6114,8 +6631,7 @@ mod tests {
 
         // Closing it is a change too — the close must reach the client.
         runtime.exec(r#"iota.panel.close(view, "hover")"#).unwrap();
-        let (_, third) =
-            render::render(runtime.lua(), core, wire, Some(second.clone()), 0).unwrap();
+        let third = draw(Some(second.clone()));
         assert!(third.panel_epoch > second.panel_epoch);
         assert!(render::panel(runtime.lua(), core, wire).is_none());
     }
@@ -6202,7 +6718,7 @@ mod tests {
         // `viewport_rows` spends a row on the window status bar only in a real
         // split (G3-6): a one-window layout draws no status row (the G-3
         // `laststatus=1` rule the TUI paints by), so the survivor of a collapse
-        // must be restamped at the full drawable height. One row short and its
+        // must be taken to have the full drawable height. One row short and its
         // last text row goes permanently unrendered — caught live in the G-4
         // smoke when the `~` past-EOF markers made the missing row visible.
         let (client, server) = in_process();
@@ -8504,6 +9020,7 @@ mod tests {
             srv: Server,
             buffer: BufferId,
             view: CoreViewId,
+            places: HashMap<WireViewId, WindowPlace>,
             last: Option<render::RenderState>,
             idle_tasks: usize,
             opened: Instant,
@@ -8522,7 +9039,6 @@ mod tests {
                         |id: &BufferId| editor.buffer(*id).unwrap().len_bytes() == text.len();
                     let buffer = editor.buffer_ids().find(created).unwrap();
                     let view = editor.open_view(buffer).unwrap();
-                    editor.view_mut(view).unwrap().set_viewport_height(50);
                     (buffer, view)
                 };
                 lua.globals().set("lang", language).unwrap();
@@ -8532,6 +9048,7 @@ mod tests {
                     srv,
                     buffer,
                     view,
+                    places: HashMap::new(),
                     last: None,
                     idle_tasks,
                     opened,
@@ -8541,8 +9058,12 @@ mod tests {
             fn draw(&mut self) {
                 let lua = self.srv.runtime.lua();
                 let last = self.last.take();
+                let wire = iota_protocol::ViewId(1);
+                let mut editor = lua.app_data_mut::<Editor>().unwrap();
+                let place = place_of(&mut self.places, &mut editor, wire, self.view).unwrap();
+                drop(editor);
                 let (message, state) =
-                    render::render(lua, self.view, iota_protocol::ViewId(1), last, 0).unwrap();
+                    render::render(lua, self.view, wire, last, place, 50).unwrap();
                 self.last = Some(state);
                 let message = match message {
                     render::Render::Snapshot(snap) => ServerNotification::ViewSnapshot(snap),

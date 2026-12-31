@@ -542,12 +542,11 @@ impl UserData for ViewHandle {
             },
         );
 
-        // The viewport shape (G1-2): 0-based top line (derived from
-        // `scroll_top`, the same conversion the render path uses) and the
-        // view's row count. Page motions and any package's paging policy are
-        // built from this. No setter — scroll intent flows through motions
-        // (the G1-1 follow-caret clamp moves `scroll_top` at render time) or
-        // `ViewportMoved`, never a direct Lua write.
+        // What is on screen (docs/display.org DV-16), in the window of the
+        // client whose input is running: its 0-based first line and how many
+        // lines it shows. Page motions and any package's paging policy are
+        // built from this. No setter — a window scrolls to follow the caret a
+        // motion moved, or because its client scrolled it.
         methods.add_method("viewport", |lua, this, ()| {
             Self::with_editor(lua, |editor| {
                 let view = editor.view(this.id).ok_or_else(view_closed)?;

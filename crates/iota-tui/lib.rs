@@ -29,8 +29,9 @@ use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
+use iota_client::layout::{Geometry, unwrapped};
 use iota_client::{Client, ClientError};
-use iota_protocol::CursorStyle;
+use iota_protocol::{CursorStyle, ViewId};
 use ratatui::Terminal;
 use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::layout::Position;
@@ -118,6 +119,9 @@ fn event_loop(terminal: &mut Term, client: &mut Client, display: &mut Display) -
         if signal::terminate_requested() {
             return Ok(());
         }
+        if painted != Some(client.revision()) && settle_windows(client).is_err() {
+            break;
+        }
         paint(terminal, client, display, &mut painted)?;
 
         let wait = if std::mem::take(&mut settling) {
@@ -140,9 +144,9 @@ fn event_loop(terminal: &mut Term, client: &mut Client, display: &mut Display) -
                         }
                     }
                 }
-                // G1-5: mirror the new size to the server so `View::viewport_height`
-                // (and the F-5 layout window) tracks the terminal instead of
-                // staying pinned at whatever was last reported.
+                // G1-5: mirror the new size to the server so the F-5 layout
+                // windows track the terminal instead of staying pinned at
+                // whatever was last reported.
                 Event::Resize(width, height) => {
                     // The next draw adopts the new size, and is owed even when
                     // the terminal is too short to report one.
@@ -197,6 +201,38 @@ fn event_loop(terminal: &mut Term, client: &mut Client, display: &mut Display) -
         }
     }
     ended(client)
+}
+
+/// Fit every window to the text it is about to show (docs/display.org DV-14),
+/// so that what is painted, clicked and scrolled is at one position. When that
+/// is news to the server, wait for the lines around it.
+fn settle_windows(client: &mut Client) -> Result<(), ClientError> {
+    let windows = client.layout().map(|layout| layout.windows.clone());
+    for window in windows.into_iter().flatten() {
+        while settle(client, window.view)? {
+            catch_up(client)?;
+        }
+    }
+    Ok(())
+}
+
+/// [`Client::settle`] for the window showing `view`.
+fn settle(client: &Client, view: ViewId) -> Result<bool, ClientError> {
+    lay_out(client, view, |g| client.settle(view, g))
+}
+
+/// Do `act` with what the window showing `view` looks like laid out; false for
+/// a view that was never rendered.
+fn lay_out(
+    client: &Client,
+    view: ViewId,
+    act: impl FnOnce(&Geometry) -> Result<bool, ClientError>,
+) -> Result<bool, ClientError> {
+    let rows = client
+        .layout()
+        .map_or(0, |layout| mouse::text_rows(layout, view));
+    let state = client.view(view);
+    state.map_or(Ok(false), |state| unwrapped(state, rows, act))
 }
 
 /// Paint the cached state unless the screen already shows it: a frame costs as
@@ -295,18 +331,12 @@ fn forward_mouse(
         return Ok(());
     }
 
-    if let Some(direction) = mouse::wheel_direction(mouse.kind) {
-        // The wheel scrolls the hovered window from its own cached `top_line`.
-        // Focus itself never changes here (hover ≠ click) — the server's
-        // caret-moved gate (G1-1) leaves the caret alone regardless of which
-        // view scrolled.
-        let target = hovered.and_then(|view| client.view(view).map(|state| (view, state.top_line)));
-        if let Some((view, top_line)) = target {
-            let first_line = mouse::wheel_target(top_line, direction);
-            let line_count = client
-                .layout()
-                .map_or(0, |layout| mouse::text_rows(layout, view));
-            client.scroll_to(view, first_line, line_count)?;
+    if let Some(rows) = mouse::wheel_rows(mouse.kind) {
+        // Focus itself never changes here (hover ≠ click), nor does the caret:
+        // the window stays where it is scrolled to until the caret moves.
+        if let Some(view) = hovered
+            && lay_out(client, view, |g| client.wheel(view, rows, g))?
+        {
             catch_up(client)?;
         }
     } else if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
@@ -325,6 +355,7 @@ fn forward_mouse(
                 &window,
                 split,
                 view_state,
+                client.top_line(window.view),
                 mouse.column,
                 mouse.row,
                 display.tab_width(),
@@ -502,7 +533,7 @@ mod tests {
         ClientNotification, FromClient, FromServer, HelloResult, Layout, LineUpdate, Modifiers,
         MouseKind, PROTOCOL_VERSION, Panel, PanelAnchor, PanelRow, Place, RequestId,
         ServerNotification, ServerResponse, ServerTransport, StyleId, StyledSpan, ViewDelta,
-        ViewId, ViewSnapshot, Window, WindowId, in_process,
+        ViewSnapshot, Window, WindowId, in_process,
     };
     use ratatui::backend::TestBackend;
     use ratatui::layout::Rect;
@@ -641,6 +672,7 @@ mod tests {
         }
 
         fn repaint(&mut self) {
+            settle_windows(&mut self.client).unwrap();
             paint(
                 &mut self.terminal,
                 &self.client,
@@ -768,6 +800,35 @@ mod tests {
             matches!(sent[..], [ClientNotification::ViewportMoved { .. }]),
             "{sent:?}"
         );
+    }
+
+    /// The render of another change can come before the answer to a turn of the
+    /// wheel. It is of the place the window had, and so are the clicks on it.
+    #[test]
+    fn a_turn_not_yet_answered_leaves_the_text_and_its_lines_in_place() {
+        let view = ViewId(1);
+        let messages = vec![
+            snapshot(view, &["abc", "def"]),
+            ServerNotification::LayoutUpdate(Layout {
+                windows: vec![window(1, view, (0, 0), (30, 4))],
+                focused: view,
+            }),
+        ];
+        let mut painted = Painted::showing(messages, (30, 5));
+        painted.mouse(MouseEventKind::ScrollDown, KeyModifiers::NONE, 5, 1);
+        painted.repaint();
+        assert_eq!(painted.cells(4, 0, 3), "abc");
+        assert_eq!(painted.click(4, 1), [text_click(1, 0)]);
+
+        let mut answer = snapshot(view, &["abc", "def"]);
+        if let ServerNotification::ViewSnapshot(answer) = &mut answer {
+            answer.lines.remove(0);
+            (answer.place.top_line, answer.place.report) = (1, 1);
+        }
+        painted.apply(vec![answer]);
+        painted.repaint();
+        assert_eq!(painted.cells(4, 0, 3), "def");
+        assert_eq!(painted.click(4, 0), [text_click(1, 0)]);
     }
 
     #[test]

@@ -534,6 +534,8 @@ pub(crate) struct WinRect {
     /// The layout window's id; `None` for the pre-layout fallback window.
     pub id: Option<u64>,
     pub view: ViewId,
+    /// The first line of the text.
+    pub top_line: u64,
     pub x: f32,
     pub y: f32,
     pub w: f32,
@@ -552,11 +554,16 @@ pub(crate) struct WinRect {
 }
 
 impl WinRect {
-    /// This window with the gutter `view` needs in it, in the TUI's cells.
-    fn with_gutter(self, view: Option<&ViewState>, m: CellMetrics) -> Self {
+    /// This window over `view` from its line `top_line` on, with the gutter that
+    /// needs, in the TUI's cells.
+    fn showing(self, view: Option<(&ViewState, u64)>, m: CellMetrics) -> Self {
+        let Some((view, top_line)) = view else {
+            return self;
+        };
         let (columns, rows) = text_cells(&self, m);
-        let cells = view.map_or(0, |view| gutter_cells(view, view.top_line, rows, columns));
+        let cells = gutter_cells(view, top_line, rows, columns);
         WinRect {
+            top_line,
             gutter_w: f32::from(cells) * m.cell_w,
             ..self
         }
@@ -628,20 +635,22 @@ impl WinRect {
 /// exist only in a real split (`windows.len() >= 2`): a never-split
 /// connection's viewport is stamped at full drawable height, so a solo
 /// status row would cover the last text line the server renders. `view_of` is
-/// asked for each window's view, whose line numbers size the gutter.
+/// asked for each window's view and its first line, whose numbers size the
+/// gutter.
 pub(crate) fn layout_win_rects<'a>(
     layout: Option<&Layout>,
     fallback: Option<ViewId>,
     m: CellMetrics,
     width: f32,
     layout_h: f32,
-    view_of: impl Fn(ViewId) -> Option<&'a ViewState>,
+    view_of: impl Fn(ViewId) -> Option<(&'a ViewState, u64)>,
 ) -> Vec<WinRect> {
     let Some(layout) = layout.filter(|layout| !layout.windows.is_empty()) else {
         return fallback.map_or_else(Vec::new, |view| {
             let win = WinRect {
                 id: None,
                 view,
+                top_line: 0,
                 x: 0.0,
                 y: 0.0,
                 w: width,
@@ -651,7 +660,7 @@ pub(crate) fn layout_win_rects<'a>(
                 edge: width,
                 focused: true,
             };
-            vec![win.with_gutter(view_of(view), m)]
+            vec![win.showing(view_of(view), m)]
         });
     };
     let split = layout.windows.len() >= 2;
@@ -672,6 +681,7 @@ pub(crate) fn layout_win_rects<'a>(
             let win = WinRect {
                 id: Some(window.id.0),
                 view: window.view,
+                top_line: 0,
                 x,
                 y,
                 w,
@@ -685,9 +695,16 @@ pub(crate) fn layout_win_rects<'a>(
                 },
                 focused: window.view == layout.focused,
             };
-            Some(win.with_gutter(view_of(window.view), m))
+            Some(win.showing(view_of(window.view), m))
         })
         .collect()
+}
+
+/// The rows of text in the window showing `view`: the smaller one's when two
+/// show it, because they have one position. `None` when none does.
+pub(crate) fn rows_of(wins: &[WinRect], view: ViewId, m: CellMetrics) -> Option<u32> {
+    let shown = wins.iter().filter(|win| win.view == view);
+    shown.map(|win| u32::from(text_cells(win, m).1)).min()
 }
 
 /// The window whose rect contains pixel `(px, py)`, or `None` outside every
@@ -722,19 +739,17 @@ pub(crate) struct PaintedPanel {
 }
 
 impl PaintedPanel {
-    /// Lay `panel` out in `win`, whose text starts at line `top_line`:
-    /// `anchor_x` maps the anchor's line and column to px from the text's left
+    /// Lay `panel` out in `win`: `anchor_x` maps the anchor's line and column to px from the text's left
     /// edge, `shape` shapes one row. `None` when the anchor is off screen
     /// or there is no room for a row.
     pub fn lay_out(
         panel: &Panel,
         win: &WinRect,
-        top_line: u64,
         m: CellMetrics,
         anchor_x: impl FnOnce(u64, u64) -> f32,
         shape: impl FnMut(&[StyledSpan]) -> glyphon::Buffer,
     ) -> Option<Self> {
-        let spot = panel_spot(panel.anchor, win, top_line, m, anchor_x)?;
+        let spot = panel_spot(panel.anchor, win, m, anchor_x)?;
         let mut rows = panel.rows.clone();
         let spans = rows.iter().map(|row| row.spans.as_slice());
         let mut buffers: Vec<glyphon::Buffer> = spans.map(shape).collect();
@@ -816,8 +831,8 @@ pub(crate) fn panel_at(panels: &[PaintedPanel], px: f32, py: f32) -> Option<&Pai
 }
 
 /// Whether `panel` has a place in `win`, for a reader that needs no geometry.
-pub(crate) fn panel_shows(panel: &Panel, win: &WinRect, top_line: u64, m: CellMetrics) -> bool {
-    panel_spot(panel.anchor, win, top_line, m, |_, _| 0.0)
+pub(crate) fn panel_shows(panel: &Panel, win: &WinRect, m: CellMetrics) -> bool {
+    panel_spot(panel.anchor, win, m, |_, _| 0.0)
         .and_then(|spot| panel_rect(win, m, spot, 0.0, panel.rows.len()))
         .is_some()
 }
@@ -836,7 +851,6 @@ fn text_cells(win: &WinRect, m: CellMetrics) -> (u16, u16) {
 fn panel_spot(
     anchor: PanelAnchor,
     win: &WinRect,
-    top_line: u64,
     m: CellMetrics,
     anchor_x: impl FnOnce(u64, u64) -> f32,
 ) -> Option<PanelSpot> {
@@ -844,7 +858,7 @@ fn panel_spot(
         return Some(PanelSpot::Echo);
     };
     let (columns, rows) = text_cells(win, m);
-    let row = u16::try_from(line.checked_sub(top_line)?).ok()?;
+    let row = u16::try_from(line.checked_sub(win.top_line)?).ok()?;
     if row >= rows {
         return None;
     }
@@ -1329,7 +1343,7 @@ mod tests {
 
     // ── Layout window rects and hit-testing (GC-4) ──────────────────────
 
-    use iota_protocol::{Window, WindowId};
+    use iota_protocol::{Place, Window, WindowId};
 
     const M: CellMetrics = CellMetrics {
         cell_w: 10.0,
@@ -1352,7 +1366,7 @@ mod tests {
     }
 
     /// Windows whose views have not been sent yet.
-    fn unsent(_: ViewId) -> Option<&'static ViewState> {
+    fn unsent(_: ViewId) -> Option<(&'static ViewState, u64)> {
         None
     }
 
@@ -1438,13 +1452,27 @@ mod tests {
         assert!(win_at(&wins, 1001.0, 50.0).is_none());
     }
 
+    #[test]
+    fn two_windows_of_a_view_are_laid_out_for_the_smaller() {
+        let l = layout(
+            vec![window(1, V1, 0, 0, 50, 12), window(2, V1, 0, 12, 50, 8)],
+            V1,
+        );
+        let wins = layout_win_rects(Some(&l), None, M, 500.0, 400.0, unsent);
+        assert_eq!(rows_of(&wins, V1, M), Some(7));
+        assert_eq!(rows_of(&wins, V2, M), None);
+    }
+
     // ── The gutter, fills and signs (docs/display.org DV-5, DV-6) ───────
 
     /// A view of the last lines of a buffer of `lines`, `rows` of them.
     fn end_of(lines: u64, rows: u64) -> ViewState {
         let top_line = lines.saturating_sub(rows);
         ViewState {
-            top_line,
+            place: Place {
+                top_line,
+                ..Place::default()
+            },
             lines: (top_line..lines).map(|line| (line, vec![])).collect(),
             ..ViewState::default()
         }
@@ -1452,14 +1480,16 @@ mod tests {
 
     /// The only window of a client `width` px wide and 12 rows high.
     fn solo(view: &ViewState, width: f32) -> WinRect {
-        layout_win_rects(None, Some(V1), M, width, 240.0, |_| Some(view))[0]
+        layout_win_rects(None, Some(V1), M, width, 240.0, |_| {
+            Some((view, view.place.top_line))
+        })[0]
     }
 
     #[test]
     fn the_gutter_is_the_same_width_in_both_clients() {
         for (lines, cells) in [(9, 4), (999, 4), (10_000, 6)] {
             let view = end_of(lines, 12);
-            assert_eq!(gutter_cells(&view, view.top_line, 12, 80), cells);
+            assert_eq!(gutter_cells(&view, view.place.top_line, 12, 80), cells);
             let win = solo(&view, 800.0);
             assert_eq!(win.gutter_w, f32::from(cells) * M.cell_w, "{lines} lines");
             assert_eq!((win.x, win.w), (0.0, 800.0));
@@ -1487,7 +1517,10 @@ mod tests {
         );
         // Eleven rows, above the status row.
         let (short, long) = (end_of(9, 11), end_of(10_000, 11));
-        let view_of = |view| Some(if view == V1 { &short } else { &long });
+        let view_of = |view| {
+            let state = if view == V1 { &short } else { &long };
+            Some((state, state.place.top_line))
+        };
         let wins = layout_win_rects(Some(&l), None, M, 1000.0, 240.0, view_of);
         assert_eq!((wins[0].text_x(), wins[0].text_w()), (40.0, 460.0));
         assert_eq!((wins[1].text_x(), wins[1].text_w()), (560.0, 440.0));
@@ -1552,7 +1585,7 @@ mod tests {
         );
         let view = end_of(9, 11);
         // 100 cells and 7 px, and 10 rows of the next window's height.
-        let wins = layout_win_rects(Some(&l), None, M, 1007.0, 240.0, |_| Some(&view));
+        let wins = layout_win_rects(Some(&l), None, M, 1007.0, 240.0, |_| Some((&view, 0)));
         assert_eq!((wins[0].edge, wins[1].edge), (500.0, 1007.0));
         // The text keeps to its cells.
         assert_eq!((wins[1].w, wins[1].text_w()), (500.0, 460.0));
@@ -1701,14 +1734,16 @@ mod tests {
         let (width, height) = (columns as f32 * M.cell_w, rows as f32 * M.line_h);
         // No line of the gallery has a number too wide for the least gutter.
         let view = ViewState::default();
-        let wins = layout_win_rects(layout.as_ref(), None, M, width, height, |_| Some(&view));
+        let wins = layout_win_rects(layout.as_ref(), None, M, width, height, |_| {
+            Some((&view, 0))
+        });
         (panel.unwrap(), wins[0])
     }
 
     #[test]
     fn the_gallery_panel_sits_where_the_tui_puts_it() {
         let (panel, win) = gallery_panel();
-        let spot = panel_spot(panel.anchor, &win, 0, M, |_, col| col as f32 * M.cell_w).unwrap();
+        let spot = panel_spot(panel.anchor, &win, M, |_, col| col as f32 * M.cell_w).unwrap();
         let width = panel
             .rows
             .iter()
@@ -1733,7 +1768,7 @@ mod tests {
         panel.anchor = PanelAnchor::EchoArea;
         let unshaped =
             |_: &[StyledSpan]| glyphon::Buffer::new_empty(glyphon::Metrics::new(16.0, M.line_h));
-        let painted = PaintedPanel::lay_out(&panel, &win, 0, M, |_, _| 0.0, unshaped).unwrap();
+        let painted = PaintedPanel::lay_out(&panel, &win, M, |_, _| 0.0, unshaped).unwrap();
         assert_eq!(painted.text_x, 5.0);
         assert_eq!(painted.rect, [0.0, 140.0, 25.0, 80.0]);
     }
@@ -1744,11 +1779,11 @@ mod tests {
         let unshaped =
             |_: &[StyledSpan]| glyphon::Buffer::new_empty(glyphon::Metrics::new(16.0, M.line_h));
         let at = |x| move |_, _| x;
-        let inside = PaintedPanel::lay_out(&panel, &win, 0, M, at(250.0), unshaped).unwrap();
+        let inside = PaintedPanel::lay_out(&panel, &win, M, at(250.0), unshaped).unwrap();
         let [x, y, w, h] = inside.rect;
         assert_eq!(inside.frame, [x - 1.0, y - 1.0, w + 2.0, h + 2.0]);
         panel.anchor = PanelAnchor::EchoArea;
-        let edge = PaintedPanel::lay_out(&panel, &win, 0, M, at(0.0), unshaped).unwrap();
+        let edge = PaintedPanel::lay_out(&panel, &win, M, at(0.0), unshaped).unwrap();
         let [x, y, w, h] = edge.rect;
         assert_eq!(x, win.x);
         assert_eq!(edge.frame, [x, y - 1.0, w + 1.0, h + 2.0]);
@@ -1759,6 +1794,7 @@ mod tests {
         let win = WinRect {
             id: Some(2),
             view: V2,
+            top_line: 10,
             x: 200.0,
             y: 100.0,
             w: 200.0,
@@ -1769,7 +1805,7 @@ mod tests {
             focused: false,
         };
         let text = |line| PanelAnchor::Text { line, col: 9 };
-        let spot = |line, x: f32| panel_spot(text(line), &win, 10, M, |_, _| x);
+        let spot = |line, x: f32| panel_spot(text(line), &win, M, |_, _| x);
         assert_eq!(spot(11, 50.0), Some(PanelSpot::Cell { col: 9, row: 1 }));
         // Left of the scrolled text and past the right edge.
         assert_eq!(spot(11, -30.0), Some(PanelSpot::Cell { col: 4, row: 1 }));
@@ -1794,6 +1830,7 @@ mod tests {
         let win = WinRect {
             id: None,
             view: V1,
+            top_line: 0,
             x: 200.0,
             y: 0.0,
             w: 100.0,

@@ -132,6 +132,7 @@ pub fn draw(frame: &mut Frame, client: &Client, display: &mut Display) {
                     area,
                     id,
                     view,
+                    client.top_line(id),
                     |id| client.style(id),
                     status,
                     client.panel(id),
@@ -155,7 +156,7 @@ pub fn draw(frame: &mut Frame, client: &Client, display: &mut Display) {
 ///
 /// Per-window status rows appear only in a real split (two or more windows) —
 /// vim's `laststatus=1`. This is a contract with the server, not just taste:
-/// it stamps a never-split connection's `viewport_height` at the full
+/// it takes a never-split connection's window to have the full
 /// drawable height and only subtracts the status row for real splits, and
 /// every connection gets a one-window `LayoutUpdate` at Hello — a solo status
 /// row would hide the last text line the server renders.
@@ -185,6 +186,7 @@ fn draw_layout(
             rect,
             window.view,
             view,
+            client.top_line(window.view),
             |id| client.style(id),
             focused,
             split,
@@ -238,6 +240,7 @@ fn draw_window(
     rect: Rect,
     view_id: ViewId,
     view: &ViewState,
+    top_line: u64,
     style_of: impl Fn(StyleId) -> ProtoStyle,
     focused: bool,
     split: bool,
@@ -251,7 +254,9 @@ fn draw_window(
     };
     let text_area = Rect::new(rect.x, rect.y, rect.width, text_height);
 
-    let caret = paint_text_area(frame, text_area, view_id, view, &style_of, panel, display);
+    let caret = paint_text_area(
+        frame, text_area, view_id, view, top_line, &style_of, panel, display,
+    );
 
     if split {
         let status_area = Rect::new(rect.x, rect.y + text_height, rect.width, 1);
@@ -282,6 +287,7 @@ pub fn draw_view(
     area: Rect,
     view_id: ViewId,
     view: &ViewState,
+    top_line: u64,
     style_of: impl Fn(StyleId) -> ProtoStyle,
     status: &str,
     panel: Option<&Panel>,
@@ -291,7 +297,9 @@ pub fn draw_view(
     let text_area = Rect::new(area.x, area.y, area.width, text_height);
     let status_area = Rect::new(area.x, area.y + text_height, area.width, 1).intersection(area);
 
-    let caret = paint_text_area(frame, text_area, view_id, view, &style_of, panel, display);
+    let caret = paint_text_area(
+        frame, text_area, view_id, view, top_line, &style_of, panel, display,
+    );
     frame.render_widget(chrome(status, display.tab_width()), status_area);
 
     if let Some(position) = caret {
@@ -300,46 +308,54 @@ pub fn draw_view(
 }
 
 /// Paint one window's text area — the part `draw_view` and `draw_window`
-/// share: settle the view's horizontal scroll on the primary caret (DP-16),
+/// share, from line `top_line` on: settle the view's horizontal scroll on the primary caret (DP-16),
 /// then the text from that scroll, the panel over it, and return the caret's
 /// screen position. The scroll settles before anything paints so the text,
 /// the panel anchor and the caret all read the one value this frame.
+#[allow(clippy::too_many_arguments)]
 fn paint_text_area(
     frame: &mut Frame,
     text_area: Rect,
     view_id: ViewId,
     view: &ViewState,
+    top_line: u64,
     style_of: &impl Fn(StyleId) -> ProtoStyle,
     panel: Option<&Panel>,
     display: &mut Display,
 ) -> Option<Position> {
     let tab_width = display.tab_width();
-    let text_width = text_area.width.saturating_sub(gutter_in(view, text_area));
-    let left_col = match caret_cell(view, text_area, tab_width) {
+    let text_width = text_area
+        .width
+        .saturating_sub(gutter_in(view, top_line, text_area));
+    let left_col = match caret_cell(view, top_line, text_area, tab_width) {
         Some((column, _)) => display.ensure_visible(view_id, column, text_width),
         None => display.left_col(view_id),
     };
 
-    render_text(frame, text_area, view, style_of, tab_width, left_col);
+    render_text(
+        frame, text_area, view, top_line, style_of, tab_width, left_col,
+    );
     if let Some(panel) = panel
-        && let Some(rect) = draw_panel(frame, text_area, view, panel, style_of, tab_width, left_col)
+        && let Some(rect) = draw_panel(
+            frame, text_area, view, top_line, panel, style_of, tab_width, left_col,
+        )
     {
         let serial = panel.serial;
         display
             .panels
             .insert(view_id, PaintedPanel { rect, serial });
     }
-    cursor_position(view, text_area, tab_width, left_col)
+    cursor_position(view, top_line, text_area, tab_width, left_col)
 }
 
 /// The gutter `text_area` paints (`iota_client::gutter`), shared with the
 /// caret, the panel anchor and the mouse so they can never disagree.
-pub(crate) fn gutter_in(view: &ViewState, text_area: Rect) -> u16 {
-    gutter_cells(view, view.top_line, text_area.height, text_area.width)
+pub(crate) fn gutter_in(view: &ViewState, top_line: u64, text_area: Rect) -> u16 {
+    gutter_cells(view, top_line, text_area.height, text_area.width)
 }
 
 /// Paint `view`'s buffer text into `text_area`, one row per screen line
-/// starting at `view.top_line`, behind a line-number gutter (G4-3). A row
+/// starting at `top_line`, behind a line-number gutter (G4-3). A row
 /// whose line is present in the cache gets its 1-based number, right-aligned
 /// and dimmed, and its sign in the gutter's last column; a row absent from the
 /// cache is past the buffer's end — the server's snapshot sends a `LineUpdate`
@@ -357,17 +373,18 @@ fn render_text(
     frame: &mut Frame,
     text_area: Rect,
     view: &ViewState,
+    top_line: u64,
     style_of: impl Fn(StyleId) -> ProtoStyle,
     tab_width: u16,
     left_col: u16,
 ) {
-    let gutter = gutter_in(view, text_area);
+    let gutter = gutter_in(view, top_line, text_area);
     let text_width = text_area.width.saturating_sub(gutter);
 
     let mut lines: Vec<Line> = Vec::with_capacity(text_area.height as usize);
     let mut fills: Vec<Option<Color>> = Vec::with_capacity(text_area.height as usize);
     for row in 0..u64::from(text_area.height) {
-        let index = view.top_line + row;
+        let index = top_line + row;
         let present = view.lines.get(&index);
         let hints = view.line_hints.get(&index).map_or(&[][..], Vec::as_slice);
         fills.push(fill_color(hints, &style_of));
@@ -529,10 +546,12 @@ fn sign_span(
 /// the panel reads as a solid block. A text anchor shifts by
 /// the window's horizontal scroll like the caret does; rows paint the way text
 /// does, so their widths are measured on what is painted.
+#[allow(clippy::too_many_arguments)]
 fn draw_panel(
     frame: &mut Frame,
     text_area: Rect,
     view: &ViewState,
+    top_line: u64,
     panel: &Panel,
     style_of: &impl Fn(StyleId) -> ProtoStyle,
     tab_width: u16,
@@ -543,11 +562,11 @@ fn draw_panel(
     }
     let spot = match panel.anchor {
         PanelAnchor::Text { line, col } => {
-            let row = line.checked_sub(view.top_line)?;
+            let row = line.checked_sub(top_line)?;
             if row >= u64::from(text_area.height) {
                 return None;
             }
-            let gutter = gutter_in(view, text_area);
+            let gutter = gutter_in(view, top_line, text_area);
             let line_text = view.line_text(line);
             let column = width::display_column(&line_text, col, tab_width).saturating_sub(left_col);
             let max_col = text_area.width.saturating_sub(gutter).saturating_sub(1);
@@ -647,9 +666,14 @@ fn paint_fills(frame: &mut Frame, area: Rect, fills: &[Option<Color>]) {
 /// is scrolled out of the vertical viewport. The column converts the wire's
 /// char-scalar cursor column to an actual display column (G4-2) over the
 /// caret line's cached text, tabs at stops of `tab_width`.
-fn caret_cell(view: &ViewState, text_area: Rect, tab_width: u16) -> Option<(u16, u16)> {
+fn caret_cell(
+    view: &ViewState,
+    top_line: u64,
+    text_area: Rect,
+    tab_width: u16,
+) -> Option<(u16, u16)> {
     let cursor = view.primary_cursor()?;
-    let row = cursor.line.checked_sub(view.top_line)?;
+    let row = cursor.line.checked_sub(top_line)?;
     if row >= u64::from(text_area.height) {
         return None;
     }
@@ -667,12 +691,13 @@ fn caret_cell(view: &ViewState, text_area: Rect, tab_width: u16) -> Option<(u16,
 /// off-screen.
 fn cursor_position(
     view: &ViewState,
+    top_line: u64,
     text_area: Rect,
     tab_width: u16,
     left_col: u16,
 ) -> Option<Position> {
-    let (column, row) = caret_cell(view, text_area, tab_width)?;
-    let gutter = gutter_in(view, text_area);
+    let (column, row) = caret_cell(view, top_line, text_area, tab_width)?;
+    let gutter = gutter_in(view, top_line, text_area);
     let max_col = text_area.width.saturating_sub(gutter).saturating_sub(1);
     let x = text_area.x + gutter + column.saturating_sub(left_col).min(max_col);
     let y = text_area.y + row;
@@ -733,7 +758,10 @@ mod tests {
             }],
         );
         ViewState {
-            top_line,
+            place: Place {
+                top_line,
+                ..Default::default()
+            },
             lines,
             cursors: vec![CursorMarker {
                 line: top_line,
@@ -763,7 +791,10 @@ mod tests {
             );
         }
         ViewState {
-            top_line,
+            place: Place {
+                top_line,
+                ..Default::default()
+            },
             lines,
             cursors: vec![CursorMarker {
                 line: cursor_line,
@@ -790,6 +821,7 @@ mod tests {
                     frame.area(),
                     ViewId(1),
                     &view,
+                    view.place.top_line,
                     |_| ProtoStyle::default(),
                     "-- INSERT --",
                     None,
@@ -812,7 +844,7 @@ mod tests {
         // 12x3 area → text_area height 2. Caret at (line 0, col 2), top_line 0.
         // Gutter width 4 (only line 0 present); display column of "ab" is 2.
         let text_area = Rect::new(0, 0, 12, 2);
-        let pos = cursor_position(&view("abc", 0, 2), text_area, 8, 0).unwrap();
+        let pos = cursor_position(&view("abc", 0, 2), 0, text_area, 8, 0).unwrap();
         assert_eq!(pos, Position::new(6, 0));
     }
 
@@ -825,7 +857,9 @@ mod tests {
             column: 0,
             primary: true,
         }];
-        assert!(cursor_position(&view, Rect::new(0, 0, 12, 2), 8, 0).is_none());
+        assert!(
+            cursor_position(&view, view.place.top_line, Rect::new(0, 0, 12, 2), 8, 0).is_none()
+        );
     }
 
     #[test]
@@ -834,7 +868,7 @@ mod tests {
         // wide, minus a 4-wide gutter leaves 8 text cells) clamps the caret
         // to the last cell rather than rendering off-screen.
         let pos =
-            cursor_position(&view("abcdefghij", 0, 999), Rect::new(0, 0, 12, 2), 8, 0).unwrap();
+            cursor_position(&view("abcdefghij", 0, 999), 0, Rect::new(0, 0, 12, 2), 8, 0).unwrap();
         assert_eq!(pos, Position::new(11, 0));
     }
 
@@ -856,6 +890,7 @@ mod tests {
                     frame.area(),
                     ViewId(1),
                     view,
+                    view.place.top_line,
                     |_| ProtoStyle::default(),
                     "",
                     None,
@@ -922,7 +957,6 @@ mod tests {
             ],
         );
         let view = ViewState {
-            top_line: 0,
             lines,
             ..Default::default()
         };
@@ -934,6 +968,7 @@ mod tests {
                     frame.area(),
                     ViewId(1),
                     &view,
+                    view.place.top_line,
                     |id| ProtoStyle {
                         bold: id == StyleId(1),
                         ..ProtoStyle::default()
@@ -1073,6 +1108,7 @@ mod tests {
                     frame.area(),
                     ViewId(1),
                     &view,
+                    view.place.top_line,
                     |_| ProtoStyle::default(),
                     "",
                     Some(&panel),
@@ -1196,6 +1232,7 @@ mod tests {
                     frame.area(),
                     ViewId(1),
                     &view("x", 0, 0),
+                    0,
                     |_| ProtoStyle::default(),
                     "a\x1b[2Jb",
                     None,
@@ -1217,6 +1254,7 @@ mod tests {
                     frame.area(),
                     ViewId(1),
                     &view("text", 0, 0),
+                    0,
                     |_| ProtoStyle::default(),
                     "closed one\n  7 two",
                     None,
@@ -1312,6 +1350,7 @@ mod tests {
                     frame.area(),
                     ViewId(1),
                     &view("abc", 0, 0),
+                    0,
                     |_| ProtoStyle::default(),
                     "ok",
                     Some(&panel),
@@ -1692,6 +1731,7 @@ mod tests {
                     frame.area(),
                     ViewId(1),
                     &view,
+                    view.place.top_line,
                     |_| ProtoStyle::default(),
                     "",
                     None,
@@ -1728,6 +1768,7 @@ mod tests {
                     frame.area(),
                     ViewId(1),
                     &view,
+                    view.place.top_line,
                     |_| ProtoStyle::default(),
                     "",
                     None,
@@ -1768,7 +1809,6 @@ mod tests {
             ],
         );
         let view = ViewState {
-            top_line: 0,
             lines,
             cursors: vec![CursorMarker {
                 line: 0,
@@ -1785,6 +1825,7 @@ mod tests {
                     frame.area(),
                     ViewId(1),
                     &view,
+                    view.place.top_line,
                     |_| ProtoStyle::default(),
                     "",
                     None,
@@ -1814,6 +1855,7 @@ mod tests {
                     frame.area(),
                     ViewId(1),
                     &view,
+                    view.place.top_line,
                     |_| ProtoStyle::default(),
                     "",
                     None,
@@ -1859,6 +1901,7 @@ mod tests {
                     frame.area(),
                     ViewId(1),
                     &view,
+                    view.place.top_line,
                     |_| ProtoStyle::default(),
                     "",
                     Some(&panel),
@@ -1904,6 +1947,7 @@ mod tests {
                     frame.area(),
                     ViewId(1),
                     &view("", 0, 0),
+                    0,
                     |id| ProtoStyle {
                         bg: (id.0 != 0).then_some(Rgb {
                             r: id.0 as u8,
@@ -1962,6 +2006,7 @@ mod tests {
                     frame.area(),
                     ViewId(1),
                     &view,
+                    view.place.top_line,
                     |_| ProtoStyle::default(),
                     "",
                     Some(&panel),
@@ -1991,6 +2036,7 @@ mod tests {
                     frame.area(),
                     ViewId(1),
                     &view,
+                    view.place.top_line,
                     |_| ProtoStyle::default(),
                     "",
                     None,

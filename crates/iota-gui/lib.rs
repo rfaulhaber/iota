@@ -37,6 +37,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use iota_client::gutter::{has_line_numbers, view_label};
+use iota_client::layout::{Geometry, unwrapped};
 use iota_client::{Client, ClientError, ViewState};
 use iota_protocol::{
     ClientResponse, CursorShape, FromServer, KeyEvent, Modifiers, PanelAnchor, Rgb,
@@ -421,8 +422,28 @@ fn client_win_rects(
         m,
         width,
         layout_h,
-        |view| client.view(view),
+        |view| {
+            client
+                .view(view)
+                .map(|state| (state, client.top_line(view)))
+        },
     )
+}
+
+/// Do `act` with what the window of `wins` showing `view` looks like laid out.
+/// Nothing for a view that is not shown, or that the server has not rendered.
+fn lay_out(
+    client: &Client,
+    wins: &[paint::WinRect],
+    view: ViewId,
+    m: metrics::CellMetrics,
+    act: impl FnOnce(&Geometry) -> Result<bool, ClientError>,
+) -> Result<(), ClientError> {
+    let rows = paint::rows_of(wins, view, m);
+    if let (Some(rows), Some(state)) = (rows, client.view(view)) {
+        unwrapped(state, rows, act)?;
+    }
+    Ok(())
 }
 
 /// The line and char column under pixel `(px, py)` of `win`, whose text is
@@ -441,7 +462,7 @@ fn text_cell(
     if down >= win.text_h {
         return None;
     }
-    let line = view.top_line + (down / line_h) as u64;
+    let line = win.top_line + (down / line_h) as u64;
     let column = match view.lines.get(&line) {
         Some(spans) if px >= win.text_x() => column_at(line, spans, px - win.origin_x(left)),
         _ => 0,
@@ -491,7 +512,7 @@ fn access_win(
         lines,
         panel: client
             .panel(win.view)
-            .filter(|panel| panels_show && paint::panel_shows(panel, win, view.top_line, m))
+            .filter(|panel| panels_show && paint::panel_shows(panel, win, m))
             .map(|panel| access::AccessPanel {
                 rows: panel
                     .rows
@@ -628,6 +649,21 @@ impl App<'_> {
         client_win_rects(self.client, m, gfx.config.width as f32, layout_h)
     }
 
+    /// Fit every window to the text it is about to show (docs/display.org
+    /// DV-14), before anything reads where it is scrolled to. Never waits for
+    /// the server: the window is painted with what is here.
+    fn settle_windows(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(gfx) = self.gfx.as_ref() else { return };
+        let client: &Client = self.client;
+        let wins = self.win_rects();
+        let result = wins.iter().try_for_each(|win| {
+            lay_out(client, &wins, win.view, gfx.metrics, |g| {
+                client.settle(win.view, g)
+            })
+        });
+        self.check_send(event_loop, result);
+    }
+
     /// Click-to-caret (G4-4), across splits since GC-4: pixel → window →
     /// (line, char column) through the clicked line's shaped layout
     /// (GU-4), then the wire's `Mouse` message naming the clicked window's
@@ -677,8 +713,8 @@ impl App<'_> {
 
     /// Wheel scroll: accumulate fractional deltas, move the viewport by whole
     /// lines (GU-2: smooth scrolling is client animation over line-quantized
-    /// states). Hover-routed since GC-4 (G4-6): the wheel scrolls the window
-    /// under the pointer, using that window's own `top_line` — falling back
+    /// states), which are painted when they arrive. Hover-routed since GC-4
+    /// (G4-6): the wheel scrolls the window under the pointer — falling back
     /// to the focused view when no layout is cached or the pointer sits
     /// outside every window. Focus never changes (hover ≠ click). Over a panel
     /// it scrolls nothing: the text under the pointer is covered.
@@ -712,15 +748,11 @@ impl App<'_> {
         let whole = self.scroll_accum.trunc();
         if whole != 0.0 {
             self.scroll_accum -= whole;
-            if let Some(view) = self.client.view(target) {
-                let top = view.top_line.saturating_add_signed(whole as i64);
-                let line_count = wins
-                    .iter()
-                    .find(|win| win.view == target)
-                    .map_or(0, |win| gfx.metrics.text_rows(win.text_h));
-                let result = self.client.scroll_to(target, top, line_count);
-                self.check_send(event_loop, result);
-            }
+            let client: &Client = self.client;
+            let result = lay_out(client, &wins, target, gfx.metrics, |g| {
+                client.wheel(target, whole as i64, g)
+            });
+            self.check_send(event_loop, result);
         }
     }
 
@@ -782,7 +814,7 @@ impl App<'_> {
         }
 
         // Scroll interpolation (GC-2, per view since GC-4): snapshot every
-        // layout-visible view's `top_line` before applying, diff after — any
+        // window's `top_line` before applying, diff after — any
         // movement (delta scroll, snapshot re-sync, a mirror's scroll, in any
         // window) feeds that view's interpolator through this one
         // observation point. Rows come from the view's window (the anim's
@@ -794,9 +826,9 @@ impl App<'_> {
         {
             let line_h = gfx.metrics.line_h;
             for win in self.win_rects() {
-                if let Some(view) = self.client.view(win.view) {
+                if self.client.view(win.view).is_some() {
                     let rows = (win.text_h / line_h) as u64;
-                    let entry = before.entry(win.view).or_insert((view.top_line, 0));
+                    let entry = before.entry(win.view).or_insert((win.top_line, 0));
                     entry.1 = entry.1.max(rows);
                 }
             }
@@ -810,6 +842,7 @@ impl App<'_> {
             event_loop.exit();
             return;
         }
+        self.settle_windows(event_loop);
         // Applied state may have moved the caret line or its spans out from
         // under a live composition; the spliced shape rebuilds at next paint.
         self.preedit_shaped = None;
@@ -820,11 +853,9 @@ impl App<'_> {
             let line_h = gfx.metrics.line_h;
             let was_active = self.scroll_anims.values().any(ScrollAnim::active);
             for (view_id, (top0, rows)) in &before {
-                let Some(view) = self.client.view(*view_id) else {
-                    continue;
-                };
-                if view.top_line != *top0 {
-                    let delta = (i128::from(view.top_line) - i128::from(*top0))
+                let top_line = self.client.top_line(*view_id);
+                if top_line != *top0 {
+                    let delta = (i128::from(top_line) - i128::from(*top0))
                         .clamp(i128::from(i64::MIN), i128::from(i64::MAX))
                         as i64;
                     self.scroll_anims
@@ -909,7 +940,7 @@ impl App<'_> {
                 let rows = (win.text_h / m.line_h) as u64;
                 let mut lines: Vec<access::AccessLine> = Vec::new();
                 for row in 0..rows {
-                    let Some(line) = view.top_line.checked_add(row) else {
+                    let Some(line) = win.top_line.checked_add(row) else {
                         break;
                     };
                     let Some(spans) = view.lines.get(&line) else {
@@ -1019,7 +1050,7 @@ impl App<'_> {
             let mut win_visible: Vec<(u64, f32)> = Vec::new();
             if let Some(view) = client.view(win.view) {
                 for i in paint::visible_range(*offset, m.line_h, win.text_h) {
-                    let Some(line) = view.top_line.checked_add_signed(i) else {
+                    let Some(line) = win.top_line.checked_add_signed(i) else {
                         continue;
                     };
                     if let Some(spans) = view.lines.get(&line) {
@@ -1282,9 +1313,7 @@ impl App<'_> {
                     |id| client.style(id),
                 )
             };
-            let Some(panel) =
-                paint::PaintedPanel::lay_out(panel, win, view.top_line, m, anchor_x, shape)
-            else {
+            let Some(panel) = paint::PaintedPanel::lay_out(panel, win, m, anchor_x, shape) else {
                 continue;
             };
             panel_quads.extend(paint::panel_quads(&panel, &panel.extents(), |id| {
@@ -1382,7 +1411,7 @@ impl App<'_> {
                 for cursor in &view.cursors {
                     // Signed row: mid-animation a caret can sit on a line
                     // above the viewport top, partially visible at the edge.
-                    let row = i128::from(cursor.line) - i128::from(view.top_line);
+                    let row = i128::from(cursor.line) - i128::from(win.top_line);
                     let y = win.y + row as f32 * m.line_h + offset;
                     if y + m.line_h <= win.y || y >= text_bottom {
                         continue;
@@ -1902,10 +1931,7 @@ impl App<'_> {
             window.request_redraw();
         }
 
-        let anchors: Vec<(ViewId, u64)> = wins
-            .iter()
-            .filter_map(|win| client.view(win.view).map(|view| (win.view, view.top_line)))
-            .collect();
+        let anchors: Vec<(ViewId, u64)> = wins.iter().map(|win| (win.view, win.top_line)).collect();
         for cache in [cache, numbers, signs] {
             cache.evict_distant(&anchors, rows);
         }
@@ -1981,6 +2007,7 @@ impl ApplicationHandler<UserEvent> for App<'_> {
                 self.scroll_anims.clear();
                 self.last_frame = None;
                 self.report_size(event_loop);
+                self.settle_windows(event_loop);
                 self.push_access_tree();
                 self.request_redraw();
             }
@@ -2011,6 +2038,7 @@ impl ApplicationHandler<UserEvent> for App<'_> {
                 self.scroll_anims.clear();
                 self.last_frame = None;
                 self.report_size(event_loop);
+                self.settle_windows(event_loop);
                 self.push_access_tree();
                 self.request_redraw();
             }
@@ -2105,6 +2133,7 @@ impl ApplicationHandler<UserEvent> for App<'_> {
             } => self.click(event_loop),
             WindowEvent::MouseWheel { delta, .. } => self.wheel(event_loop, delta),
             WindowEvent::RedrawRequested => {
+                self.settle_windows(event_loop);
                 if let Err(err) = self.paint() {
                     self.fail(event_loop, err);
                 }
@@ -2234,7 +2263,7 @@ mod tests {
         let win = gallery_win(client);
         let panel = client.panel(gallery::VIEW).unwrap();
         let at = |_, col| col as f32 * M.cell_w;
-        paint::PaintedPanel::lay_out(panel, &win, 0, M, at, shape).unwrap()
+        paint::PaintedPanel::lay_out(panel, &win, M, at, shape).unwrap()
     }
 
     /// A row nothing has been shaped for: every click on it is past its text.
@@ -2275,6 +2304,64 @@ mod tests {
         assert_eq!(cell(200.0, (40.0, 50.0)), Some((2, 20)));
         // Below the window's text there is its status row or nothing.
         assert_eq!(cell(0.0, (55.0, 240.0)), None);
+    }
+
+    /// The window is not laid out for lines it does not have: its text, a click
+    /// in it and its panel stay where they are until the answer comes.
+    #[test]
+    fn a_turn_of_the_wheel_moves_the_window_when_it_is_answered() {
+        let (mut client, server) = gallery_client();
+        let turn = |client: &Client| {
+            let wins = [gallery_win(client)];
+            lay_out(client, &wins, gallery::VIEW, M, |g| {
+                client.wheel(gallery::VIEW, 2, g)
+            })
+            .unwrap();
+        };
+        let at_top = |client: &Client| {
+            let (win, view) = (gallery_win(client), client.view(gallery::VIEW).unwrap());
+            let panel = client.panel(gallery::VIEW).unwrap();
+            let click = text_cell(&win, view, 0.0, (0.0, 0.0), M.line_h, |_, _, _| 0);
+            (
+                win.top_line,
+                click.unwrap().0,
+                paint::panel_shows(panel, &win, M),
+            )
+        };
+        turn(&client);
+        turn(&client);
+        assert_eq!(at_top(&client), (0, 0, true));
+
+        let mut serials = Vec::new();
+        while let Some(message) = server.try_recv().unwrap() {
+            let FromClient::Notification(ClientNotification::ViewportMoved {
+                serial,
+                first_line,
+                line_count,
+                by_user: true,
+                ..
+            }) = message
+            else {
+                panic!("unexpected {message:?}");
+            };
+            serials.push((serial, first_line, line_count));
+        }
+        assert_eq!(serials[0], (1, 2, 12));
+        assert_eq!((serials[1].0, serials[1].1), (2, 4));
+
+        let mut answer = gallery::numbered_messages()
+            .into_iter()
+            .find_map(|message| match message {
+                ServerNotification::ViewSnapshot(snapshot) => Some(snapshot),
+                _ => None,
+            })
+            .unwrap();
+        (answer.place.top_line, answer.place.report) = (4, 2);
+        let answer = ServerNotification::ViewSnapshot(answer);
+        client
+            .apply_message(FromServer::Notification(answer))
+            .unwrap();
+        assert_eq!(at_top(&client), (4, 4, false));
     }
 
     #[test]

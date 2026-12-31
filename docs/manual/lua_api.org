@@ -257,8 +257,8 @@ node.
   states' ~on_exit~ and ~on_enter~ hooks fire after the current command
   returns, never inside this call.
 - ~View:viewport()~ :: ~{ top_line, height }~: the first visible line
-  and the number of rows. There is no setter; scrolling follows the
-  caret.
+  and how many lines are visible, in the window of the client whose
+  input is running. There is no setter; scrolling follows the caret.
 
 ** Cursors
 - ~View:cursors()~ :: The cursor set in display order, each

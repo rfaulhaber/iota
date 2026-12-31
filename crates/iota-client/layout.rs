@@ -51,6 +51,17 @@ pub fn unwrapped_rows(view: &ViewState, rows: u32) -> impl Fn(u64) -> Option<u32
     move |line| last_line.is_none_or(|last| line <= last).then_some(1)
 }
 
+/// Call `f` with the [`Geometry`] of an unwrapped `view` in a window of `rows`
+/// rows, the smaller window's when two show it. That is what the server goes by.
+pub fn unwrapped<R>(view: &ViewState, rows: u32, f: impl FnOnce(&Geometry) -> R) -> R {
+    f(&Geometry {
+        rows,
+        row_count: &unwrapped_rows(view, rows),
+        caret: view.primary_cursor().map(|caret| (caret.line, 0)),
+        reports: false,
+    })
+}
+
 /// What the client tells the server of a window, in the terms of
 /// [`ViewportMoved`](iota_protocol::ClientNotification::ViewportMoved).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,13 +192,15 @@ impl WindowLayout {
         self.first
     }
 
-    /// The serial for a report made outside this module, which is then the
-    /// one whose answer the layout waits for.
-    pub(crate) fn next_serial(&mut self) -> u64 {
-        self.serial += 1;
-        self.acked = false;
-        self.fallback = None;
-        self.serial
+    /// The first line to paint of an unwrapped `view`. While a turn of the wheel
+    /// is unanswered that is where the last render was, because the lines of the
+    /// new place are still to come.
+    pub fn unwrapped_top(&self, view: &ViewState) -> u64 {
+        if self.acked {
+            self.first.line
+        } else {
+            view.place.top_line
+        }
     }
 
     fn fit(&mut self, g: &Geometry) {
@@ -226,8 +239,11 @@ impl WindowLayout {
 
     fn report(&mut self, shown: (u64, u64), by_user: bool) -> Report {
         self.known = Some(shown);
+        self.serial += 1;
+        self.acked = false;
+        self.fallback = None;
         Report {
-            serial: self.next_serial(),
+            serial: self.serial,
             first_line: shown.0,
             line_count: shown.1,
             placement: self.placement,

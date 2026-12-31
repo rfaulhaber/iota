@@ -101,8 +101,6 @@ pub struct ViewState {
     pub version: u64,
     /// Where the server says this window is, as of the last render.
     pub place: Place,
-    /// Logical index of the topmost visible line.
-    pub top_line: u64,
     /// Visible lines by logical index (a sparse map; deltas patch individual
     /// entries, snapshots replace the set).
     pub lines: BTreeMap<u64, Vec<StyledSpan>>,
@@ -124,7 +122,7 @@ pub struct ViewState {
 impl ViewState {
     fn apply_snapshot(&mut self, snapshot: ViewSnapshot) {
         self.version = snapshot.version;
-        self.set_place(snapshot.place);
+        self.place = snapshot.place;
         self.lines.clear();
         self.line_hints.clear();
         for line in snapshot.lines {
@@ -135,7 +133,7 @@ impl ViewState {
 
     fn apply_delta(&mut self, delta: ViewDelta) {
         self.version = delta.version;
-        self.set_place(delta.place);
+        self.place = delta.place;
         if let Some(truncate) = delta.truncate {
             // The buffer shrank: drop cached lines past its new end.
             self.lines.split_off(&truncate);
@@ -145,11 +143,6 @@ impl ViewState {
             self.set_line(line);
         }
         self.cursors = delta.cursors;
-    }
-
-    fn set_place(&mut self, place: Place) {
-        self.place = place;
-        self.top_line = place.top_line;
     }
 
     fn set_line(&mut self, update: LineUpdate) {
@@ -334,38 +327,13 @@ impl Client {
         })
     }
 
-    /// Report the client's drawable area, in cells (G1-5). The server pins
-    /// `View::viewport_height` (and the F-5 layout window) to whatever size
-    /// was last reported here, so a client must send its real size at least
-    /// once — the server's own default otherwise stands.
+    /// Report the client's drawable area, in cells (G1-5). The server goes by
+    /// whatever size was last reported here for the F-5 layout windows, and with
+    /// them for how many lines each is sent and when it scrolls to its caret, so
+    /// a client must send its real size at least once — the server's own default
+    /// otherwise stands.
     pub fn resize(&self, width: u32, height: u32) -> Result<(), ClientError> {
         self.notify(ClientNotification::Resize { width, height })
-    }
-
-    /// Client-driven scroll (G1-4): move `view`'s window of `line_count` lines
-    /// to `first_line` without touching its caret — a wheel peek, not a
-    /// motion. The next caret-moving command re-clamps the viewport back to
-    /// the caret, server-side (G1-1).
-    pub fn scroll_to(
-        &mut self,
-        view: ViewId,
-        first_line: u64,
-        line_count: u64,
-    ) -> Result<(), ClientError> {
-        let (version, placement) = self
-            .views
-            .get(&view)
-            .map_or((0, 0), |state| (state.version, state.place.placement));
-        let serial = self.layout_mut(view).next_serial();
-        self.notify(ClientNotification::ViewportMoved {
-            view,
-            serial,
-            version,
-            placement,
-            first_line,
-            line_count,
-            by_user: true,
-        })
     }
 
     /// Fit `view`'s position to its lines as they are laid out, and report it
@@ -806,6 +774,15 @@ impl Client {
         self.layouts.get(&view).map(Cell::get)
     }
 
+    /// The first line to paint of an unwrapped `view`, and the one answer for the
+    /// text, its caret, the mouse and what is anchored to it.
+    pub fn top_line(&self, view: ViewId) -> u64 {
+        match (self.views.get(&view), self.layout_of(view)) {
+            (Some(state), Some(layout)) => layout.unwrapped_top(state),
+            _ => 0,
+        }
+    }
+
     /// The palette entry for `id`, defaulting for ids the server never
     /// announced (renders unstyled rather than failing).
     pub fn style(&self, id: StyleId) -> Style {
@@ -853,7 +830,7 @@ impl Client {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::layout::{RowRef, unwrapped_rows};
+    use crate::layout::{RowRef, unwrapped};
     use iota_protocol::{CursorShape, HelloResult, ServerTransport, Window, WindowId, in_process};
 
     #[test]
@@ -1137,7 +1114,7 @@ mod tests {
     }
 
     #[test]
-    fn resize_and_scroll_to_emit_expected_notifications() {
+    fn resize_and_wheel_emit_expected_notifications() {
         let (client_t, server_t) = in_process();
         let fake_server = std::thread::spawn(move || {
             let FromClient::Request {
@@ -1210,6 +1187,9 @@ mod tests {
                     by_user: true,
                 })
             );
+            server_t
+                .send(FromServer::Notification(snapshot_for(ViewId(2))))
+                .unwrap();
             // Serials count per view.
             let FromClient::Notification(ClientNotification::ViewportMoved {
                 view, serial, ..
@@ -1222,11 +1202,18 @@ mod tests {
 
         let mut client = Client::connect(client_t, "test").unwrap();
         client.resize(80, 23).unwrap();
-        client.scroll_to(ViewId(1), 5, 23).unwrap();
+        let wheel = |client: &Client, view, rows| {
+            let turned = unwrapped(client.view(view).unwrap(), 23, |g| {
+                client.wheel(view, rows, g)
+            });
+            assert!(turned.unwrap());
+        };
+        wheel(&client, ViewId(1), 5);
         client.tick().unwrap();
-        assert_eq!(client.view(ViewId(1)).unwrap().top_line, 5);
-        client.scroll_to(ViewId(1), 8, 23).unwrap();
-        client.scroll_to(ViewId(2), 0, 23).unwrap();
+        assert_eq!(client.top_line(ViewId(1)), 5);
+        wheel(&client, ViewId(1), 3);
+        client.tick().unwrap();
+        wheel(&client, ViewId(2), 0);
 
         fake_server.join().unwrap();
     }
@@ -1414,14 +1401,9 @@ mod tests {
 
         /// Turn the wheel, and return the first line it leads to.
         fn wheel(&self, rows: i64) -> u64 {
-            let row_count = unwrapped_rows(self.client.view(ViewId(1)).unwrap(), self.height);
-            let g = Geometry {
-                rows: self.height,
-                row_count: &row_count,
-                caret: None,
-                reports: false,
-            };
-            assert!(self.client.wheel(ViewId(1), rows, &g).unwrap());
+            let view = self.client.view(ViewId(1)).unwrap();
+            let turned = unwrapped(view, self.height, |g| self.client.wheel(ViewId(1), rows, g));
+            assert!(turned.unwrap());
             self.first()
         }
 
@@ -1469,6 +1451,21 @@ mod tests {
         }
     }
 
+    /// The lines of the new place come with the answer. Until then the window is
+    /// painted with the ones it has.
+    #[test]
+    fn a_turn_is_painted_when_its_lines_arrive() {
+        let mut file = UnwrappedFile::open(24, 50);
+        let painted = |file: &UnwrappedFile| file.client.top_line(ViewId(1));
+        file.wheel(30);
+        file.wheel(30);
+        assert_eq!((painted(&file), file.first()), (50, 110));
+        file.answer();
+        assert_eq!(painted(&file), 80);
+        file.answer();
+        assert_eq!(painted(&file), 99);
+    }
+
     #[test]
     fn the_wheel_brings_the_last_line_to_the_top_and_no_further() {
         let mut file = UnwrappedFile::open(24, 76);
@@ -1501,15 +1498,13 @@ mod tests {
         };
         client.settle(ViewId(1), &g).unwrap();
         assert_eq!(serial(), 1);
-        client.scroll_to(ViewId(1), 2, 2).unwrap();
-        assert_eq!(serial(), 2);
         client.wheel(ViewId(1), 1, &g).unwrap();
-        assert_eq!(serial(), 3);
+        assert_eq!(serial(), 2);
         // An answer does not start the count over.
-        server_t.send(answer_at(1, 3)).unwrap();
+        server_t.send(answer_at(1, 2)).unwrap();
         client.tick().unwrap();
         client.wheel(ViewId(1), 1, &g).unwrap();
-        assert_eq!(serial(), 4);
+        assert_eq!(serial(), 3);
     }
 
     #[test]

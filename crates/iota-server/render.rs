@@ -28,20 +28,20 @@ use iota_protocol::{
 };
 use mlua::Lua;
 
+use crate::place::WindowPlace;
+
 /// What the server last rendered for one wire view; the render decision
 /// compares against it (snapshot on viewport change, delta otherwise). The
 /// `version` is the buffer version last shown — a view whose buffer advanced but
 /// whose damage another view already drained re-syncs with a snapshot (P4-10).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RenderState {
-    pub(crate) top_line: u64,
-    pub(crate) height: u64,
+    /// Where the window was. A client waits for the acknowledgment of each of
+    /// its reports, so one that moved nothing is still another place.
+    pub(crate) place: Place,
+    /// How many rows of text it had.
+    pub(crate) rows: u64,
     pub(crate) version: u64,
-    /// The primary caret (line, column) this view last rendered. The G1-1
-    /// follow-caret clamp fires only when the caret *moved* since then, so a
-    /// wheel peek (G1-4) that leaves the caret alone is not snapped back on the
-    /// next render. `None` when no caret could be resolved.
-    pub(crate) caret: Option<(u64, u64)>,
     /// The buffer's path as of this render (`None` for scratch) — the G5-3
     /// chokepoint (`render_view`, iota-server/lib.rs) diffs this against what
     /// was last sent to decide whether a `ViewInfo` precedes the render
@@ -85,22 +85,12 @@ pub(crate) struct RenderState {
     /// re-snapshots, while a collapsed caret moving keeps the signature at
     /// `0` and costs nothing.
     pub(crate) selection_sig: u64,
-    /// The scroll report this render acknowledged. A report that moved
-    /// nothing leaves no other trace, and its client waits for the
-    /// acknowledgment, so a mismatch makes the window render again.
-    pub(crate) report: u64,
 }
 
 impl RenderState {
     /// Whether a `ViewInfo` says the same of both.
     pub(crate) fn has_same_info(&self, other: &Self) -> bool {
         self.path == other.path && self.name == other.name && self.hints == other.hints
-    }
-
-    /// Whether the primary caret was inside the viewport.
-    fn shows_caret(&self) -> bool {
-        self.caret
-            .is_some_and(|(line, _)| (self.top_line..self.top_line + self.height).contains(&line))
     }
 }
 
@@ -113,104 +103,39 @@ pub(crate) enum Render {
 /// Render `core_view` against what was last sent for it: a [`ViewSnapshot`]
 /// on first render or when the viewport changed (resize, scroll), a
 /// damaged-line [`ViewDelta`] otherwise. Consumes the buffer's accumulated
-/// damage either way (a snapshot supersedes it). `report` is the highest
-/// scroll report handled for the window, which either message acknowledges.
+/// damage either way (a snapshot supersedes it). `place` is where the window
+/// is, which is `rows` rows of text high: if it follows its caret and the caret
+/// left it, it moves first (docs/display.org DV-13).
 pub(crate) fn render(
     lua: &Lua,
     core_view: CoreViewId,
     wire_view: WireViewId,
     last: Option<RenderState>,
-    report: u64,
+    place: &mut WindowPlace,
+    rows: u64,
 ) -> Option<(Render, RenderState)> {
     // Before anything is read or taken: this can run the user's Lua.
     let buffer_id = lua.app_data_ref::<Editor>()?.view(core_view)?.buffer_id();
     let hints = display::hints(lua, buffer_id);
-    let (
-        mut top_line,
-        height,
-        version,
-        caret,
-        carried,
-        path,
-        name,
-        mut damage,
-        overlay_epoch,
-        selection_sig,
-    ) = {
+    let (place, version, path, name, mut damage, overlay_epoch, selection_sig) = {
         let mut editor = lua.app_data_mut::<Editor>()?;
-        let view = editor.view(core_view)?;
-        // G1-2/G1-5: the view carries its own height (last focuser/resizer
-        // wins), read here in place of the per-connection height.
-        let height = view.viewport_height() as u64;
-        let (top_line, version, caret, carried, path, name, selection_sig) = {
-            let buffer = editor.buffer(buffer_id)?;
-            (
-                buffer.byte_to_line(view.scroll_top(buffer)).unwrap_or(0) as u64,
-                buffer.version(),
-                primary_caret(view, buffer),
-                view.caret_was_carried(buffer),
-                buffer.file_path().map(|p| p.to_string()),
-                buffer.display_name().map(str::to_owned),
-                selection_signature(view, buffer),
-            )
-        };
-        let damage = editor.buffer_mut(buffer_id)?.take_damage();
+        let (view, buffer) = editor.view_and_buffer_mut(core_view)?;
+        follow_caret(view, buffer, place, rows, hints.wrap);
+        let version = buffer.version();
         // Overlays outlived by an edit are dropped here, once, on the first
         // render after the buffer moved (docs/search.org §5): dropping bumps
         // the epoch, so previously painted lines repaint clean below.
-        let overlay_epoch = {
-            let view = editor.view_mut(core_view)?;
-            view.drop_stale_overlays(version);
-            view.overlay_epoch()
-        };
+        view.drop_stale_overlays(version);
         (
-            top_line,
-            height,
+            place.wire(buffer),
             version,
-            caret,
-            carried,
-            path,
-            name,
-            damage,
-            overlay_epoch,
-            selection_sig,
+            buffer.file_path().map(|p| p.to_string()),
+            buffer.display_name().map(str::to_owned),
+            buffer.take_damage(),
+            view.overlay_epoch(),
+            selection_signature(view, buffer),
         )
     };
-
-    // G1-1: follow the caret. When the primary caret *moved* since this view's
-    // last render and now lies outside `[top_line, top_line + height)`, scroll
-    // the minimal distance to reveal it (above → caret at the top row; below →
-    // at the bottom row) and render from the corrected top. The caret-moved
-    // gate is the crux: an unconditional clamp would snap a wheel peek (G1-4)
-    // back on the very next render — the mirror broadcast included — before it
-    // was ever seen. A view's first render counts as a move: no peek can exist
-    // yet, and a caret placed before the view was ever drawn (a restored
-    // session, a buffer switch) must not start off-screen
-    // (workspaces_sessions.org WS-10).
-    //
-    // A caret that edits elsewhere carried along did not move in that sense,
-    // whatever line and column it has now: a peek stays a peek. But one that
-    // was in sight stays in sight, whether text arrived between it and the
-    // top line or the top line left it behind. This runs before the
-    // viewport-changed test below, so a clamped render naturally
-    // re-snapshots.
-    if let Some((caret_line, _)) = caret
-        && (caret_line < top_line || caret_line >= top_line + height)
-        && last.as_ref().is_none_or(|prev| {
-            let moved = !carried && prev.caret != caret;
-            moved || (prev.version != version && prev.shows_caret())
-        })
-    {
-        top_line = if caret_line < top_line {
-            caret_line
-        } else {
-            caret_line - (height - 1)
-        };
-        set_scroll_line(lua, core_view, top_line);
-    }
-    if let Some((view, buffer)) = lua.app_data_mut::<Editor>()?.view_and_buffer_mut(core_view) {
-        view.set_drawn_caret(buffer);
-    }
 
     decorations::prune(lua, buffer_id, &damage);
 
@@ -222,10 +147,9 @@ pub(crate) fn render(
     let syntax_epoch = highlight::epoch(lua, buffer_id);
     let decoration_epoch = decorations::epoch(lua, buffer_id);
     let state = RenderState {
-        top_line,
-        height,
+        place,
+        rows,
         version,
-        caret,
         path,
         name,
         hints,
@@ -235,7 +159,6 @@ pub(crate) fn render(
         decoration_epoch,
         panel_epoch: panel::epoch(lua, core_view),
         selection_sig,
-        report,
     };
     // Snapshot on a viewport change (resize / scroll), on — the multi-client
     // observer case (P4-10) — a buffer that advanced while a sibling view
@@ -244,7 +167,7 @@ pub(crate) fn render(
     // selection change, which restyles lines the same way (K-10).
     let viewport_changed = last
         .as_ref()
-        .is_none_or(|l| l.top_line != top_line || l.height != height);
+        .is_none_or(|l| l.place.top_line != place.top_line || l.rows != rows);
     let stale_without_damage =
         damage.is_empty() && last.as_ref().is_some_and(|l| l.version != version);
     let overlay_changed = last
@@ -269,7 +192,7 @@ pub(crate) fn render(
         || selection_changed
     {
         return Some((
-            Render::Snapshot(snapshot(lua, core_view, wire_view, report)?),
+            Render::Snapshot(snapshot(lua, core_view, wire_view, place, rows)?),
             state,
         ));
     }
@@ -278,8 +201,7 @@ pub(crate) fn render(
         let editor = lua.app_data_ref::<Editor>()?;
         let buffer = editor.buffer(buffer_id)?;
         let total = buffer.len_lines();
-        let end = (top_line as usize + height as usize).min(total);
-        let indices: Vec<usize> = (top_line as usize..end)
+        let indices: Vec<usize> = shown_lines(place, rows, total)
             .filter(|&index| damage.contains(index))
             .collect();
         (total, indices)
@@ -310,7 +232,7 @@ pub(crate) fn render(
     let delta = ViewDelta {
         view: wire_view,
         version,
-        place: place(top_line, report),
+        place,
         // A structural edit may have shrunk the buffer; over-reporting is
         // harmless (the client evicts nothing when no cached line is past
         // the end).
@@ -412,27 +334,52 @@ pub(crate) fn style_updates(defs: Vec<(u32, StyleDef)>) -> StyleTableUpdate {
     }
 }
 
-/// Build a full-viewport snapshot of `core_view`, addressed by its wire id.
+/// Look for the view's caret on behalf of the window at `place`, and move the
+/// window to it if it follows.
+fn follow_caret(
+    view: &mut View,
+    buffer: &mut Buffer,
+    place: &mut WindowPlace,
+    rows: u64,
+    wraps: bool,
+) {
+    let described = place.visible(buffer, rows, wraps);
+    let is_described = described == (view.scroll_top(buffer), view.viewport_height() as u64);
+    if let Some(caret) = view.primary().head_offset(buffer) {
+        place.caret(buffer, caret, view.own_edits());
+    }
+    place.follow(buffer, rows);
+    // The window commands are told about is still the one they were told about,
+    // while another client's window of the view moves without their knowing.
+    if is_described {
+        let (top, lines) = place.visible(buffer, rows, wraps);
+        view.set_visible(buffer, top, lines as usize);
+    }
+}
+
+/// The lines a window at `place` shows, of a buffer with `total`.
+fn shown_lines(place: Place, rows: u64, total: usize) -> std::ops::Range<usize> {
+    let top = (place.top_line as usize).min(total);
+    top..top.saturating_add(rows as usize).min(total)
+}
+
+/// Build a full snapshot of a window on `core_view`, addressed by its wire id.
 /// The caller is expected to have run [`highlight::refresh`] this render.
 pub(crate) fn snapshot(
     lua: &Lua,
     core_view: CoreViewId,
     wire_view: WireViewId,
-    report: u64,
+    place: Place,
+    rows: u64,
 ) -> Option<ViewSnapshot> {
-    let (buffer_id, top_line, indices, version, selection_sig) = {
+    let (buffer_id, indices, version, selection_sig) = {
         let editor = lua.app_data_ref::<Editor>()?;
         let view = editor.view(core_view)?;
         let buffer_id = view.buffer_id();
-        // G1-2: the viewport spans the view's own height from its scroll top.
-        let height = view.viewport_height();
         let buffer = editor.buffer(buffer_id)?;
-        let top_line = buffer.byte_to_line(view.scroll_top(buffer)).unwrap_or(0);
-        let end = (top_line + height).min(buffer.len_lines());
-        let indices: Vec<usize> = (top_line..end).collect();
+        let indices: Vec<usize> = shown_lines(place, rows, buffer.len_lines()).collect();
         (
             buffer_id,
-            top_line,
             indices,
             buffer.version(),
             selection_signature(view, buffer),
@@ -462,22 +409,10 @@ pub(crate) fn snapshot(
     Some(ViewSnapshot {
         view: wire_view,
         version,
-        place: place(top_line as u64, report),
+        place,
         lines,
         cursors: cursor_markers(view, buffer),
     })
-}
-
-/// The wire's description of where a window is. A view keeps one scroll
-/// position for every client showing it and follows its caret whenever that
-/// moves, so there is no placement to count and every window follows.
-fn place(top_line: u64, report: u64) -> Place {
-    Place {
-        top_line,
-        placement: 0,
-        following: true,
-        report,
-    }
 }
 
 fn spans_for(
@@ -679,28 +614,6 @@ fn try_styled_spans(text: &str, spans: &[LineSpan]) -> Option<Vec<StyledSpan>> {
     Some(out)
 }
 
-/// The primary caret's (line, column) for the G1-1 move gate, derived the same
-/// way [`cursor_markers`] builds a [`CursorMarker`] — column as a scalar count
-/// for now. `None` when the cursor cannot be resolved against the buffer.
-fn primary_caret(view: &View, buffer: &Buffer) -> Option<(u64, u64)> {
-    let head = view.primary().head_offset(buffer)?;
-    let (line, _) = buffer.byte_to_line_col(head).ok()?;
-    let line_start = buffer.line_to_byte(line).ok()?;
-    let column = buffer.slice(line_start, head).ok()?.chars().count() as u64;
-    Some((line as u64, column))
-}
-
-/// Move `core`'s scroll top to the byte offset of `line` (the G1-1 clamp),
-/// using the same line→byte conversion `ViewportMoved` performs.
-fn set_scroll_line(lua: &Lua, core: CoreViewId, line: u64) {
-    if let Some(mut editor) = lua.app_data_mut::<Editor>()
-        && let Some((view, buffer)) = editor.view_and_buffer_mut(core)
-        && let Ok(offset) = buffer.line_to_byte(line as usize)
-    {
-        view.set_scroll_top(buffer, offset);
-    }
-}
-
 fn cursor_markers(view: &View, buffer: &Buffer) -> Vec<CursorMarker> {
     let primary = view.primary_index();
     view.cursors()
@@ -729,6 +642,7 @@ fn strip_eol(line: &str) -> String {
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
+    use crate::place::ViewportMoved;
 
     fn texts(spans: &[StyledSpan]) -> Vec<(String, u32)> {
         spans
@@ -981,8 +895,11 @@ mod tests {
 
     // ── Selection paint (docs/keybinding_packages.org K-10) ──────────────
 
+    /// How many rows of text the windows of these tests have.
+    const ROWS: u64 = 5;
+
     /// A runtime with the neutral install (the theme included), one buffer
-    /// of `text`, and a core view on it with a five-row viewport.
+    /// of `text`, and a core view on it that a window of [`ROWS`] shows.
     async fn runtime_with_view(
         text: &str,
     ) -> (iota_lua::runtime::LuaRuntime, BufferId, CoreViewId) {
@@ -990,7 +907,6 @@ mod tests {
         let mut editor = Editor::new();
         let id = editor.create_buffer_from_text(text);
         let core_view = editor.open_view(id).unwrap();
-        editor.view_mut(core_view).unwrap().set_viewport_height(5);
         let runtime = LuaRuntime::new(editor).unwrap();
         iota_lua::ui::install(runtime.lua()).unwrap();
         iota_lua::register::install(runtime.lua()).unwrap();
@@ -999,7 +915,21 @@ mod tests {
         ));
         dispatcher.install(runtime.lua()).unwrap();
         iota_lua::keymap::install(runtime.lua()).unwrap();
+        {
+            let mut editor = runtime.lua().app_data_mut::<Editor>().unwrap();
+            let (view, buffer) = editor.view_and_buffer_mut(core_view).unwrap();
+            view.set_visible(buffer, 0, ROWS as usize);
+        }
         (runtime, id, core_view)
+    }
+
+    /// The place of a window opened on `view` where the view is.
+    fn window_on(lua: &Lua, view: CoreViewId) -> WindowPlace {
+        let mut editor = lua.app_data_mut::<Editor>().unwrap();
+        let (view_ref, buffer) = editor.view_and_buffer_mut(view).unwrap();
+        let top = view_ref.scroll_top(buffer);
+        let caret = view_ref.primary().head_offset(buffer).unwrap();
+        WindowPlace::new(view, view_ref.buffer_id(), buffer, top, caret).unwrap()
     }
 
     /// Resolving a buffer's settings runs the user's Lua, which may do
@@ -1009,7 +939,8 @@ mod tests {
     async fn an_edit_made_while_settings_resolve_is_in_the_same_render() {
         let (runtime, id, core_view) = runtime_with_view("one\ntwo\n").await;
         let wire = WireViewId(1);
-        let (_, first) = render(runtime.lua(), core_view, wire, None, 0).unwrap();
+        let mut place = window_on(runtime.lua(), core_view);
+        let (_, first) = render(runtime.lua(), core_view, wire, None, &mut place, ROWS).unwrap();
         runtime
             .exec(
                 r#"local get = iota.settings.get
@@ -1021,7 +952,15 @@ mod tests {
                    iota.settings.set("tab_width", 4)"#,
             )
             .unwrap();
-        let (message, state) = render(runtime.lua(), core_view, wire, Some(first), 0).unwrap();
+        let (message, state) = render(
+            runtime.lua(),
+            core_view,
+            wire,
+            Some(first),
+            &mut place,
+            ROWS,
+        )
+        .unwrap();
         let version = {
             let editor = runtime.lua().app_data_ref::<Editor>().unwrap();
             editor.buffer(id).unwrap().version()
@@ -1116,7 +1055,8 @@ mod tests {
             .unwrap();
         let lua = runtime.lua();
 
-        let (first, state) = render(lua, core_view, wire, None, 0).unwrap();
+        let mut place = window_on(lua, core_view);
+        let (first, state) = render(lua, core_view, wire, None, &mut place, ROWS).unwrap();
         assert!(matches!(first, Render::Snapshot(_)));
         assert_eq!(state.selection_sig, 0);
 
@@ -1132,7 +1072,7 @@ mod tests {
         };
 
         move_to(4);
-        let (second, state) = render(lua, core_view, wire, Some(state), 0).unwrap();
+        let (second, state) = render(lua, core_view, wire, Some(state), &mut place, ROWS).unwrap();
         match second {
             Render::Delta(delta) => {
                 assert!(delta.lines.is_empty(), "a caret move repaints nothing");
@@ -1143,7 +1083,7 @@ mod tests {
         assert_eq!(state.selection_sig, 0);
 
         extend_to(7);
-        let (third, state) = render(lua, core_view, wire, Some(state), 0).unwrap();
+        let (third, state) = render(lua, core_view, wire, Some(state), &mut place, ROWS).unwrap();
         let Render::Snapshot(snapshot) = third else {
             panic!("a new selection must snapshot");
         };
@@ -1164,7 +1104,7 @@ mod tests {
         );
 
         extend_to(5);
-        let (fourth, state) = render(lua, core_view, wire, Some(state), 0).unwrap();
+        let (fourth, state) = render(lua, core_view, wire, Some(state), &mut place, ROWS).unwrap();
         assert!(
             matches!(fourth, Render::Snapshot(_)),
             "a moved head repaints"
@@ -1173,7 +1113,7 @@ mod tests {
         assert_ne!(sig_after_move, 0);
 
         move_to(5);
-        let (fifth, state) = render(lua, core_view, wire, Some(state), 0).unwrap();
+        let (fifth, state) = render(lua, core_view, wire, Some(state), &mut place, ROWS).unwrap();
         let Render::Snapshot(snapshot) = fifth else {
             panic!("collapsing must repaint the region away");
         };
@@ -1204,16 +1144,17 @@ mod tests {
             view.primary().move_to(buffer, offset).unwrap();
         }
 
-        let (first, state) = render(lua, core_view, WireViewId(0), None, 0).unwrap();
-        assert_eq!(state.caret.map(|(line, _)| line), Some(200));
+        let mut place = window_on(lua, core_view);
+        let (first, state) = render(lua, core_view, WireViewId(0), None, &mut place, ROWS).unwrap();
+        assert_eq!(caret_line(&runtime, core_view), 200);
         assert!(
-            (state.top_line..state.top_line + state.height).contains(&200),
+            shows_caret(&runtime, core_view, &state),
             "the caret line is inside the first frame's viewport"
         );
         let Render::Snapshot(snapshot) = first else {
             panic!("a first render is a snapshot");
         };
-        assert_eq!(snapshot.place.top_line, state.top_line);
+        assert_eq!(snapshot.place, state.place);
         assert!(snapshot.lines.iter().any(|line| line.line == 200));
 
         let editor = lua.app_data_ref::<Editor>().unwrap();
@@ -1224,7 +1165,7 @@ mod tests {
         let expected = editor
             .buffer(id)
             .unwrap()
-            .line_to_byte(state.top_line as usize)
+            .line_to_byte(state.place.top_line as usize)
             .unwrap();
         assert_eq!(scroll_top, expected, "the clamp persists the new scroll");
     }
@@ -1270,7 +1211,8 @@ mod tests {
             spans.map(|span| (span.text.clone(), span.style)).collect()
         };
 
-        let (first, state) = render(lua, view, WireViewId(0), None, 0).unwrap();
+        let mut place = window_on(lua, view);
+        let (first, state) = render(lua, view, WireViewId(0), None, &mut place, ROWS).unwrap();
         let Render::Snapshot(snapshot) = first else {
             panic!("the first render is a snapshot");
         };
@@ -1285,7 +1227,7 @@ mod tests {
         );
 
         edit(&runtime, view, 0, 0, "x");
-        let (second, _) = render(lua, view, WireViewId(0), Some(state), 0).unwrap();
+        let (second, _) = render(lua, view, WireViewId(0), Some(state), &mut place, ROWS).unwrap();
         let Render::Delta(delta) = second else {
             panic!("an edit is a delta");
         };
@@ -1321,10 +1263,6 @@ mod tests {
         for _ in 0..ROUNDS {
             let (runtime, id, view) = runtime_with_view(&line.repeat(LINES)).await;
             let lua = runtime.lua();
-            {
-                let mut editor = lua.app_data_mut::<Editor>().unwrap();
-                editor.view_mut(view).unwrap().set_viewport_height(50);
-            }
             runtime.exec("buf = iota.buffers()[1]").unwrap();
             runtime
                 .exec(&format!(
@@ -1349,7 +1287,12 @@ mod tests {
                     LINES + 9,
                 ))
                 .unwrap();
-            let draw = |last| render(lua, view, WireViewId(0), last, 0).unwrap().1;
+            let mut place = window_on(lua, view);
+            let mut draw = |last| {
+                render(lua, view, WireViewId(0), last, &mut place, 50)
+                    .unwrap()
+                    .1
+            };
             let state = draw(None);
             let held = |lua: &Lua| {
                 let editor = lua.app_data_ref::<Editor>().unwrap();
@@ -1439,48 +1382,99 @@ mod tests {
         }
     }
 
-    /// Two views on thirty numbered lines, five rows each. The second is
-    /// scrolled to line 10 with its caret on line `caret`, and drawn once.
-    async fn typing_and_watching(
-        caret: usize,
-    ) -> (
-        iota_lua::runtime::LuaRuntime,
-        BufferId,
-        CoreViewId,
-        CoreViewId,
-        RenderState,
-    ) {
-        let text: String = (0..30).map(|i| format!("line {i}\n")).collect();
-        let (runtime, id, typing) = runtime_with_view(&text).await;
-        let watching = {
-            let mut editor = runtime.lua().app_data_mut::<Editor>().unwrap();
-            let watching = editor.open_view(id).unwrap();
-            let (view, buffer) = editor.view_and_buffer_mut(watching).unwrap();
-            view.set_viewport_height(5);
-            let (top, at) = (
-                buffer.line_to_byte(10).unwrap(),
-                buffer.line_to_byte(caret).unwrap(),
-            );
-            view.primary().move_to(buffer, at + 2).unwrap();
-            view.set_scroll_top(buffer, top);
-            watching
-        };
-        let state = draw(&runtime, watching, None);
-        // A first draw reveals the caret; a peek away from it comes after.
-        set_scroll_line(runtime.lua(), watching, 10);
-        let state = draw(&runtime, watching, Some(state));
-        assert_eq!(state.top_line, 10);
-        (runtime, id, typing, watching, state)
+    /// Two views on thirty numbered lines, and a window on the second one with
+    /// line 10 first and the caret on line `caret`, drawn once.
+    struct Watching {
+        runtime: iota_lua::runtime::LuaRuntime,
+        buffer: BufferId,
+        typing: CoreViewId,
+        view: CoreViewId,
+        place: WindowPlace,
+        state: RenderState,
     }
 
-    fn draw(
+    impl Watching {
+        async fn new(caret: usize) -> Self {
+            let text: String = (0..30).map(|i| format!("line {i}\n")).collect();
+            let (runtime, buffer, typing) = runtime_with_view(&text).await;
+            let view = {
+                let mut editor = runtime.lua().app_data_mut::<Editor>().unwrap();
+                let watching = editor.open_view(buffer).unwrap();
+                let (view, buffer) = editor.view_and_buffer_mut(watching).unwrap();
+                let (top, at) = (
+                    buffer.line_to_byte(10).unwrap(),
+                    buffer.line_to_byte(caret).unwrap(),
+                );
+                view.primary().move_to(buffer, at + 2).unwrap();
+                view.set_visible(buffer, top, ROWS as usize);
+                watching
+            };
+            let mut place = window_on(runtime.lua(), view);
+            let first = render(runtime.lua(), view, WireViewId(0), None, &mut place, ROWS);
+            let (_, state) = first.unwrap();
+            Self {
+                runtime,
+                buffer,
+                typing,
+                view,
+                place,
+                state,
+            }
+        }
+
+        /// Turn the wheel until line 10 is first, which leaves the caret where
+        /// it is.
+        fn peek(&mut self) {
+            {
+                let mut editor = self.runtime.lua().app_data_mut::<Editor>().unwrap();
+                let buffer = editor.buffer_mut(self.buffer).unwrap();
+                let turn = ViewportMoved {
+                    serial: 1,
+                    version: buffer.version(),
+                    placement: self.state.place.placement,
+                    first_line: 10,
+                    line_count: ROWS,
+                    by_user: true,
+                };
+                self.place.reported(buffer, &turn);
+            }
+            assert_eq!(self.draw().0, 10);
+        }
+
+        /// Draw the window. Returns its first line and the caret's.
+        fn draw(&mut self) -> (u64, u64) {
+            let (_, state) = render(
+                self.runtime.lua(),
+                self.view,
+                WireViewId(0),
+                Some(self.state.clone()),
+                &mut self.place,
+                ROWS,
+            )
+            .unwrap();
+            self.state = state;
+            (
+                self.state.place.top_line,
+                caret_line(&self.runtime, self.view),
+            )
+        }
+    }
+
+    fn caret_line(runtime: &iota_lua::runtime::LuaRuntime, view: CoreViewId) -> u64 {
+        let editor = runtime.lua().app_data_ref::<Editor>().unwrap();
+        let view = editor.view(view).unwrap();
+        let buffer = editor.buffer(view.buffer_id()).unwrap();
+        let caret = view.primary().head_offset(buffer).unwrap();
+        buffer.byte_to_line(caret).unwrap() as u64
+    }
+
+    fn shows_caret(
         runtime: &iota_lua::runtime::LuaRuntime,
         view: CoreViewId,
-        last: Option<RenderState>,
-    ) -> RenderState {
-        render(runtime.lua(), view, WireViewId(0), last, 0)
-            .unwrap()
-            .1
+        state: &RenderState,
+    ) -> bool {
+        let top = state.place.top_line;
+        (top..top + state.rows).contains(&caret_line(runtime, view))
     }
 
     fn edit_undo(runtime: &iota_lua::runtime::LuaRuntime, view: CoreViewId) {
@@ -1513,50 +1507,42 @@ mod tests {
             .unwrap();
     }
 
-    fn caret_line(state: &RenderState) -> u64 {
-        state.caret.unwrap().0
-    }
-
     #[tokio::test]
     async fn an_edit_above_a_window_does_not_scroll_it() {
-        let (runtime, _, typing, watching, state) = typing_and_watching(12).await;
-        edit(&runtime, typing, 0, 0, "one\ntwo\nthree\n");
-        let state = draw(&runtime, watching, Some(state));
-        assert_eq!((state.top_line, caret_line(&state)), (13, 15));
-        edit(&runtime, typing, 0, 6, "");
-        let state = draw(&runtime, watching, Some(state));
-        assert_eq!((state.top_line, caret_line(&state)), (7, 9));
+        let mut window = Watching::new(12).await;
+        window.peek();
+        edit(&window.runtime, window.typing, 0, 0, "one\ntwo\nthree\n");
+        assert_eq!(window.draw(), (13, 15));
+        edit(&window.runtime, window.typing, 0, 6, "");
+        assert_eq!(window.draw(), (7, 9));
         for _ in 0..2 {
-            let mut editor = runtime.lua().app_data_mut::<Editor>().unwrap();
-            assert!(editor.undo(typing).unwrap());
+            edit_undo(&window.runtime, window.typing);
         }
-        let state = draw(&runtime, watching, Some(state));
-        assert_eq!((state.top_line, caret_line(&state)), (10, 12));
+        assert_eq!(window.draw(), (10, 12));
     }
 
     /// The caret is on line 25, out of sight: the window was wheeled away.
     /// An edit above changes its line number without having moved it.
     #[tokio::test]
     async fn an_edit_above_a_peeking_window_leaves_the_peek() {
-        let (runtime, _, typing, watching, state) = typing_and_watching(25).await;
-        edit(&runtime, typing, 0, 0, "one\ntwo\n");
-        let state = draw(&runtime, watching, Some(state));
-        assert_eq!((state.top_line, caret_line(&state)), (12, 27));
-        edit(&runtime, typing, 20, 0, "below\n");
-        let state = draw(&runtime, watching, Some(state));
-        assert_eq!((state.top_line, caret_line(&state)), (12, 28));
+        let mut window = Watching::new(25).await;
+        window.peek();
+        edit(&window.runtime, window.typing, 0, 0, "one\ntwo\n");
+        assert_eq!(window.draw(), (12, 27));
+        edit(&window.runtime, window.typing, 20, 0, "below\n");
+        assert_eq!(window.draw(), (12, 28));
 
         // Typing in the peeking window itself brings its caret back.
         {
-            let mut editor = runtime.lua().app_data_mut::<Editor>().unwrap();
+            let mut editor = window.runtime.lua().app_data_mut::<Editor>().unwrap();
             let head = {
-                let view = editor.view(watching).unwrap();
+                let view = editor.view(window.view).unwrap();
                 let buffer = editor.buffer(view.buffer_id()).unwrap();
                 view.primary().head_offset(buffer).unwrap()
             };
             editor
                 .edit(
-                    watching,
+                    window.view,
                     &[EditOp::Insert {
                         at: head,
                         text: "x".to_owned(),
@@ -1564,24 +1550,22 @@ mod tests {
                 )
                 .unwrap();
         }
-        let state = draw(&runtime, watching, Some(state));
-        assert_eq!((state.top_line, caret_line(&state)), (24, 28));
+        assert_eq!(window.draw(), (24, 28));
     }
 
     #[tokio::test]
     async fn a_caret_pushed_out_of_sight_by_another_window_stays_visible() {
-        let (runtime, id, typing, watching, state) = typing_and_watching(13).await;
-        edit(&runtime, typing, 12, 0, "a\nb\nc\nd\ne\n");
-        let state = draw(&runtime, watching, Some(state));
-        assert_eq!((state.top_line, caret_line(&state)), (14, 18));
+        let mut window = Watching::new(13).await;
+        edit(&window.runtime, window.typing, 12, 0, "a\nb\nc\nd\ne\n");
+        assert_eq!(window.draw(), (14, 18));
 
         // The whole text replaced, by a reload or a format: the carets go to
         // the end with the text that held them, and the window goes along.
         {
-            let mut editor = runtime.lua().app_data_mut::<Editor>().unwrap();
-            let len = editor.buffer(id).unwrap().len_bytes();
+            let mut editor = window.runtime.lua().app_data_mut::<Editor>().unwrap();
+            let len = editor.buffer(window.buffer).unwrap().len_bytes();
             editor
-                .transact_buffer(id, |buffer| {
+                .transact_buffer(window.buffer, |buffer| {
                     buffer.apply(&[
                         EditOp::Delete { range: 0..len },
                         EditOp::Insert {
@@ -1593,7 +1577,34 @@ mod tests {
                 })
                 .unwrap();
         }
-        let state = draw(&runtime, watching, Some(state));
-        assert!(state.shows_caret());
+        window.draw();
+        assert!(shows_caret(&window.runtime, window.view, &window.state));
+    }
+
+    /// `view:viewport()` tells commands about the window of the client that
+    /// typed. Its render keeps that up to date, and another window's does not
+    /// touch it.
+    #[tokio::test]
+    async fn a_render_describes_only_the_window_it_was_told_to() {
+        let mut window = Watching::new(13).await;
+        let visible = |window: &Watching| {
+            let editor = window.runtime.lua().app_data_ref::<Editor>().unwrap();
+            let view = editor.view(window.view).unwrap();
+            let buffer = editor.buffer(window.buffer).unwrap();
+            let top = buffer.byte_to_line(view.scroll_top(buffer)).unwrap();
+            (top, view.viewport_height())
+        };
+        let mut other = window_on(window.runtime.lua(), window.view);
+        {
+            let mut editor = window.runtime.lua().app_data_mut::<Editor>().unwrap();
+            let (view, buffer) = editor.view_and_buffer_mut(window.view).unwrap();
+            let caret = buffer.line_to_byte(20).unwrap();
+            view.primary().move_to(buffer, caret).unwrap();
+        }
+        let lua = window.runtime.lua();
+        render(lua, window.view, WireViewId(1), None, &mut other, 3).unwrap();
+        assert_eq!(visible(&window), (10, 5));
+        window.draw();
+        assert_eq!(visible(&window), (16, 5));
     }
 }

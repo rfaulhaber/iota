@@ -98,12 +98,13 @@ to views.
   selections — like two Emacs windows sharing a buffer, each with its own
   point.
 - *Shared views (mirroring):* a client may attach a window to an existing
-  =ViewId= (explicit request). Both clients then see identical cursors and
-  scroll — tmux-style pairing. Input from either client dispatches against
-  the same view.
+  =ViewId= (explicit request). Both clients then see identical cursors —
+  tmux-style pairing. Input from either client dispatches against the same
+  view. Each window has its own place in the text, so mirrors of different
+  heights all show the caret; a scroll in one takes the others to the same line.
 - Edits are buffer-level: every view of a buffer sees an edit immediately;
   non-acting views' cursors remap via marks.
-- A view's top line is a /scroll anchor/ in the buffer (=iota-core/anchor.rs=), stepped through every change beside the marks: an edit above it in another window, by a language server, a reload or an undo moves its line number and not the text in the window. A line opened at the top line's start shows at the top of the window it was typed in and goes above the top line of any other. Replaced text keeps the top at the same line number within it. A caret an edit elsewhere leaves outside a viewport it was inside of is scrolled back into sight; one that was already outside (a wheel peek) is left there.
+- A window's top line is a /scroll anchor/ in the buffer (=iota-core/anchor.rs=), stepped through every change beside the marks: an edit above it in another window, by a language server, a reload or an undo moves its line number and not the text in the window. A line opened at the top line's start shows at the top of the window it was typed in and goes above the top line of any other. Replaced text keeps the top at the same line number within it. A window follows its caret, wherever an edit elsewhere carries it, until a user scrolls the window; then it stays at its text until the caret moves (=docs/display.org= DV-13).
 - View lifecycle: a view closes with its last window. Its cursor set is
   snapshotted first and kept per path by the session layer, so a window that
   returns to the buffer — or a restored session — gets the cursors back

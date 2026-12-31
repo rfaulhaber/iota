@@ -109,6 +109,17 @@ impl WindowPlace {
         self.line_count
     }
 
+    /// The byte offset the first line starts at, and how many lines the window
+    /// shows: its `rows`, unless a line that `wraps` can take several of them.
+    /// Then it is for the client to say, once it has laid them out.
+    pub fn visible(&self, buffer: &Buffer, rows: u64, wraps: bool) -> (usize, u64) {
+        let lines = match self.line_count() {
+            count if wraps && count > 0 => count,
+            _ => rows,
+        };
+        (buffer.scroll_anchor(self.top).unwrap_or(0), lines)
+    }
+
     /// Look at the caret, and follow it from here on if it moved. `own_edits`
     /// is [`View::own_edits`](iota_core::view::View::own_edits): typing carries
     /// the witness along with the caret, so after an edit of the view's own it

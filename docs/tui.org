@@ -780,7 +780,9 @@ and gives both packages page motions.
   viewport back on the very next render — including the mirror broadcast —
   before the user saw anything. Paradigm-neutral, package-free. A
   =scrolloff= margin is policy and waits for a settings read on the render
-  path (deferred, noted); margin 0 for now.
+  path (deferred, noted); margin 0 for now. /Superseded 2026-12-30
+  (=docs/display.org= DV-13): each window has its own place, and follows the
+  caret from when the caret moves until the user scrolls./
 
 - *G1-2 (the view carries its viewport height).* Page motions and the
   clamp need a height, and the view is the shared unit (mirrors at
@@ -790,7 +792,9 @@ and gives both packages page motions.
   render in place of the per-connection height. Lua reads
   =view:viewport()= → ={ top_line, height }= — enough for any package to
   build paging policy; no Lua setter (scroll intent flows through motions
-  or =ViewportMoved=).
+  or =ViewportMoved=). /Superseded 2026-12-30 (=docs/display.org= DV-16):
+  mirrors no longer share a height, and =view:viewport()= answers for the client
+  whose input is running./
 
 - *G1-3 (page motions are package policy over the motion-closure seam).*
   vim: =C-f=/=C-b= move the caret a full page (count = pages), =C-d=/=C-u=

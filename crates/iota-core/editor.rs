@@ -318,7 +318,6 @@ impl Editor {
         }
 
         let before = view.snapshot(buffer);
-        view.forget_drawn_caret(buffer);
         view.count_own_edit();
         buffer.set_acting_view(Some(view_id));
         let outcome = f(view, buffer);
@@ -461,7 +460,6 @@ impl Editor {
             .buffers
             .get_mut(view.buffer_id())
             .ok_or(Error::BufferNotFound)?;
-        view.forget_drawn_caret(buffer);
         view.count_own_edit();
         buffer.set_acting_view(Some(view_id));
         let step = buffer.undo();
@@ -485,7 +483,6 @@ impl Editor {
             .buffers
             .get_mut(view.buffer_id())
             .ok_or(Error::BufferNotFound)?;
-        view.forget_drawn_caret(buffer);
         view.count_own_edit();
         buffer.set_acting_view(Some(view_id));
         let step = buffer.redo();
