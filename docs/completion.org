@@ -111,7 +111,7 @@ iota.completion.register{
 - =view=, =buffer= :: the acting view and its buffer
 - =track(token)= :: records an in-flight language server request so that a re-query can cancel it
 - =alive()= :: false once the session the source is gathering for has ended; check it after a wait, before doing costly work on an answer. Until the session opens, which is after the source first yields, it is false too
-- =param=, =replace= :: command line only; =param= describes a parameter prompt and =replace= edits the line on accept
+- =param=, =path=, =replace= :: command line only; =path= is the file name being typed, spaces included, if it is one; =param= describes a parameter prompt and =replace= edits the line on accept
 
 =complete= returns a list of candidates, or =nil=, or =nil, err= where =err= is a table with =code= and =message=. The list may also carry =incomplete = true=, to be asked again when the prefix changes (buffers only), and =clipped = true=, to say the source left candidates out.
 
@@ -161,7 +161,11 @@ The scan costs about 4.5 µs per KiB, about 0.35 ms at the threshold. Each word 
 
 *** Paths
 
-Completes the path before the caret: a run of ASCII letters, digits and =. _ - ~ /= that contains a =/=. A space, quote or non-ASCII character ends it. The source lists the directory part with =iota.io.list_dir= and parks meanwhile. Relative paths resolve against the server's working directory, as =:e= does, and =~/= expands from =HOME=.
+Completes the path before the caret. In a buffer nothing marks where a path starts, so the source tries a few readings of the line and takes the first that names a directory: from each of the last four words that contain a =/= or start with =~=, the earliest first, and then the last word without the non-ASCII text it starts with. A path may therefore have spaces in its directories, once a word with a =/= has begun it, but not in the file name. A quote or other punctuation ends it. If no reading names a directory, the text was not a path (=and/or=) and nothing is reported.
+
+On the command line, everything after a command that takes a file name is the path, and so is the answer to a prompt for one. Spaces and other characters are then part of it.
+
+The source lists the directory with =iota.io.list_dir= and parks meanwhile. Relative paths resolve against the server's working directory, as =:e= does, and =~/= expands from =HOME=.
 
 Directory names are offered with a trailing separator, so that accepting one leads into the next level. Dot files are hidden unless =completion.path_hidden= is set or the name being typed starts with a dot. =/= is a trigger character.
 
@@ -287,7 +291,8 @@ An item with =data= and no edits is resolved after the insert with =completionIt
 In the command line (=runtime/core/commandline.lua=), =<tab>=, =C-n= and =C-p= open completion and then move through it. The prefix depends on what is being typed:
 - on the command line itself, the characters after the last space or =/=, so =lsp-st= filters as one word and a path filters on its last part
 - after a command whose first parameter is a buffer, everything after the command, so that names with spaces work
-- at a parameter prompt, the whole line, or for a path the part after the last space or =/=
+- after a command whose first parameter is a path, the part after the last =/=
+- at a parameter prompt, the whole line, or for a path the part after the last =/=
 
 Each change to the line pushes the prefix to the engine, since these keys already run Lua. When a space or =/= empties the prefix, the menu closes; trigger again to list the next level. Accept replaces the prefix in the line.
 
@@ -302,14 +307,7 @@ While a session is open, a mode in the =completion= category (above language and
 A state's own keymap takes precedence over modes, so what works depends on the package:
 - default (=cua=) :: the keys above work. Its =<cr>= binding steps aside when a row is selected.
 - vim :: =C-n=, =C-p= and =C-g= work. =<cr>= in insert state steps aside when a row is selected. =<esc>= leaves insert state, which closes the session.
-- emacs :: =C-n= and =C-p= move by line, so no key opens completion in a buffer or moves through the menu. =M-x completion-trigger=, =completion.auto= and a click on a row work, and =<cr>= accepts a selected row. =C-g= runs the global cancel, which closes the session.
-
-To complete from the keyboard under emacs, bind the commands in =init.lua=:
-
-#+begin_src lua
-iota.state.keymap("insert")["M-/"] = { run = "completion-next" }
-iota.state.keymap("insert")["M-?"] = { run = "completion-prev" }
-#+end_src
+- emacs :: =C-M-i= opens completion and selects the next row. Some terminals send it as =M-<tab>=, which is bound too. =C-n= and =C-p= move by line, and through the menu while it is open. =<cr>= accepts a selected row. =C-g= runs the global cancel, which closes the session.
 
 * Lua API
 

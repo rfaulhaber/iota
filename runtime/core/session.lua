@@ -166,18 +166,9 @@ local function acting_workspace(ctx)
   return ctx and ctx.workspace or iota.workspace.current()
 end
 
--- The layout of the client that left last. A daemon goes on saving with nobody
--- attached, and without this its session would lose the windows.
-local departed_layout
-
-local function layout_of(client)
-  return iota.window.save({ client = client }, { cursors = true })
-end
-
 -- The table a save writes.
 local function build(ctx, ws)
-  local client = iota.window.layout_client(ctx and ctx.client)
-  local layout = client and layout_of(client) or departed_layout
+  local layout = iota.window.__session_layout(ws, ctx and ctx.client)
 
   -- The cursors of buffers a window shows come from the window (the focused
   -- one when several show the file); the layout's paths are written resolved.
@@ -186,6 +177,7 @@ local function build(ctx, ws)
     each_leaf(layout, function(leaf)
       if not leaf.path then return end
       leaf.path = resolve(leaf.path)
+      leaf.cursors = leaf.cursors or iota.session.positions.lookup(leaf.path)
       if leaf.cursors and (shown[leaf.path] == nil or leaf.focused) then
         shown[leaf.path] = leaf.cursors
       end
@@ -608,7 +600,9 @@ iota.hook.add("client-detach", function(ev)
   local client = ev and ev.client
   if client == nil then return end
   local file, text, body = stage_final({ client = client })
-  if iota.window.layout_client(client) == client then departed_layout = layout_of(client) end
+  -- A daemon goes on saving with nobody attached, and keeps the windows of the
+  -- client that left last.
+  if iota.window.layout_client(client) == client then iota.window.__remember_layout(client) end
   iota.window.__forget_client(client)
   if file then iota.command.spawn(function() publish(file, text, body) end) end
 end, { id = "session.client-detach" })

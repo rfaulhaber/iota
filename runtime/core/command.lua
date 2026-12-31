@@ -231,6 +231,12 @@ function iota.command.__takes_buffer(name)
   return rest_position(params) == 1 and params[1].type == "buffer"
 end
 
+-- Whether what follows `name` on a typed line is a file's name, to its end.
+function iota.command.__takes_path(name)
+  local params = params_of(name)
+  return rest_position(params) == 1 and params[1].type == "path"
+end
+
 -- Split the text after `name` on a typed command line into its argument
 -- strings: at whitespace, except that the names of files and buffers contain
 -- spaces, so a parameter that takes one has the rest of the text as typed

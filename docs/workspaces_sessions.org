@@ -55,7 +55,7 @@ Detection runs at startup and on =workspace-open=, never when a file is opened: 
 
 ** Which workspace a buffer joins
 
-When a file is opened or loaded, its buffer goes to the workspace with the longest root that contains the path, compared by whole path components. A file under no root joins the acting workspace. A relative path is resolved against the server's directory for this, and the buffer keeps the spelling it was given. Opening a file that is already open switches to its buffer, whatever workspace that is in. A new empty buffer that a command makes, such as a results buffer, joins the acting workspace, and the one a window falls back to after =kill-buffer= joins the killed buffer's.
+When a file is opened or loaded, its buffer goes to the workspace with the longest root that contains the path, compared by whole path components. A file under no root joins the acting workspace. A relative path is resolved against the server's directory for this, and the buffer keeps the spelling it was given. Opening a file that is already open switches to its buffer, whatever workspace that is in, also when the new path leads there through a symlink. A new empty buffer that a command makes, such as a results buffer, joins the acting workspace, and the one a window falls back to after =kill-buffer= joins the killed buffer's.
 
 Placement happens only at that moment. Saving under another name, or taking another path with =reload <path>=, leaves the buffer where it is, and opening a workspace does not move buffers that are already open.
 
@@ -115,7 +115,7 @@ The content is a table written by ~iota.serialize~:
 
 A cursor is ~{ anchor, head, kind, primary }~, with byte offsets. Paths are absolute and normalized, without symlink resolution.
 
-The layout is that of the client that caused the save, or of the client laid out most recently when no client did. For a file shown in several windows, the entry in ~buffers~ takes the focused window's cursors if that window is one of them. Buffers without a file are not listed, and a window that showed one (including a results window) comes back with an empty buffer.
+The layout is that of the client that caused the save, or of the client laid out most recently when no client did. If none of its windows shows a buffer of the workspace being saved, the session records the last layout that did, so quitting while the window is on another project keeps the first project's windows. For a file shown in several windows, the entry in ~buffers~ takes the focused window's cursors if that window is one of them. Buffers without a file are not listed, and a window that showed one (including a results window) comes back with an empty buffer.
 
 A session does not hold scroll positions, the jump list, registers, marks, a window's editing state such as a vim mode, workspace names or settings, the set of open workspaces, or unsaved text. Crash recovery covers unsaved text.
 
@@ -276,7 +276,7 @@ A journal is foreign to every process except the one that wrote it, or one that 
 
 ** Quitting with unsaved changes
 
-Since the journal keeps unsaved text, =quit= does not ask about it: the journals are written first and the message =N unsaved buffers kept for recovery= is shown.
+Since the journal keeps unsaved text, =quit= does not ask about it: the journals are written first and the message =N unsaved buffers kept for recovery= is shown. The terminal client prints it once the shell is back. The GUI closes without showing it.
 
 When some buffer's text would be lost, =quit= and =shutdown= ask =N unsaved buffers will be lost, not kept for recovery; quit anyway? (y/n)= (or =shut down anyway?=), and any answer that does not start with =y= or =Y= cancels. Text would be lost when journaling is off for the buffer, the buffer is over the cap, its path cannot be journaled, there is no state directory, or the write fails or does not finish within 5 seconds. The buffers are counted again after the answer, since other clients can edit while the question waits.
 
@@ -290,7 +290,7 @@ Only the newest journal of a file is offered; older ones stay in =recover-list=.
 
 *When a session is restored*, including at startup, iota takes the newest journal of each file that the session lists or that lies in the workspace, and the journals of buffers without a file that were written under the workspace's root. A buffer that is open with unsaved changes is skipped, and a journal equal to its open buffer is deleted. The rest are offered in one question, =Recover unsaved changes in N buffers? (y/n)=. Files that are not open are offered without comparing them with the disk. Recovered buffers that no window shows can be reached with =list-buffers=.
 
-Recovery replaces the buffer's text as one undo step and leaves it modified, with cursors where they were, so undo returns to the text from before. A file that has since been deleted comes back as a modified buffer at its path, and saving recreates it. A later save is checked against the file as it was when the journal was read. The buffer takes the journal's encoding and lossy-load flag, so text from a lossy load still refuses to save until acknowledged (=DESIGN.org= §11). The old journal stays until the buffer's own journal has been written.
+Recovery replaces the buffer's text as one undo step and leaves it modified, so undo returns to the text from before. The cursors stay where they were. When a saved position was past the end of the file on disk and the cursors have not moved since, they go to that position in the recovered text. A file that has since been deleted comes back as a modified buffer at its path, and saving recreates it. A later save is checked against the file as it was when the journal was read. The buffer takes the journal's encoding and lossy-load flag, so text from a lossy load still refuses to save until acknowledged (=DESIGN.org= §11). The old journal stays until the buffer's own journal has been written.
 
 After =n=, the journal is kept, the process does not ask about it again, and the message =unsaved changes not recovered; recover-list shows them, recover-discard deletes them= is shown. If a buffer is edited or closed while a question waits, nothing is applied to it and its journal is kept.
 
@@ -331,7 +331,7 @@ Any other value acts as ="multi"=. The setting applies to =lsp-rename= and =lsp-
 
 The list is a results window named =Edit preview=, with one row per file: its path relative to the acting workspace's root, the number of edits, and =open= or =load=. It names files and does not show the changes. The question is =Apply N edits in M files? (y/n)=. Any answer that does not start with =y= or =Y= discards the edit with =rename cancelled= or =code action cancelled=, and the rows read =not applied=.
 
-The edit is also refused if what it was computed from has changed while the question waited: a buffer was edited, a file changed on disk, or a file it meant to load was opened in a buffer. The message ends in =rerun=. A change between the server reading a file that is not open and the edit arriving is not detected, because the server sends no version for such a file. Open files are matched by the spelling of their path, so one opened through a symlinked directory counts as not open, and the edit loads and saves a second copy from disk. How an edit is staged and applied is in =docs/lsp.org=.
+The edit is also refused if what it was computed from has changed while the question waited: a buffer was edited, a file changed on disk, or a file it meant to load was opened in a buffer. The message ends in =rerun=. A change between the server reading a file that is not open and the edit arriving is not detected, because the server sends no version for such a file. A file open under another path, through a symlink, counts as open. The server takes the two paths for two files and computes the edit from the one on disk, so the edit is refused while that buffer has unsaved changes. How an edit is staged and applied is in =docs/lsp.org=.
 
 Once applied, each row reads =edited= (an open buffer, left unsaved), =saved= (a file that was loaded, edited, written and closed) or =kept: <reason>= (the write failed and the buffer stays open). These writes never prompt. =<cr>= on a row opens its file once the edit has finished. If the results window has been closed, reused or saved to a file meanwhile, its rows are left as they are. =C-g= while iota is asking or applying drops the command, and its rows are never settled.
 

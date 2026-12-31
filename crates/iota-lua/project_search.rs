@@ -18,9 +18,9 @@
 //! apply and the handle is version-less.
 //!
 //! Contract: the open-buffer overlay is keyed by canonical path. A disk entry
-//! and an open buffer only match when both resolve to the same form, so the
-//! root `search_async` is called with must already be canonical (nothing here
-//! re-canonicalizes it). The walk bounds entries across the whole walk
+//! and an open buffer only match when both resolve to the same form, so the walk
+//! starts from the canonical form of the root it is given. Entries name files
+//! relative to the root, which reads the same under either form. The walk bounds entries across the whole walk
 //! ([`PROJECT_ENTRY_CAP`]), matches within one file (`MATCH_CAP`), bytes
 //! materialized for one file ([`PROJECT_FILE_BYTE_CAP`]), text materialized
 //! per entry ([`ENTRY_TEXT_CAP`]), and cancellation latency (checked between
@@ -242,6 +242,7 @@ fn spawn_with_limits(
                 // Canonicalizing is a filesystem call; it runs here, beside
                 // the walk itself, and not on the calling thread.
                 let overlay = canonicalize_overlay(overlay);
+                let root = canonical(&root).unwrap_or(root);
                 walk_project(&root, &query, overlay, &walk_inner, token, &limits, || {
                     cancel.is_cancelled()
                 })
@@ -281,6 +282,10 @@ fn snapshot_open_buffers(lua: &Lua) -> mlua::Result<Vec<(Utf8PathBuf, Box<dyn Te
     Ok(overlay)
 }
 
+fn canonical(path: &Utf8Path) -> Option<Utf8PathBuf> {
+    Utf8PathBuf::from_path_buf(fs_err::canonicalize(path).ok()?).ok()
+}
+
 /// Key the overlay by canonical path so walker paths (canonical root +
 /// relative components) find it. A buffer whose path does not resolve
 /// (deleted or never-saved file) drops out, since the walker would not visit
@@ -290,11 +295,7 @@ fn canonicalize_overlay(
 ) -> HashMap<Utf8PathBuf, Box<dyn TextStore>> {
     snapshot
         .into_iter()
-        .filter_map(|(path, store)| {
-            let canonical = fs_err::canonicalize(&path).ok()?;
-            let canonical = Utf8PathBuf::from_path_buf(canonical).ok()?;
-            Some((canonical, store))
-        })
+        .filter_map(|(path, store)| Some((canonical(&path)?, store)))
         .collect()
 }
 
@@ -355,13 +356,14 @@ fn walk_project(
             .collect::<Vec<_>>()
             .join("/");
         let mut entries = group_by_line(&display, &text, &matches.ranges);
-        if emitted + entries.len() > PROJECT_ENTRY_CAP {
-            entries.truncate(PROJECT_ENTRY_CAP - emitted);
-            clipped = true;
-        }
+        // A walk at the cap goes on until something is left out, which is what
+        // `clipped` says.
+        let full = emitted + entries.len() > PROJECT_ENTRY_CAP;
+        entries.truncate(PROJECT_ENTRY_CAP - emitted);
         emitted += entries.len();
         push(inner, token, entries);
-        if emitted >= PROJECT_ENTRY_CAP {
+        if full {
+            clipped = true;
             break;
         }
     }
@@ -1287,5 +1289,31 @@ mod tests {
         let got: Vec<(usize, String)> = entries.iter().map(|e| (e.line, e.text.clone())).collect();
         assert_eq!(got, expected);
         assert_eq!(got.len(), 4);
+    }
+
+    /// Ten files of `MATCH_CAP` matching lines fill the entry cap exactly; the
+    /// eleventh does not fit. The files are equal, so the walk order does
+    /// not matter.
+    async fn entry_cap_search(files: usize) -> (usize, bool) {
+        let (rt, _scheduler) = setup();
+        let dir = tempdir();
+        let root = canon_root(&dir);
+        let body = "needle\n".repeat(PROJECT_ENTRY_CAP / 10);
+        for i in 0..files {
+            write_file(&root, &format!("{i:02}.txt"), &body);
+        }
+        let spec = SearchSpec {
+            pattern: "needle".to_owned(),
+            ..Default::default()
+        };
+        let token = spawn(rt.lua(), root, &spec).unwrap().unwrap();
+        let (entries, clipped) = drain_all(rt.lua(), token).await;
+        (entries.len(), clipped)
+    }
+
+    #[tokio::test]
+    async fn a_search_that_fills_the_entry_cap_is_clipped_only_if_more_matched() {
+        assert_eq!(entry_cap_search(11).await, (PROJECT_ENTRY_CAP, true));
+        assert_eq!(entry_cap_search(10).await, (PROJECT_ENTRY_CAP, false));
     }
 }

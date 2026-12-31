@@ -103,24 +103,23 @@ end
 -- ── Keyboard macros (docs/keybinding_packages.org) ───────────────────────────
 -- `F3` / `C-x (` start defining, `F4` / `C-x )` end, `F4` / `C-x e` replay the
 -- last macro defined, with the universal argument as the repeat count. emacs
--- keeps one last macro, not one per view; the recording itself is per view.
+-- keeps one last macro, not one per view; the recording itself is per client.
 local kbd_macro = nil -- the tokens of the last keyboard macro defined
-local defining = {}   -- view id → true between F3 and F4
+local defining = {}   -- client id → true between F3 and F4
 
 local function kmacro_start(ctx)
-  defining[ctx.view:id()] = true
-  iota.keymap.record(ctx.view, true)
+  defining[ctx.client] = true
+  iota.keymap.record(ctx, true)
   iota.status("Defining kbd macro...")
 end
 
 local function kmacro_end(ctx)
-  local id = ctx.view:id()
-  if not defining[id] then
+  if not defining[ctx.client] then
     iota.message("Not defining a keyboard macro")
     return
   end
-  defining[id] = nil
-  kbd_macro = iota.keymap.record(ctx.view, false) or kbd_macro
+  defining[ctx.client] = nil
+  kbd_macro = iota.keymap.record(ctx, false) or kbd_macro
   iota.status("Keyboard macro defined")
 end
 
@@ -139,15 +138,16 @@ local function kmacro_call(ctx)
 end
 
 local function kmacro_end_or_call(ctx)
-  if defining[ctx.view:id()] then kmacro_end(ctx) else kmacro_call(ctx) end
+  if defining[ctx.client] then kmacro_end(ctx) else kmacro_call(ctx) end
 end
 
 -- ── The command wrapper ───────────────────────────────────────────────────────
 -- The package's own commands go through `cmd`, which records this/last for the
 -- kill ring and yank-pop, clears a consumed argument, and deactivates the mark
 -- when the command edited the buffer (transient-mark-mode's rule: a
--- modification ends the region; motions keep it). A key that names a core
--- command does none of this. The emacs name is registered as a command when it
+-- modification ends the region; motions keep it). A command that is not the
+-- package's own only ends what the one before it left open (`after_command`).
+-- The emacs name is registered as a command when it
 -- is free, so `M-x forward-char` runs it and help can find the key that does.
 
 local function deactivate(ctx)
@@ -183,6 +183,16 @@ local function cmd(name, fn, opts)
   end
   local meta = iota.command.describe(name)
   return { run = run, desc = opts.desc or (meta and meta.desc) }
+end
+
+-- The state's `settle` hook, which runs after every command. One that did not
+-- record itself in `this` is a core command, a mode's or the user's: it is no
+-- kill or yank for the next command to continue, and it takes no argument, so
+-- a pending one ends with it.
+local function after_command(ctx)
+  local id = ctx.view:id()
+  if this[id] == nil then last[id], args[id] = nil, nil end
+  this[id] = nil
 end
 
 -- ── Motions ──────────────────────────────────────────────────────────────────
@@ -549,8 +559,7 @@ local function yank_pop(ctx)
   end
   local spans = yanked[id]
   if not spans or #ring.entries == 0 then return end
-  -- A core command, which is not recorded as the last one, may have changed
-  -- the cursors since.
+  -- An edit in another view may have merged cursors since.
   if #spans ~= ctx.view:cursor_count() then
     iota.message("Previous command was not a yank")
     return
@@ -573,6 +582,7 @@ end
 
 local function self_insert(ctx)
   if not (ctx.text and #ctx.text > 0) then return end
+  this[ctx.view:id()] = "self-insert"
   -- A digit typed while an argument is pending continues it (`C-u 3 4`,
   -- `M-3 4`); only a digit with no argument open is text.
   if args[ctx.view:id()] and ctx.text:match("^%d$") then
@@ -583,7 +593,7 @@ local function self_insert(ctx)
   if not text then return end
   ctx.view:insert(text, { coalesce = true })
   deactivate(ctx)
-  this[ctx.view:id()], last[ctx.view:id()] = "self-insert", "self-insert"
+  last[ctx.view:id()] = "self-insert"
 end
 
 -- One deletion per count, for as long as each finds something to delete.
@@ -792,7 +802,13 @@ local keymaps = {
   ["M-l"]       = cmd("downcase-word", case_word(iota.text.lower), { desc = "Downcase to the end of the word" }),
   ["M-c"]       = cmd("capitalize-word", case_word(capitalize), { desc = "Capitalize the word" }),
   ["M-^"]       = cmd("delete-indentation", delete_indentation, { desc = "Join this line to the previous one" }),
-  ["<tab>"]     = { run = "indent-line", desc = "Reindent the line" },
+  -- Declines when a mode binds the key, which the state map would outrank.
+  ["<tab>"]     = { run = "indent-line", desc = "Reindent the line", when = function(ctx)
+    local beneath = { view = ctx.view }
+    local plain = iota.keymap.walk(beneath, { "<tab>" }).run
+    beneath.buffer = ctx.buffer
+    return iota.keymap.walk(beneath, { "<tab>" }).run == plain
+  end },
   ["C-j"]       = { run = "newline-and-indent", desc = "Newline and indent" },
   -- Undo
   ["C-/"]       = cmd("undo", undo, { desc = "Undo" }),
@@ -841,6 +857,15 @@ local keymaps = {
   ["<f1>"] = { run = "help", desc = "Open help" },
 }
 
+-- `C-M-i`, which some terminals send as `M-<tab>`, opens completion or takes the
+-- next candidate. An open menu has `C-n` and `C-p` too: they decline, and the
+-- completion mode's bindings beneath this map get them.
+keymaps["C-M-i"] = { run = "completion-next" }
+keymaps["M-<tab>"] = { run = "completion-next" }
+for _, key in ipairs({ "C-n", "C-p" }) do
+  keymaps[key].when = function(ctx) return not iota.completion.active(ctx.view) end
+end
+
 -- The emacs names for two shared commands, reachable from `M-x`.
 iota.command.alias("query-replace", "replace-interactive")
 iota.command.alias("switch-to-buffer", "buffer")
@@ -855,14 +880,27 @@ for d = 0, 9 do
 end
 
 -- The ESC prefix mirrors every `M-` binding, for terminals with no
--- modifier protocol: `<esc> x` is `M-x`. It waits like every prefix.
-do
-  local esc = {}
-  for key, binding in pairs(keymaps) do
-    if key:sub(1, 2) == "M-" then esc[key:sub(3)] = binding end
-  end
-  keymaps["<esc>"] = esc
+-- modifier protocol: `<esc> x` is `M-x`, and `<esc> C-s` is `C-M-s`. It waits
+-- like every prefix. It is a view of the state's map and not a copy, so a key
+-- bound later in `init.lua` has its ESC form too. A key set on the prefix
+-- itself comes first.
+local function with_meta(key)
+  return key:match("^C%-.") and "C-M-" .. key:sub(3) or "M-" .. key
 end
+keymaps["<esc>"] = setmetatable({}, {
+  __index = function(_, key)
+    return type(key) == "string" and keymaps[with_meta(key)] or nil
+  end,
+  __pairs = function(own)
+    local merged = {}
+    for key, binding in next, keymaps do
+      local control, rest = key:match("^(C?%-?)M%-(.+)$")
+      if rest and (control == "" or control == "C-") then merged[control .. rest] = binding end
+    end
+    for key, binding in next, own do merged[key] = binding end
+    return next, merged, nil
+  end,
+})
 
 iota.state.define("insert", {
   cursor = "bar",
@@ -872,13 +910,17 @@ iota.state.define("insert", {
     if ctx.text and #ctx.text > 0 then ctx.view:insert(ctx.text, { coalesce = true }) end
     deactivate(ctx)
   end,
+  settle = after_command,
+  -- The command line and the search leave this state, and what is run from
+  -- there is not the command that opened them.
+  on_exit = function(ctx) this[ctx.view:id()] = nil end,
   keymaps = keymaps,
 })
 
 -- `C-s` / `C-r` inside a search continue it: the search state's own map
--- gains the two keys. The `search-next`/`search-prev` commands act on the
--- accepted search, so a step inside the search accepts it, as `<cr>` does, and
--- then runs one of them.
+-- gains the two keys. `search-next` acts on the accepted search, so a step
+-- inside the search accepts it, as `<cr>` does, and then runs it. The key names
+-- the direction, whichever way the search was going.
 do
   local search = iota.state.__defs.search
   if search and search.keymaps then
@@ -887,7 +929,8 @@ do
         run = function(ctx)
           local accept = search.keymaps["<cr>"].run
           accept(ctx)
-          iota.command.run(ctx, direction == "forward" and "search-next" or "search-prev", {})
+          if iota.search.last then iota.search.last.direction = direction end
+          iota.command.run(ctx, "search-next", {})
         end,
         desc = direction == "forward" and "Move to the next match" or "Move to the previous match",
       }

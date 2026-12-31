@@ -41,7 +41,7 @@ The first tagged release. The 0.1.0 alpha was never tagged, so this section list
 - The next start in a workspace restores its windows, open buffers, carets, and command and search history. =session.restore= is =auto= (the default), =prompt= or =never=; =session-save= and =session-restore= do it by hand. A file you closed earlier opens again where you left it.
 - Unsaved changes survive a crash and a quit. iota journals every modified buffer up to 16 MiB, unnamed ones included, three seconds after you stop typing and at least every thirty seconds while you type. It offers the text back when you next open the workspace or the file, and never restores it without asking.
 - =recover-list= lists the journals, =recover-discard= deletes those of a file, and =recovery.journal= turns journaling off.
-- Quitting with unsaved changes says how many buffers were kept for recovery. It asks first when some text could not be kept, for example because the disk is full. =quit!= and =shutdown!= do not ask.
+- Quitting with unsaved changes says in the terminal how many buffers were kept for recovery. It asks first when some text could not be kept, for example because the disk is full. =quit!= and =shutdown!= do not ask.
 - Closing the GUI window asks in the same cases. =gui.confirm_close = false= closes it without asking.
 - A daemon stopped by SIGTERM, SIGINT or SIGHUP saves its session and keeps unsaved changes for recovery. A second signal ends it at once.
 - A daemon keeps the last client's windows in its session after that client has left.
@@ -75,7 +75,7 @@ The first tagged release. The 0.1.0 alpha was never tagged, so this section list
 - If you pause after a prefix key, a panel lists the keys that can follow. =which_key.delay= sets the wait in milliseconds (400 by default, 0 for none, =false= to turn it off).
 
 ** Completion
-- =C-n= and =C-p= open the completion menu and move through it, and =<cr>= accepts the selected candidate. Under emacs those two keys move by line, so the menu opens with =M-x completion-trigger= or =completion.auto=, and a row is chosen with the mouse. =completion.auto= opens it as you type and is off by default; =completion.auto_min_chars= sets how much you have to type first.
+- =C-n= and =C-p= open the completion menu and move through it, and =<cr>= accepts the selected candidate. Under emacs the menu opens with =C-M-i=, and those two keys move by line until it is open. =completion.auto= opens it as you type and is off by default; =completion.auto_min_chars= sets how much you have to type first.
 - Candidates come from the words in the buffer, file paths and the language server, are matched fuzzily, and show which characters matched. A menu holds at most 4000 of them and says when it was clipped.
 - Accepting a candidate applies at every caret as one undo step, and adds the import that the server sends with it.
 
@@ -92,9 +92,9 @@ The first tagged release. The 0.1.0 alpha was never tagged, so this section list
 - Text objects: =iW aW ip ap=, bracket pairs (=i(=, =a{=, =ib=, =iB= and the rest, with a count) and quotes. They also select in visual mode.
 - Operators => < = g~ gu gU=, and the commands =~ r R X D C J o O A I gi gv=. =.= repeats them, including inserted text that came from a completion.
 - Visual line mode (=V=), and =I=, =A=, =x=, =s= and a ragged =$= in visual block mode, where you type on every row at once.
-- =:s= takes a range, the flags =g c i I n=, and =&= and =\1= to =\9= in the replacement. The pattern is a Rust regular expression, and an empty one reuses the last search. =:= from a visual mode starts with =:'<,'>=.
+- =:s= takes a range, the flags =g c i I n=, and =&= and =\1= to =\9= in the replacement. The pattern is a Rust regular expression, and an empty one reuses the last search. =:s= without a pattern, =:&= and =&= repeat the last substitution, and =:&&= keeps its flags. =:= from a visual mode starts with =:'<,'>=.
 - The command line reaches every iota command by name, and adds =:N=, =:wq=, =:x=, =:q!=, =:w!=, =:e!=, =:noh=, =:ls=, =:b=, =:bn=, =:bp= and =:bd=.
-- Macros: =q{reg}= records, =qA= appends, =@{reg}= and =@@= replay, with a count. A replay ends at the first error or after 10,000 keys.
+- Macros: =q{reg}= records, =qA= appends, =@{reg}= and =@@= replay, with a count. A recording goes on when you change window or buffer. A replay ends at the first error or after 10,000 keys.
 - =C-o= and =C-i= walk the jump list, =C-^= shows the alternate buffer, =C-w h j k l= moves between windows, =C-w o= closes the others, and counts work on the resize keys. =K=, =gd=, =gr=, =]d= and =[d= use the language server.
 
 ** emacs package

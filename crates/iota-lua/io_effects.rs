@@ -66,6 +66,8 @@ enum Staged {
         /// The identity of the file the write landed, for `commit_save` to
         /// record; `None` until the job finishes.
         landed: Option<FileIdentity>,
+        /// The command that would commit it was canceled while the job ran.
+        swept: bool,
     },
     /// An open whose read has not completed: the job reads `path`, then replaces
     /// this with [`Staged::Loaded`].
@@ -445,6 +447,7 @@ pub(crate) fn stage_save(lua: &Lua, request: SaveRequest) -> mlua::Result<Option
             content: Some(content),
             expected,
             landed: None,
+            swept: false,
         },
     );
     Ok(Some(token))
@@ -1113,13 +1116,69 @@ pub fn drain_writes(lua: &Lua, timeout: Duration) -> bool {
     true
 }
 
+/// Record on their buffers what canceled saves have landed since the sweep, so
+/// that the next save does not take the editor's own write for another
+/// program's. Called before a save reads what its buffer believes is on disk.
+pub(crate) fn settle_swept(lua: &Lua) {
+    let Some(staging) = lua.app_data_ref::<IoStaging>() else {
+        return;
+    };
+    let landed = take_landed(&mut staging.inner.lock(), true);
+    drop(staging);
+    record_all(lua, &landed);
+}
+
+/// Remove the landed writes nobody has committed, or only those whose command
+/// was `swept`, and return the ones that are saves to the buffer's own file. A
+/// save-as canceled before its commit leaves the buffer on the file it had,
+/// which the write says nothing about.
+fn take_landed(inner: &mut Inner, swept_only: bool) -> Vec<StagedWrite> {
+    let mut landed_orphans = Vec::new();
+    inner.entries.retain(|_, staged| match staged {
+        Staged::Write {
+            buffer,
+            path,
+            binding,
+            version,
+            landed: Some(identity),
+            swept,
+            ..
+        } if *swept || !swept_only => {
+            if *binding == Binding::Own {
+                landed_orphans.push(StagedWrite {
+                    buffer: *buffer,
+                    path: path.clone(),
+                    binding: Binding::Own,
+                    version: *version,
+                    identity: Some(*identity),
+                });
+            }
+            false
+        }
+        _ => true,
+    });
+    landed_orphans
+}
+
+fn record_all(lua: &Lua, landed: &[StagedWrite]) {
+    if !landed.is_empty()
+        && let Some(mut editor) = lua.app_data_mut::<iota_core::editor::Editor>()
+    {
+        for write in landed {
+            if let Some(buffer) = editor.buffer_mut(write.buffer) {
+                crate::view::record_landed(buffer, write);
+            }
+        }
+    }
+}
+
 /// The C-g sweep's IO leg (`docs/async-loop.org`): drop every staged read and
 /// stash, and evict any [`Staged::Write`] whose path is no longer in flight.
 /// Its write landed but the committing command is gone, so the metadata would
 /// otherwise leak as an orphan. A write whose job is running is left alone,
 /// because its payload already moved into the job, which completes and clears
 /// its own marker regardless, so a shutdown [`drain_writes`] still accounts for
-/// it; the entry it leaves behind is one bounded orphan for the next sweep. A
+/// it; the entry it leaves behind goes with the next save or sweep. A
 /// write or put that was staged but never spawned — its payload still here,
 /// because the yield after staging never reached the dispatcher — has no job
 /// to clear its marker, so the sweep frees the path itself.
@@ -1134,9 +1193,10 @@ pub fn clear(lua: &Lua) {
     let Some(staging) = lua.app_data_ref::<IoStaging>() else {
         return;
     };
-    let mut landed_orphans = Vec::new();
+    let landed;
     let drained = {
         let mut inner = staging.inner.lock();
+        landed = take_landed(&mut inner, false);
         let Inner {
             entries,
             writes_in_flight,
@@ -1144,8 +1204,14 @@ pub fn clear(lua: &Lua) {
         } = &mut *inner;
         let mut never_spawned = Vec::new();
         entries.retain(|_, staged| match staged {
-            Staged::Write { path, content, .. } if writes_in_flight.contains(path) => {
+            Staged::Write {
+                path,
+                content,
+                swept,
+                ..
+            } if writes_in_flight.contains(path) => {
                 if content.is_none() {
+                    *swept = true;
                     true
                 } else {
                     never_spawned.push(path.clone());
@@ -1160,23 +1226,6 @@ pub fn clear(lua: &Lua) {
                     false
                 }
             }
-            Staged::Write {
-                buffer,
-                path,
-                binding: Binding::Own,
-                version,
-                landed: Some(identity),
-                ..
-            } => {
-                landed_orphans.push(StagedWrite {
-                    buffer: *buffer,
-                    path: path.clone(),
-                    binding: Binding::Own,
-                    version: *version,
-                    identity: Some(*identity),
-                });
-                false
-            }
             _ => false,
         });
         for path in never_spawned {
@@ -1188,15 +1237,7 @@ pub fn clear(lua: &Lua) {
         staging.drained.notify_all();
     }
     drop(staging);
-    if !landed_orphans.is_empty()
-        && let Some(mut editor) = lua.app_data_mut::<iota_core::editor::Editor>()
-    {
-        for write in &landed_orphans {
-            if let Some(buffer) = editor.buffer_mut(write.buffer) {
-                crate::view::record_landed(buffer, write);
-            }
-        }
-    }
+    record_all(lua, &landed);
 }
 
 #[cfg(test)]
@@ -1527,6 +1568,57 @@ mod tests {
         let buf = editor.buffer(buffer).unwrap();
         assert_eq!(buf.disk_identity(), Some(landed));
         assert!(buf.is_modified());
+    }
+
+    /// A save canceled while its write runs lands later, and nothing records it
+    /// then: the next save does, before it says what it expects on disk.
+    #[test]
+    fn a_write_that_lands_after_the_sweep_is_recorded_before_the_next_save() {
+        let lua = lua_with_staging();
+        let mut editor = iota_core::editor::Editor::new();
+        let buffer = editor.create_buffer_from_text("text");
+        if let Some(buf) = editor.buffer_mut(buffer) {
+            buf.set_file_path(Some(Utf8PathBuf::from("/w")));
+        }
+        lua.set_app_data(editor);
+        let stage = || {
+            stage_write(
+                &lua,
+                buffer,
+                Utf8PathBuf::from("/w"),
+                0,
+                PendingContent::Bytes(vec![1]),
+                Expected::Any,
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let recorded = || {
+            let editor = lua.app_data_ref::<iota_core::editor::Editor>().unwrap();
+            editor.buffer(buffer).unwrap().disk_identity()
+        };
+        let landed = some_identity();
+        let land = |token| {
+            let staging = handle(&lua).unwrap();
+            finish_write(&staging, token, Utf8Path::new("/w"), Some(landed));
+        };
+
+        let token = stage();
+        begin_job(&lua, token);
+        clear(&lua);
+        settle_swept(&lua);
+        assert_eq!(recorded(), None, "still running");
+        land(token);
+        settle_swept(&lua);
+        assert_eq!(recorded(), Some(landed));
+        assert!(consume_write(&lua, token).is_none());
+
+        // One whose command is still parked is that command's to commit.
+        let token = stage();
+        begin_job(&lua, token);
+        land(token);
+        settle_swept(&lua);
+        assert!(consume_write(&lua, token).is_some());
     }
 
     fn stage_bytes_write(lua: &Lua, path: &str) -> u64 {

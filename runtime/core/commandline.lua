@@ -48,16 +48,28 @@ local function current_param(session)
   return read and read.pending[read.at].param or nil
 end
 
+-- The file name being typed, spaces included, or nil: the answer to a prompt
+-- for a path, or what follows a command that takes one.
+local function path_for(session)
+  local param = current_param(session)
+  if param then return param.type == "path" and session.line or nil end
+  local name, rest = session.line:match("^%s*(%S+)%s+(.*)$")
+  return name and iota.command.__takes_path(name) and rest or nil
+end
+
+local path_segment = package.config:sub(1, 1) == "\\" and "[^/\\]*$" or "[^/]*$"
+
 -- A read's prompted value is the whole line (docs/commands.org), so
 -- its completion prefix is the whole line too — except for a path, where
 -- the trailing segment after the last separator is what completes.
 -- A buffer's name on the invocation line is what follows the command, spaces
 -- and separators included.
 local function prefix_for(session)
-  local param = current_param(session)
-  if param and (param.type or "string") ~= "path" then return session.line end
+  local path = path_for(session)
+  if path then return path:match(path_segment) end
+  if current_param(session) then return session.line end
   local name, rest = session.line:match("^%s*(%S+)%s+(.*)$")
-  if not param and name and iota.command.__takes_buffer(name) then return rest end
+  if name and iota.command.__takes_buffer(name) then return rest end
   return completion_prefix(session.line)
 end
 
@@ -309,6 +321,7 @@ function iota.commandline.complete(view, opts)
     site = "commandline",
     text = session.line,
     prefix = prefix_for(session),
+    path = path_for(session),
     view = view,
     buffer = view:buffer(),
     param = param and {

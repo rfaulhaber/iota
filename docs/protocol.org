@@ -179,7 +179,7 @@ The =shutdown= command sends =Shutdown= to every client and stops the server, wi
 
 When a session ends in any other way, the server:
 
-1. Runs the =client-detach= hook while the client's views still exist. A handler may wait for a file write, but it cannot prompt, inject keys, cancel or ask for a shutdown.
+1. Runs the =client-detach= hook while the client's views still exist. A handler may wait for a file write, but it cannot prompt, use the clipboard, inject keys, cancel or ask for a shutdown.
 2. Resumes commands that were waiting for this client's answer with =nil=.
 3. Closes the client's views, except the primary view and views another client still shows. Buffers stay, including unsaved text.
 

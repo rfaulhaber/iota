@@ -116,9 +116,9 @@ Scans step by grapheme cluster (=docs/text-units.org=).
 
 The states are =normal= (the default), =insert=, =replace=, =visual=, =visual-line=, =visual-block=, =operator-pending= and =vim-replace-char=. The command line and search use the core states.
 
-- Every state except =replace= takes the keys the base map edits with (=<bs>=, =<del>=, =<cr>= and =<tab>=). Left unbound they would fall through to base, and =<bs>= in normal mode would erase text. =replace= binds only =<cr>= and =<bs>=, so =<tab>= inserts and =<del>= deletes there, and =.= does not repeat them.
+- Every state takes the keys the base map edits with (=<bs>=, =<del>=, =<cr>= and =<tab>=). Left unbound they would fall through to base, and =<bs>= in normal mode would erase text. In =insert= and =replace= they also record what they did for =.=.
 - A state map outranks mode maps, so the normal-state bindings for those keys, space, =C-h= and =q= carry a =when= that yields to an active UI mode binding the same key, such as the =<cr>= and =q= of a results window.
-- vim and emacs bind =<tab>= in their own states, so a language mode's =<tab>= binding applies only under cua, whose =<tab>= gives way to it, under base alone, and in =replace=.
+- A language mode's own =<tab>= applies in every package's typing state. cua's and emacs's =<tab>= give way to it. vim's =<tab>= and =<cr>= in =insert= run it and record the text it put before the caret. In =replace=, =<tab>= always types a tab.
 - A normal-mode caret rests on a character. The state's =settle= hook moves it back from the end of a line after each command, so no command has to.
 - =<esc>= ends the =.= record and the undo group, collapses a block insert to one caret, and enters normal. Leaving insert or replace steps the caret back one character unless it is at the start of a line.
 
@@ -157,7 +157,7 @@ As in vim, an exclusive motion that ends at the first column of a later line is 
 - =r{char}= replaces the count of characters, and does nothing when the line has fewer left. =r<cr>= splits the line.
 - =J= follows vim's spacing: one space, none before =)=, after a trailing blank or beside an empty line. The caret lands on the join.
 - =o= and =O= take the syntax tree's indent for the new line, and otherwise copy the line's.
-- =R= types over: each typed character replaces one, and =.= replays the session as type-over.
+- =R= types over: each typed character replaces one, a tab included, and =.= replays the session as type-over.
 - =gi= returns to where insert last stopped, kept as a mark per buffer. =gv= reselects the last visual selection, kept per view.
 - =p= and =P= rest on the first non-blank of a linewise paste and on the last character of a charwise one, or on its first when it spans lines.
 
@@ -181,7 +181,7 @@ With several cursors a register holds one slot per cursor (=docs/multiple-cursor
 
 =.= replays a record, kept per view, of the last change: an operator with its motion or text object (linewise, visual and block forms too), an edit such as =x=, =r=, =J= or =p=, or an insert session. A yank is not recorded. The record is a function that rebuilds the region at each cursor, and a replay is one undo step.
 
-An insert session records the typed text, never a range of the buffer. A caret motion or a forward delete cannot be expressed as typed text, so it marks the session, and =.= then replays the operator without the text. A plain =i= session with a caret motion leaves the earlier record in place. An operator and the text typed after it are one undo step, and an arrow key starts a new one.
+An insert or replace session records the typed text, never a range of the buffer, and the points in it where =<del>= deleted forward. A caret motion cannot be expressed as typed text, so it marks the session, and =.= then replays the operator without the text. A plain =i= session with a caret motion leaves the earlier record in place. An operator and the text typed after it are one undo step, and an arrow key starts a new one.
 
 Accepting a completion replaces the typed prefix without passing through the insert path, so the package listens to =completion-accepted=. It rewrites the record when the record ends in exactly the replaced text, and otherwise marks the session.
 
@@ -210,7 +210,7 @@ A block becomes one selection per row, so operators, registers, undo and drawing
 
 ** Search, marks and jumps
 
-=/= and =?= are the core incremental search (=docs/search.org=) as literal text with smart case. Highlights stay after the search is accepted, until =:noh=, and the search never lands on the match under the caret. =*= and =#= search for the whole word under or after the caret on the line, an identifier first and otherwise a run of non-blanks, and report =E348= when there is none. Inside a search, =M-r=, =M-c= and =M-w= toggle regex, case and whole-word matching.
+=/= and =?= are the core incremental search (=docs/search.org=) as literal text with smart case. Highlights stay after the search is accepted, until =:noh=, and the search never lands on the match under the caret. =*= and =#= search for the whole word under or after the caret on the line. When there is none they search for the punctuation there, which is found beside a word too, and with neither they report =E348=. Inside a search, =M-r=, =M-c= and =M-w= toggle regex, case and whole-word matching.
 
 =m= and a character sets a mark, which belongs to the buffer and follows edits. Setting a name again frees the old mark. =`= jumps to a mark and ='= to the first non-blank of its line. =``= and =''= go back to where the last jump to a mark started, and since each such jump records its own start, repeating one toggles between two places. =<= and =>= name the ends of the last visual selection. An unset mark does nothing.
 
@@ -235,9 +235,11 @@ In the replacement, =&= and =\0= are the whole match, =\1= to =\9= are groups, =
 | =I=  | respect case                                                         |
 | =n=  | count the matches and change nothing                                 |
 | =c=  | ask at each match of the range, through =replace-interactive=        |
-| =&=  | accepted and ignored                                                 |
+| =&=  | keep the flags of the last substitution; comes first                 |
 
-An empty pattern (=:s//x/=) reuses the last search and its flags. The substitution runs through the core replace engine as one batch and one undo step, and its pattern becomes the last search, so =n= continues it. With several cursors the range is resolved from the primary one.
+An empty pattern (=:s//x/=) reuses the last search with its switches, and ignores case where that search did. The substitution runs through the core replace engine as one batch and one undo step, and its pattern becomes the last search, so =n= continues it. With several cursors the range is resolved from the primary one.
+
+With no pattern at all, =:s= repeats the last substitution, on the current line or on a range, and so do =:&= and the =&= key. The flags are not repeated unless =&= asks for them (=:&&=), and more may follow (=:s g=, =:&g=). After a kept =g= or =c=, naming it again turns it off. The last substitution is kept apart from the last search, so a search in between does not change what is repeated. With none yet the message is =E33=.
 
 ** Limits
 
@@ -252,14 +254,14 @@ An empty pattern (=:s//x/=) reuses the last search and its flags. The substituti
 - A block paste does not pad short rows with spaces.
 - =visual-line= has no find motions and no =]f= or =[f=.
 - A text object in visual mode replaces the selection with the object's range.
-- A bare =:s= or =:&= reports =E486= and does not repeat the last substitution.
+- =:s= takes no count after its flags, and =g&= and =:~= do not exist.
 - Text committed while =r= waits (a paste or an input method) is inserted as text, and =r= keeps waiting.
 
 * The emacs package
 
 =runtime/emacs/init.lua= redefines the =insert= state and stays in it. Its bindings are in that state's map, apart from the ones it adds to the =search= state. Typing inserts at point, over a region too: there is no delete-selection mode.
 
-=C-x=, =C-h= and =<esc>= are prefix maps, and the state has =timeout = false=, so a prefix waits forever. The =<esc>= map mirrors every =M-= binding, for terminals that send Alt as an escape prefix.
+=C-x=, =C-h= and =<esc>= are prefix maps, and the state has =timeout = false=, so a prefix waits forever. The =<esc>= map mirrors every =M-= and =C-M-= binding of the state (=<esc> C-s= is =C-M-s=), for terminals that send Alt as an escape prefix. It looks them up as they are pressed, so a key bound in =init.lua= has its =<esc>= form too.
 
 ** Universal argument
 
@@ -276,7 +278,7 @@ The package's own commands go through a =cmd(name, fn, opts)= wrapper, which doe
 - It deactivates the mark when the command changed the buffer, unless the command has =keeps_mark=.
 - It registers the emacs name as a command when the name is free, so that =M-x forward-char= works and help can find the key. A name already taken keeps its definition.
 
-Typed text does the same bookkeeping itself. A key that names a core command, such as =C-x C-s=, =C-x 2=, =<tab>=, =C-j= or =M-%=, does none of it, so the previous command, the argument and the mark stay as they were.
+Typed text does the same bookkeeping itself. For any other command, such as =C-x C-s=, =<tab>=, =C-j= or a key of your own, the state's =settle= hook ends what the command before it left open: a kill after it starts a new entry, =M-y= refuses, and a pending argument is dropped. The mark stays as it was.
 
 =query-replace= and =switch-to-buffer= are aliases of =replace-interactive= and =buffer=.
 
@@ -298,7 +300,7 @@ The ring belongs to the package and holds sixty entries. Its head is copied to t
 
 ** Search and other commands
 
-=C-s= and =C-r= are the core incremental search. Inside a search they accept it and step to the next or previous match, and =M-r=, =M-c= and =M-s w= toggle regex, case and whole-word matching. =M-%= is =replace-interactive=. =C-x C-w= is =write-file=, which reads a path on the command line with the buffer's path as the default. =M-u=, =M-l= and =M-c= use the Unicode case mappings.
+=C-s= and =C-r= are the core incremental search. Inside a search they accept it and step forward and backward, whichever way it was going, and =M-r=, =M-c= and =M-s w= toggle regex, case and whole-word matching. =<esc>= cancels the search there, so those keys have no =<esc>= form. =C-M-i= (=M-<tab>=) opens completion and takes the next candidate. =M-%= is =replace-interactive=. =C-x C-w= is =write-file=, which reads a path on the command line with the buffer's path as the default. =M-u=, =M-l= and =M-c= use the Unicode case mappings.
 
 ** Limits
 
@@ -310,7 +312,7 @@ The ring belongs to the package and holds sixty entries. Its head is copied to t
 
 - Shift with the arrows, =<home>= or =<end>= extends the selection, and =C-S-<left>= and =C-S-<right>= extend it by a word. =C-<left>= and =C-<right>= move by a word. Plain arrows and =<esc>= drop the selection. =C-<home>= and =C-<end>= go to the ends of the buffer, and =C-a= selects all of it.
 - Typing and pasting replace a selection in one undo step. =<bs>= and =<del>= delete it.
-- =C-c= copies, =C-x= cuts and =C-v= pastes. With nothing selected, copy and cut take the whole line. Copy and cut write to both the system clipboard and the unnamed register. =C-v= reads the clipboard and falls back to the register when the client returns nothing, so copy and paste work within a session whatever the client can do. The TUI writes the clipboard (OSC 52) but cannot read it.
+- =C-c= copies, =C-x= cuts and =C-v= pastes. With nothing selected, copy and cut take the whole line. Copy and cut write to both the system clipboard and the unnamed register. =C-v= reads the clipboard. It pastes from the register when the client returns nothing, so copy and paste work within a session whatever the client can do, and when the clipboard still holds what was copied here, so each of several cursors gets its own part back. The TUI writes the clipboard (OSC 52) but cannot read it.
 - =C-o= opens a file, =C-q= quits, =C-f= finds, =<f3>= and =S-<f3>= go to the next and previous match, =<f1>= opens help and =M-x= runs a command by name. Inside a search, =M-r=, =M-c= and =M-w= toggle regex, case and whole-word matching. =C-s=, =C-z= and =C-y= come from base. =C-q= is an ordinary command run by the server, so a client has no quit key of its own.
 
 When it loads, the status line shows =C-s save · C-o open · C-f find · C-q quit · F1 help=. It has no keys for adding cursors and no Shift selection by page.
@@ -329,9 +331,9 @@ Selections are painted per view: two clients mirroring one view see the same reg
 
 ** Recording and replay
 
-=iota.keymap.record(view, true)= starts recording the keys fed to a view, and =record(view, false)= stops and returns the list of tokens, or =nil= when the view was not recording. A key is recorded when the view was recording both before and after it. Stopping also drops the earlier keys of the sequence that stopped it, such as the =C-x= of =C-x )=. So neither the starting nor the stopping keys appear, and a package has nothing to trim.
+=iota.keymap.record(ctx, true)= starts recording the keys the client of =ctx= types, and =record(ctx, false)= stops and returns the list of tokens, or =nil= when the client was not recording. The recording belongs to the client and not to a view, because showing another buffer or moving to another window means another view. A key is recorded when the client was recording both before and after it. Stopping also drops the earlier keys of the sequence that stopped it, such as the =C-x= of =C-x )=. So neither the starting nor the stopping keys appear, and a package has nothing to trim.
 
-=iota.keymap.inject(view, tokens)= queues tokens for replay and returns =true=, or =nil= and an error when the queue would exceed =MACRO_LIMIT= (10 000). Replay is queued because a command cannot re-enter the router from inside a dispatch. The server drains the queue after the input segment that filled it, before the LSP, completion and spawn sweeps. Each token resolves as if typed, so a replayed command may yield, and the whole replay lands in one render. A token of one character inserts itself; named and modified keys insert nothing. Replayed keys are not recorded, so recording =@a= captures =@ a= and not the macro's expansion.
+=iota.keymap.inject(view, tokens)= queues tokens for replay and returns =true=, or =nil= and an error when the queue would exceed =MACRO_LIMIT= (10 000). Replay is queued because a command cannot re-enter the router from inside a dispatch. The server drains the queue after the input segment that filled it, before the LSP, completion and spawn sweeps. Each token resolves as if typed, so a replayed command may yield, and the whole replay lands in one render. A token of one character inserts itself; named and modified keys insert nothing. A replayed key that moves the focus to another view takes the keys after it along, as typing them would. Replayed keys are not recorded, so recording =@a= captures =@ a= and not the macro's expansion.
 
 One drain feeds at most =MACRO_LIMIT= tokens and drops the rest with a warning. This ends a recursive macro, whose queue stays short, so a cap on the queue alone would never stop it. A replayed command that raises drops the rest of the queue, and =C-g= empties it.
 
@@ -351,8 +353,6 @@ One drain feeds at most =MACRO_LIMIT= tokens and drops the rest with a warning. 
 - Tokens carry no pauses, so a prefix that was resolved by its timeout while recording may resolve to the longer binding on replay.
 - A macro holds keys, not states. Keys recorded in normal mode are typed as text when replayed from insert mode.
 - Motions stop at the edge of the text without failing, so a recursive macro that vim would end at the last line runs to the limit.
-- Recording and replay are tied to one view, and showing another buffer or moving to another window means another view. A switch during a recording leaves the recording behind, and replayed keys after a switch still go to the view the replay started in.
-- Keys that another client types into a mirrored view are recorded too.
 - The length of a recording is not bounded.
 - A key whose command raised is still recorded.
 - There is no =:let @a=, =q:= or emacs macro editing and counters.

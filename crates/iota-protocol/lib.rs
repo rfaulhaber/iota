@@ -38,7 +38,8 @@ pub use render::{
     ViewSnapshot,
 };
 pub use socket::{
-    SocketEnd, SocketListener, connect, current_uid, listen, resolve_socket_path, secure_socket_dir,
+    SocketEnd, SocketListener, connect, current_uid, listen, remove_socket_file,
+    resolve_socket_path, secure_socket_dir,
 };
 pub use transport::{ClientTransport, Disconnected, Incoming, ServerTransport, in_process};
 pub use version::{PROTOCOL_VERSION, ProtocolVersion};

@@ -1929,6 +1929,7 @@ impl ServeLoop {
             }
         }
         forget_view_state(&self.runtime, &to_close, snapshots);
+        InputRouter::forget_client(self.runtime.lua(), id);
     }
 
     /// Fire `client-detach` `{ client }` for session `id`, before any
@@ -1940,15 +1941,21 @@ impl ServeLoop {
     /// so a handler may park: the `iota.fs.*` shims reject a context that
     /// cannot. A write it stages is spawned by the dispatch itself, and is
     /// added to the in-flight set that the shutdown drain waits on. What
-    /// the segment queues is drained here with no owner, and the drain covers
-    /// only spawns and UI effects, so nothing carries into the next segment's
-    /// owner. The full `after_segment` tail must not run here:
-    /// `remove_session` is reached from inside other segments' drains (a
-    /// failed send to a non-owner), and a nested request relay would resolve
-    /// the enclosing owner's own prompt `nil`. A detach handler therefore
-    /// cannot prompt, inject keys, cancel or ask for a shutdown; those are
-    /// dropped with a warning.
+    /// the segment queues is drained here with no owner, so nothing carries
+    /// into the next segment's owner. The full `after_segment` tail must not run
+    /// here: `remove_session` is reached from inside other segments' drains (a
+    /// failed send to a non-owner), whose own prompts and keys may still be
+    /// queued. Those are set aside meanwhile. A detach handler cannot prompt,
+    /// use the clipboard, inject keys, cancel or ask for a shutdown: a prompt or
+    /// a clipboard read is answered with `nil`, and the rest is dropped with a
+    /// warning.
     fn fire_client_detach(&mut self, id: ConnId) {
+        let requests = self
+            .runtime
+            .lua()
+            .app_data_ref::<ClientRequests>()
+            .map(|queue| queue.drain());
+        let keys = InputRouter::swap_injection(self.runtime.lua(), Default::default());
         {
             let Self {
                 runtime,
@@ -1965,6 +1972,17 @@ impl ServeLoop {
         let (outcome, _) = self.emit_ui_effects(None);
         if outcome.shutdown || outcome.quit || outcome.cancel_pending {
             log::warn!("a client-detach handler asked for a shutdown, quit or cancel; ignored");
+        }
+        if self.relay_client_requests(None) {
+            log::warn!("a client-detach handler prompted or used the clipboard; nobody is there");
+        }
+        if !InputRouter::swap_injection(self.runtime.lua(), keys).is_empty() {
+            log::warn!("a client-detach handler injected keys; ignored");
+        }
+        if let Some(requests) = requests
+            && let Some(queue) = self.runtime.lua().app_data_ref::<ClientRequests>()
+        {
+            queue.restore(requests);
         }
     }
 
@@ -12222,6 +12240,141 @@ mod tests {
             let files = journals_of(dir, path, instance);
             files.len() == 1 && journal_text(&files[0]).as_deref() == Some(text)
         })
+    }
+
+    /// Save a large file, optionally pressing C-g while the write runs, then
+    /// type and save again. Returns what the second save asked or said.
+    fn second_save(cancel_the_first: bool) -> String {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = camino::Utf8PathBuf::from_path_buf(temp.path().to_owned()).unwrap();
+        let path = dir.join("big.txt").into_string();
+        fs_err::write(&path, "x\n".repeat(16 << 20)).unwrap();
+        let (client, server) = in_process();
+        let handle = std::thread::spawn(move || Server::new().unwrap().run(server));
+        hello(&client);
+        client.send(execute_with("edit", &[&path])).unwrap();
+        recv_render_containing(&client, "x");
+        client.send(text_input("Y")).unwrap();
+        recv_render_containing(&client, "Yx");
+        let rx = client.receiver_clone();
+        let wait = Duration::from_secs(30);
+        client.send(execute("save")).unwrap();
+        if cancel_the_first {
+            client.send(ctrl_key('g')).unwrap();
+            // Positive control: the save was still parked when C-g arrived.
+            assert!(
+                wait_for(&rx, wait, &|m| is_status(m, "Quit \u{2014} cancelled 1")),
+                "C-g did not catch the save in flight"
+            );
+        } else {
+            assert!(wait_for(&rx, wait, &|m| {
+                matches!(m, FromServer::Notification(ServerNotification::StatusUpdate { text })
+                    if text.starts_with("wrote "))
+            }));
+        }
+        // The write lands whether or not anyone is waiting for it.
+        assert!(eventually(&|| {
+            use std::io::Read;
+            let mut head = [0u8; 2];
+            fs_err::File::open(&path)
+                .and_then(|mut file| file.read_exact(&mut head))
+                .is_ok()
+                && &head == b"Yx"
+        }));
+        let _ = crossbeam_channel::after(Duration::from_millis(500)).recv();
+        client.send(text_input("Z")).unwrap();
+        client.send(execute("save")).unwrap();
+        let said = std::cell::RefCell::new(String::new());
+        assert!(wait_for(&rx, wait, &|m| {
+            let text = match m {
+                FromServer::Request {
+                    request: ServerRequest::Prompt { message, .. },
+                    ..
+                } => message,
+                FromServer::Notification(ServerNotification::StatusUpdate { text })
+                    if !text.starts_with("Quit") =>
+                {
+                    text
+                }
+                _ => return false,
+            };
+            said.borrow_mut().clone_from(text);
+            true
+        }));
+        drop(client);
+        handle.join().unwrap().unwrap();
+        said.into_inner()
+    }
+
+    #[test]
+    fn a_save_after_a_canceled_one_does_not_ask_about_iotas_own_write() {
+        let said = second_save(true);
+        assert!(said.starts_with("wrote "), "{said}");
+    }
+
+    /// Client A leaves while a `client-detach` handler runs `body`, then
+    /// client B types. Returns the prompts B was sent and B's last view text.
+    fn after_a_detach_handler(body: &str) -> (Vec<String>, String) {
+        let config =
+            format!(r#"iota.hook.add("client-detach", function(ev) record("detach") {body} end)"#);
+        let (client_a, server_a) = in_process();
+        let (client_b, server_b) = in_process();
+        let (tx, log) = crossbeam_channel::unbounded::<String>();
+        let handle = std::thread::spawn(move || {
+            let srv = Server::new().unwrap();
+            install_recorder(&srv, tx);
+            srv.load_config(&config).unwrap();
+            srv.serve(None, vec![server_a, server_b])
+        });
+        hello(&client_a);
+        hello(&client_b);
+        client_a
+            .send(FromClient::Notification(ClientNotification::Goodbye))
+            .unwrap();
+        // The handler has run before B's input can reach the loop.
+        assert_eq!(log.recv_timeout(Duration::from_secs(5)).unwrap(), "detach");
+        let rx = client_b.receiver_clone();
+        client_b.send(text_input("b")).unwrap();
+        let prompts = std::cell::RefCell::new(Vec::new());
+        let last = std::cell::RefCell::new(String::new());
+        let _ = wait_for(&rx, Duration::from_millis(700), &|m| {
+            match m {
+                FromServer::Request {
+                    request: ServerRequest::Prompt { message, .. },
+                    ..
+                } => prompts.borrow_mut().push(message.clone()),
+                FromServer::Notification(ServerNotification::ViewDelta(delta)) => {
+                    for line in &delta.lines {
+                        *last.borrow_mut() =
+                            line.spans.iter().map(|span| span.text.as_str()).collect();
+                    }
+                }
+                _ => {}
+            }
+            false
+        });
+        drop(client_b);
+        handle.join().unwrap().unwrap();
+        (prompts.into_inner(), last.into_inner())
+    }
+
+    #[test]
+    fn a_detach_handlers_prompt_reaches_nobody() {
+        let (prompts, _) = after_a_detach_handler(
+            r#"record("answered " .. tostring(iota.prompt("leaving, save notes? ")))"#,
+        );
+        assert_eq!(prompts, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_detach_handlers_keys_are_not_typed_into_another_client() {
+        let (_, text) = after_a_detach_handler(
+            r#"for _, buf in ipairs(iota.buffers()) do
+                 local view = buf:views()[1]
+                 if view then iota.keymap.inject(view, { "Z" }) end
+               end"#,
+        );
+        assert_eq!(text, "b");
     }
 
     /// The idle timer rings the loop's doorbell; the wake's drain writes the

@@ -95,7 +95,7 @@ A register holds one string per cursor, in cursor order, and a flag for whole li
 - A paste with as many cursors as there are strings gives string =i= to cursor =i=.
 - Otherwise every cursor gets all the strings. vim and cua join them with newlines if they are whole lines and with nothing if not. emacs always joins them with newlines.
 
-The system clipboard holds one string, the register's strings joined with newlines. A paste from it gives every cursor the same text. vim does this for ="+=. cua does it whenever the client can read the clipboard, so there a copy from several cursors does not paste back one string per cursor. emacs keeps the separate strings while the clipboard still holds what it copied.
+The system clipboard holds one string, the register's strings joined with newlines. A paste from it gives every cursor the same text. vim does this for ="+=. cua and emacs keep the separate strings while the clipboard still holds what they copied, so a copy from several cursors pastes back one string per cursor.
 
 * Views and clients
 

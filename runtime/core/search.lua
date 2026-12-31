@@ -80,18 +80,24 @@ local function ring()
   return iota.history.ring("search")
 end
 
--- The engine spec for a session (or for `iota.search.last`, which has the
--- same pattern/opts fields). Smart-case only applies while the case toggle is
--- unset; flipping the toggle sets the case explicitly.
-local function spec_for(source)
+-- Whether `source` (a session, or `iota.search.last`) ignores case. Smart-case
+-- only applies while the case toggle is unset; flipping the toggle sets the
+-- case explicitly.
+function iota.search.__ignores_case(source)
   local case = source.opts.case_insensitive
   if case == nil and iota.search.config.smart_case then
     case = not source.pattern:find("%u")
   end
+  return case or false
+end
+
+-- The engine spec for a session (or for `iota.search.last`, which has the
+-- same pattern/opts fields).
+local function spec_for(source)
   return {
     pattern = source.pattern,
     regex = source.opts.regex,
-    case_insensitive = case or false,
+    case_insensitive = iota.search.__ignores_case(source),
     whole_word = source.opts.whole_word,
   }
 end

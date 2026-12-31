@@ -33,7 +33,7 @@ A search is described by a spec: a table in Lua, =SearchSpec= in Rust.
   in_range = { from = 0, to = 100 } }  -- optional: search only these bytes
 #+end_src
 
-Regex patterns use the syntax of the Rust =regex= crate, which has no look-around or backreferences. A literal pattern is escaped before it is compiled. =whole_word= wraps the compiled pattern as =\b(?:pattern)\b=, and word boundaries are Unicode-aware. A spec with an =in_syntax_node= field raises an error, because filtering by syntax node is not supported.
+Regex patterns use the syntax of the Rust =regex= crate, which has no look-around or backreferences. A literal pattern is escaped before it is compiled. =whole_word= wraps the compiled pattern as =\b{start-half}(?:pattern)\b{end-half}=, so no word character may touch either end of a match and a pattern that begins or ends with punctuation can still be found, and word boundaries are Unicode-aware. A spec with an =in_syntax_node= field raises an error, because filtering by syntax node is not supported.
 
 ** Anchors and ranges
 
@@ -218,7 +218,7 @@ end
 
 - The walk uses the =ignore= crate with its default filters: hidden files are skipped, and =.gitignore=, =.ignore= and git's exclude files are respected. =.gitignore= and the exclude files count only inside a git repository. Symbolic links are not followed.
 - A file that is open in a buffer is searched as the buffer has it, including unsaved changes. A buffer whose file does not exist on disk is not searched.
-- A file on disk is matched to a buffer by canonical path. When the workspace root is reached through a symbolic link the paths do not match, and open files are read from disk.
+- A file on disk is matched to a buffer by canonical path, so symbolic links in the root or in the buffer's path make no difference.
 - A file with a NUL byte in its first 64 KiB is taken to be binary and skipped.
 - Bytes that are not UTF-8 are read as U+FFFD.
 
@@ -264,11 +264,11 @@ These are normal-state keys:
 
 - =/=, =?= :: incremental search forward and backward. The cursor goes to the start of the match, and =/= passes over a match under the cursor.
 - =n=, =N= :: repeat in the same or the opposite direction, with a count.
-- =*=, =#= :: search forward or backward for the whole word under the cursor, or the next one on the line.
+- =*=, =#= :: search forward or backward for the whole word under the cursor, or the next one on the line. On a line with no word left, for the punctuation there.
 
 vim sets =keep_highlight= and =smart_case=. =:noh= (or =:nohlsearch=) removes the highlights, and =M-r=, =M-c= and =M-w= switch regex, case and whole word inside the search prompt.
 
-=:[range]s/pattern/replacement/[flags]= takes a regex in the engine's syntax and matches line by line. The flags are =g= (every match on a line), =c= (ask at each match), =i= and =I= (ignore or keep case) and =n= (count only). =&= is accepted and does nothing. An empty pattern reuses the last search pattern and the switches that were set for it. Smart case never applies to =:s=, so it is case-sensitive unless =i= is given or the reused search had its case switch on. The pattern becomes the last search, so =n= continues it. The ranges and replacement escapes are listed in =docs/manual/keys_vim.org=.
+=:[range]s/pattern/replacement/[flags]= takes a regex in the engine's syntax and matches line by line. The flags are =g= (every match on a line), =c= (ask at each match), =i= and =I= (ignore or keep case) and =n= (count only). A leading =&= keeps the flags of the last substitution, and =:s= or =:&= without a pattern repeats it. An empty pattern reuses the last search with its switches and matches case as that search did, smart case included. Smart case does not apply to a pattern typed into =:s=, which is case-sensitive unless =i= is given. The pattern becomes the last search, so =n= continues it. The ranges and replacement escapes are listed in =docs/manual/keys_vim.org=.
 
 ** cua
 
@@ -284,12 +284,11 @@ Replace has no key, so run =replace= or =replace-interactive= by name.
 - =C-M-s=, =C-M-r= :: the same with a regex.
 - =M-%= :: =replace-interactive=, also available as =query-replace=.
 
-Inside a search, =C-s= accepts it and runs =search-next=, and =C-r= accepts it and runs =search-prev=. The search is closed afterwards, and pressing either key again starts a new one. With nothing typed yet, the same keys repeat the last search, so =C-s C-s= finds the previous pattern again. =M-r=, =M-c= and =M-s w= switch regex, case and whole word.
+Inside a search, =C-s= accepts it and moves to the next match forward, and =C-r= accepts it and moves backward, whichever way the search was going. The search is closed afterwards, and pressing either key again starts a new one. With nothing typed yet, the same keys repeat the last search, so =C-s C-s= finds the previous pattern again. =M-r=, =M-c= and =M-s w= switch regex, case and whole word.
 
 * Limits
 
 - cua and emacs do not set =smart_case=, so their searches are case-sensitive until the case switch is toggled.
-- In emacs, after a backward search =C-r= inside the prompt steps forward and =C-s= steps backward, because =search-next= and =search-prev= are relative to the search's direction.
 - Project search has no replace.
 - An edit removes the highlights, including those that =keep_highlight= leaves up, until the search runs again.
 - There is no way to limit a search to a kind of syntax node.

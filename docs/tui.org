@@ -4,9 +4,9 @@
 The terminal client is what =iota= runs by default. It is in =crates/iota-tui/=, built on ratatui and crossterm, and talks to the server through =crates/iota-client/=. It has no editor logic of its own. It sends input, keeps what the server sends back and paints it. The window tree it shows is Lua, in =runtime/core/window.lua=.
 
 * Startup and exit
-On startup the client catches termination signals, puts the terminal in raw mode on the alternate screen, and turns on mouse reporting and bracketed paste. It then tells the server its size. The height it reports is one row less than the terminal's, because the bottom row is for the status line and messages. A terminal with fewer than two rows reports nothing.
+On startup the client catches termination signals, puts the terminal in raw mode on the alternate screen, turns on mouse reporting and bracketed paste, and asks for Alt to be sent as Escape before the key. It then tells the server its size. The height it reports is one row less than the terminal's, because the bottom row is for the status line and messages. A terminal with fewer than two rows reports nothing.
 
-On every way out, including an error or a panic, it puts the terminal back, including the caret shape. Unless it panicked, it then sends =Goodbye=, so the server can free the session at once. If the connection is lost while the session is still running, it exits with the error "lost the connection to the server".
+On every way out, including an error or a panic, it puts the terminal back, including the caret shape. Unless it panicked, it then sends =Goodbye=, so the server can free the session at once. A message that came with the end of the session, such as how many buffers were kept for recovery, was never on the screen, so it is written to standard error after the terminal is back. If the connection is lost while the session is still running, it exits with the error "lost the connection to the server".
 
 The client has no quit key of its own. Quitting is a command that keymaps bind (=C-q= in cua, =C-x C-c= in emacs, =:q= in vim). With a configuration that loads no keybinding package, no key quits.
 
@@ -31,6 +31,7 @@ The client passes keys on without interpreting them, and the server's keymaps de
 
 - Shift is dropped on a character, which already has its case. It is kept on named keys, and Shift-Tab is sent as Tab with Shift.
 - Ctrl and Alt are passed on. Super and Meta are both sent as Meta.
+- Alt is read as an Escape before the key. xterm sends =ø= for Alt with =x= unless its private mode 1036 (=metaSendsEscape=) is on, so the client turns that on and restores the previous value when it leaves. Terminals without the mode ignore the request.
 - The named keys are Enter, Tab, Backspace, Delete, Insert, Escape, the arrows, Home, End, Page Up, Page Down and the function keys. Other keys are ignored.
 
 The client does not ask the terminal for an extended keyboard protocol, so only chords that the ordinary encoding can express arrive. In that encoding =C-i= is Tab and =C-m= is Enter, and a binding on the original chord does not fire. =C-\=, =C-]=, =C-^= and =C-_= are bytes of their own. Most terminals send the last one for Ctrl with =/= too, and Ctrl with =4= to =7= sends the same four. On Unix the client reports these bytes as the punctuation chords, so =C-4= to =C-7= never arrive.

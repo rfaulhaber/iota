@@ -100,7 +100,7 @@ Detection replaces the whole set with the matching modes, so it also removes a m
 
 A key is looked up in the current state's keymap, then in each active mode's =keybindings= in order, then in =iota.keymap.base= (=docs/keymap-state-mode.org=). A state marked =exclusive= looks only in its own map.
 
-A mode's keymap therefore applies in every other state, and a state's binding for the same key hides it unless that binding passes the key on. cua's =<tab>= and =<cr>= pass to the mode. vim's and emacs's =<tab>= do not.
+A mode's keymap therefore applies in every other state, and a state's binding for the same key hides it unless that binding passes the key on. Every package's =<tab>= passes to the mode where text is typed, and so do cua's and vim's =<cr>=.
 
 ** Bundled modes
 
@@ -119,7 +119,6 @@ A mode's keymap therefore applies in every other state, and a state's binding fo
 - Detection runs only on =buffer-open=. Saving under a new name does not change a buffer's modes (the search results buffer excepted), and a mode defined after a file was opened does not apply to it until the next =buffer-open=.
 - Closing a buffer runs no =exit= hook and fires no =mode-exit=.
 - A mode has one keymap for all states.
-- The =markdown= mode's =<tab>= has no effect under the vim and emacs packages.
 
 * Settings
 

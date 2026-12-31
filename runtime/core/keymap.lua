@@ -449,21 +449,22 @@ end
 -- Keyboard macros (docs/keybinding_packages.org): the neutral record and
 -- replay primitives packages build `q`/`@` and `F3`/`F4` on.
 --
--- `record(view, true)` arms `view`: every key it is fed from the *next*
--- keystroke on is appended to a recording (the arming key is not). `record(
--- view, false)` disarms and returns the captured tokens as a list, without
--- the sequence that invoked the disarm (all of it: `C-x )`, not just the
--- `)`), or nil when the view was not recording. Committed text (paste,
--- IME) has no token and is not recorded.
-function iota.keymap.record(view, armed)
-  assert(view ~= nil, "iota.keymap.record: need a view")
+-- `record(ctx, true)` arms the client of `ctx`: every key it types from the
+-- *next* keystroke on is appended to a recording (the arming key is not),
+-- whichever window or buffer the key goes to. `record(ctx, false)` disarms and
+-- returns the captured tokens as a list, without the sequence that invoked the
+-- disarm (all of it: `C-x )`, not just the `)`), or nil when the client was not
+-- recording. Committed text (paste, IME) has no token and is not recorded.
+function iota.keymap.record(ctx, armed)
+  assert(type(ctx) == "table" and ctx.client and ctx.view, "iota.keymap.record: need a ctx")
   assert(type(armed) == "boolean", "iota.keymap.record: armed must be a boolean")
-  return iota.keymap.__record(view, armed)
+  return iota.keymap.__record(ctx.client, ctx.view, armed)
 end
 
 -- Queue `tokens` (a list of canonical key tokens) to replay into `view` as
 -- ordinary input once the current segment ends: each token resolves through
--- the keymap under the acting client, a command that yields demotes as usual,
+-- the keymap under the acting client, a command that yields demotes as usual, a
+-- key that moves the focus takes the ones after it along,
 -- and the keys replayed are not themselves recorded. Bounded: a batch that
 -- would carry the queue past the macro limit is refused with nil, err, and a
 -- drain feeds at most that many keys before dropping the rest. That is how a

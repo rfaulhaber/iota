@@ -113,7 +113,8 @@ const GUTTER_FG: glyphon::Color =
 pub struct Options {
     /// Font family name; `None` = the system monospace font.
     pub font_family: Option<String>,
-    /// Font size in logical pixels.
+    /// Font size in logical pixels, finite and positive; the binary clamps the
+    /// flag.
     pub font_size: f32,
     /// Client-side animation. `false` disables every presentation change
     /// driven by the client's own clock: scroll snaps, blink is suppressed,
@@ -2439,11 +2440,18 @@ impl App<'_> {
                 log::trace!("suboptimal surface acquire; presenting anyway");
                 frame
             }
+            // The window is hidden, for as long as the user leaves it so. Asking
+            // again would spin; `WindowEvent::Occluded(false)` redraws. Only
+            // wgpu's Metal backend reports this, from the same window state
+            // that winit's event comes from.
+            wgpu::CurrentSurfaceTexture::Occluded => {
+                log::debug!("surface acquire: the window is hidden, frame skipped");
+                return Ok(());
+            }
             // Transient: skip, but ask for another redraw. This one was
             // content-driven, so waiting for the window system to volunteer
             // a frame would leave applied state off-screen.
-            state @ (wgpu::CurrentSurfaceTexture::Timeout
-            | wgpu::CurrentSurfaceTexture::Occluded) => {
+            state @ wgpu::CurrentSurfaceTexture::Timeout => {
                 log::debug!("surface acquire {state:?}: frame skipped");
                 if let Some(window) = &self.window {
                     window.request_redraw();
@@ -2651,6 +2659,11 @@ impl ApplicationHandler<UserEvent> for App<'_> {
                 self.settle_windows(event_loop);
                 self.push_access_tree();
                 self.request_redraw();
+            }
+            WindowEvent::Occluded(false) => {
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
             }
             WindowEvent::Focused(focused) => {
                 self.focused = focused;

@@ -2,7 +2,7 @@
 --
 -- Package policy over the neutral command-line state: `iota.vim.ex.parse` is
 -- the `opts.parse` vim hands `iota.commandline.enter`, turning an ex line
--- into a command name and args (ranges, `:s/…/…/flags`, `:N`, `q!`). The
+-- into a command name and args (ranges, `:s/…/…/flags`, `:&`, `:N`, `q!`). The
 -- commands below are the ones the ex grammar can reach that the neutral core
 -- does not define. The vim package loads this file after its states; nothing
 -- here touches the keymap.
@@ -111,8 +111,8 @@ end
 
 -- ── The parse ────────────────────────────────────────────────────────────────
 -- Returns `name, args` for `iota.command.run`. A range with no command is
--- `goto-line`; `s`/`substitute` take the range record and the unsplit body;
--- every other command gets the neutral split (a range before one
+-- `goto-line`; `s`/`substitute` and `&` take the range record and the unsplit
+-- body; every other command gets the neutral split (a range before one
 -- of those is an error, since none accepts it).
 
 function iota.vim.ex.parse(line)
@@ -124,6 +124,11 @@ function iota.vim.ex.parse(line)
   if rest == "" then
     if range then return "goto-line", { range = range } end
     return nil
+  end
+  -- What follows `:&` is flags alone (`:&&` keeps the last ones), never a
+  -- pattern, so it does not go through the name's grammar.
+  if rest:sub(1, 1) == "&" then
+    return "s", { range = range, flags = rest:sub(2) }
   end
   -- The command name: letters with inner hyphens — every core command is
   -- reachable by name (`set-option`, `lsp-rename`) — optionally `!`-suffixed;
@@ -140,7 +145,7 @@ function iota.vim.ex.parse(line)
     -- unclosed pattern or replacement (`:s/,/, `).
     name, body = head, rest:sub(#head + 1) .. whole:sub(#text + 1)
   end
-  if name == "s" or name == "substitute" or name == "&" then
+  if name == "s" or name == "substitute" then
     return "s", { range = range, body = body }
   end
   if range then
@@ -164,11 +169,12 @@ end, { desc = "Enter the ex command line" })
 
 -- Split `/pat/rep/flags` on its (unescaped) delimiter: any non-alphanumeric,
 -- non-blank character except `\`. Blanks before the delimiter are skipped, and
--- a missing trailing delimiter is fine.
+-- a missing trailing delimiter is fine. A body with no pattern in it is flags
+-- alone, returned with a nil pattern.
 local function split_substitute(body)
   body = body:match("^%s*(.*)$")
   local delim = body:sub(1, 1)
-  if delim == "" then return nil, nil, "" end
+  if delim == "" or delim:match("[gciIn]") then return nil, nil, body end
   if delim == "\\" or delim:match("[%w%s]") then
     return nil, nil, nil, "E146: Regular expressions can't be delimited by letters"
   end
@@ -232,20 +238,59 @@ local function regex_literal(text)
   return (text:gsub("[\\%.%+%*%?%(%)|%[%]{}%^%$#&%-~]", "\\%0"))
 end
 
+-- Read `:s` flags. A leading `&` starts from `kept`, the last substitution's
+-- flags, instead of from none; after it `g` and `c` turn off what was kept (as
+-- in vim). `case` is nil until `i` or `I` sets it. Returns nil and the
+-- character that is not a flag.
+local function parse_flags(text, kept)
+  text = text:match("^%s*(.*)$")
+  local flags = {}
+  if text:sub(1, 1) == "&" then
+    for k, v in pairs(kept or {}) do flags[k] = v end
+    text = text:sub(2)
+  end
+  for flag in text:gmatch("%S") do
+    if flag == "g" then flags.global = not flags.global
+    elseif flag == "c" then flags.confirm = not flags.confirm
+    elseif flag == "i" then flags.case = "ignore"
+    elseif flag == "I" then flags.case = "match"
+    elseif flag == "n" then flags.count_only = true
+    else return nil, flag end
+  end
+  return flags
+end
+
+-- The last substitution, for `:&`, a bare `:s` and `&`: its pattern, the opts
+-- it was matched with before any case flag, the replacement as typed, and its
+-- flags. One for the editor, as in vim.
+local last_substitute = nil
+
 local function substitute(ctx)
   local args = ctx.args or {}
-  local body = args.body or ""
-  local pattern, replacement, flags, perr = split_substitute(body)
-  if perr then iota.message(perr); return end
-  if pattern == nil then
-    iota.message("E486: Pattern not found")
-    return
+  local pattern, replacement, flag_text, perr
+  if args.flags then
+    flag_text = args.flags
+  else
+    pattern, replacement, flag_text, perr = split_substitute(args.body or "")
   end
+  if perr then iota.message(perr); return end
   local from, to, rerr = iota.vim.ex.resolve_range(ctx, args.range)
   if not from then iota.message(rerr); return end
+  local flags, unknown = parse_flags(flag_text, last_substitute and last_substitute.flags)
+  if not flags then
+    iota.message("E488: Trailing characters: " .. unknown)
+    return
+  end
 
   local opts = { regex = true, case_insensitive = false, whole_word = false }
-  if pattern == "" then
+  if pattern == nil then
+    if not last_substitute then
+      iota.message("E33: No previous substitute regular expression")
+      return
+    end
+    pattern, replacement = last_substitute.pattern, last_substitute.replacement
+    opts = last_substitute.opts
+  elseif pattern == "" then
     -- `:s//x/`: the last search pattern with its flags.
     local last = iota.search.last
     if not last or not last.pattern or #last.pattern == 0 then
@@ -255,23 +300,13 @@ local function substitute(ctx)
     pattern = last.pattern
     if last.opts then
       opts.regex = last.opts.regex or false
-      opts.case_insensitive = last.opts.case_insensitive or false
+      opts.case_insensitive = iota.search.__ignores_case(last)
       opts.whole_word = last.opts.whole_word or false
     end
   end
-  local global, confirm, count_only = false, false, false
-  for flag in flags:gmatch("%S") do
-    if flag == "g" then global = true
-    elseif flag == "c" then confirm = true
-    elseif flag == "i" then opts.case_insensitive = true
-    elseif flag == "I" then opts.case_insensitive = false
-    elseif flag == "n" then count_only = true
-    elseif flag == "&" then -- keep flags: accepted and ignored
-    else
-      iota.message("E488: Trailing characters: " .. flag)
-      return
-    end
-  end
+  last_substitute = { pattern = pattern, replacement = replacement, opts = opts, flags = flags }
+  local ignore_case = opts.case_insensitive
+  if flags.case then ignore_case = flags.case == "ignore" end
 
   local buf = ctx.buffer
   -- Always a regex search: a literal one inserts its replacement as it stands,
@@ -279,9 +314,9 @@ local function substitute(ctx)
   local spec = {
     pattern = opts.regex and pattern or regex_literal(pattern),
     regex = true,
-    case_insensitive = opts.case_insensitive,
+    case_insensitive = ignore_case,
     whole_word = opts.whole_word,
-    first_per_line = not global,
+    first_per_line = not flags.global,
     by_line = true,
     in_range = {
       from = buf:line_to_byte(from),
@@ -290,10 +325,10 @@ local function substitute(ctx)
   }
   -- The substitute pattern becomes the last search, so `n` continues it.
   iota.search.last = { pattern = pattern, opts = {
-    regex = opts.regex, case_insensitive = opts.case_insensitive, whole_word = opts.whole_word,
+    regex = opts.regex, case_insensitive = ignore_case, whole_word = opts.whole_word,
   }, select = false }
 
-  if count_only then
+  if flags.count_only then
     local matches, err = buf:find_all(spec)
     if not matches then iota.message("E486: " .. err.message); return end
     local lines, seen = 0, {}
@@ -308,7 +343,7 @@ local function substitute(ctx)
   end
 
   replacement = convert_replacement(replacement, iota.vim.line_ending(buf, from))
-  if confirm then
+  if flags.confirm then
     iota.search.replace_interactive(ctx, spec.pattern, replacement, spec)
     return
   end
@@ -322,7 +357,7 @@ local function substitute(ctx)
   iota.status(string.format("%d substitution%s", count, count == 1 and "" or "s"))
 end
 
-iota.command.define("s", substitute, { desc = "Substitute: [range]s/pattern/replacement/[flags]" })
+iota.command.define("s", substitute, { desc = "Substitute: [range]s/pattern/replacement/[flags], or repeat the last one" })
 
 -- ── The rest of the ex vocabulary ────────────────────────────────────────────
 

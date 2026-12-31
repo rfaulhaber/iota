@@ -646,6 +646,7 @@ impl UserData for BufferHandle {
         // path.
         methods.add_method("stage_save", |lua, this, opts: Option<Table>| {
             let consent = crate::view::parse_consent(opts.as_ref())?;
+            crate::io_effects::settle_swept(lua);
             let prepared = this.with_buffer(lua, |buf| {
                 Ok(crate::view::prepare_save(this.id, buf, None, consent))
             })?;

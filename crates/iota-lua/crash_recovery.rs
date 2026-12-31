@@ -890,6 +890,47 @@ async fn edit_offers_a_foreign_journal_by_its_time() {
     assert_eq!(view_text(&fx.rt, fx.v), DISK);
 }
 
+/// The caret goes where it was in the lost text, though the file on disk is too
+/// short to hold that position while the question waits.
+#[tokio::test]
+async fn recovery_puts_the_caret_where_it_was_in_the_longer_text() {
+    let mut fx = fixture().await;
+    let a = fx.file("a.txt", DISK);
+    fx.foreign(&a, CRASHED).await;
+    fx.global("P", a.as_str());
+    fx.rt
+        .exec("iota.session.positions.record_cursors(P, { { anchor = 15, head = 15 } })")
+        .unwrap();
+
+    fx.cmd("edit", &[a.as_str()]);
+    let (id, _) = fx.prompt().await;
+    assert_eq!(head(&fx.rt, fx.v), DISK.len(), "cut short by the disk text");
+    fx.answer(id, Some("y")).await;
+
+    assert_eq!(fx.text(&a).as_deref(), Some(CRASHED));
+    assert_eq!(head(&fx.rt, fx.v), 15);
+}
+
+/// A caret moved since then stays where it was put.
+#[tokio::test]
+async fn recovery_leaves_a_caret_that_moved_while_the_question_waited() {
+    let mut fx = fixture().await;
+    let a = fx.file("a.txt", DISK);
+    fx.foreign(&a, CRASHED).await;
+    fx.global("P", a.as_str());
+    fx.rt
+        .exec("iota.session.positions.record_cursors(P, { { anchor = 15, head = 15 } })")
+        .unwrap();
+
+    fx.cmd("edit", &[a.as_str()]);
+    let (id, _) = fx.prompt().await;
+    fx.cmd("caret_at", &["2"]);
+    fx.answer(id, Some("y")).await;
+
+    assert_eq!(fx.text(&a).as_deref(), Some(CRASHED));
+    assert_eq!(head(&fx.rt, fx.v), 2);
+}
+
 /// After `y` a save goes through: the recovered buffer is checked against
 /// the current disk, not refused as changed.
 #[tokio::test]

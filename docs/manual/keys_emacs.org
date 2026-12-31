@@ -16,140 +16,147 @@ keys, listed there, apply under emacs too, between the state and base.
 The emacs package's only state.
 
 # begin generated: keys:emacs:state:insert
-| Keys       | Does                                                         | Command                     | Where        |
-|------------+--------------------------------------------------------------+-----------------------------+--------------|
-| <bs>       | Delete the character before point                            | =delete-backward-char=      | state:insert |
-| <cr>       | Insert a newline, indenting it when a language is attached   |                             | base         |
-| <del>      | Delete the character after point                             |                             | state:insert |
-| <down>     | Move down a line                                             |                             | state:insert |
-| <end>      | Move to the end of the line                                  |                             | state:insert |
-| <esc> %    | Replace matches one at a time                                | =replace-interactive=       | state:insert |
-| <esc> 0    | Numeric argument                                             | =digit-argument=            | state:insert |
-| <esc> 1    | Numeric argument                                             |                             | state:insert |
-| <esc> 2    | Numeric argument                                             |                             | state:insert |
-| <esc> 3    | Numeric argument                                             |                             | state:insert |
-| <esc> 4    | Numeric argument                                             |                             | state:insert |
-| <esc> 5    | Numeric argument                                             |                             | state:insert |
-| <esc> 6    | Numeric argument                                             |                             | state:insert |
-| <esc> 7    | Numeric argument                                             |                             | state:insert |
-| <esc> 8    | Numeric argument                                             |                             | state:insert |
-| <esc> 9    | Numeric argument                                             |                             | state:insert |
-| <esc> <    | Move to the start of the buffer                              | =beginning-of-buffer=       | state:insert |
-| <esc> <bs> | Kill the previous word                                       | =backward-kill-word=        | state:insert |
-| <esc> >    | Move to the end of the buffer                                | =end-of-buffer=             | state:insert |
-| <esc> ^    | Join this line to the previous one                           | =delete-indentation=        | state:insert |
-| <esc> b    | Move backward a word                                         | =backward-word=             | state:insert |
-| <esc> c    | Capitalize the word                                          | =capitalize-word=           | state:insert |
-| <esc> d    | Kill the next word                                           | =kill-word=                 | state:insert |
-| <esc> f    | Move forward a word                                          | =forward-word=              | state:insert |
-| <esc> l    | Downcase to the end of the word                              | =downcase-word=             | state:insert |
-| <esc> m    | Move to the first non-blank                                  | =back-to-indentation=       | state:insert |
-| <esc> u    | Upcase to the end of the word                                | =upcase-word=               | state:insert |
-| <esc> v    | Move up a page                                               | =scroll-down-command=       | state:insert |
-| <esc> w    | Copy the region to the kill ring                             | =kill-ring-save=            | state:insert |
-| <esc> x    | Run a command by name                                        | =execute-extended-command=  | state:insert |
-| <esc> y    | Replace the yank with the previous kill                      | =yank-pop=                  | state:insert |
-| <esc> {    | Move back a paragraph                                        | =backward-paragraph=        | state:insert |
-| <esc> }    | Move forward a paragraph                                     | =forward-paragraph=         | state:insert |
-| <f1>       | Open help                                                    | =help=                      | state:insert |
-| <f3>       | Start defining a keyboard macro                              | =kmacro-start-macro=        | state:insert |
-| <f4>       | End the keyboard macro being defined, or replay the last one | =kmacro-end-or-call-macro=  | state:insert |
-| <home>     | Move to the start of the line                                |                             | state:insert |
-| <left>     | Move left a character                                        | =left-char=                 | state:insert |
-| <pagedown> | Move down a page                                             |                             | base         |
-| <pageup>   | Move up a page                                               |                             | base         |
-| <right>    | Move right a character                                       | =right-char=                | state:insert |
-| <tab>      | Reindent the line                                            | =indent-line=               | state:insert |
-| <up>       | Move up a line                                               |                             | state:insert |
-| C-         | Set the mark at point                                        | =set-mark-command=          | state:insert |
-| C-/        | Undo                                                         | =undo=                      | state:insert |
-| C-0        | Numeric argument                                             | =digit-argument=            | state:insert |
-| C-1        | Numeric argument                                             |                             | state:insert |
-| C-2        | Numeric argument                                             |                             | state:insert |
-| C-3        | Numeric argument                                             |                             | state:insert |
-| C-4        | Numeric argument                                             |                             | state:insert |
-| C-5        | Numeric argument                                             |                             | state:insert |
-| C-6        | Numeric argument                                             |                             | state:insert |
-| C-7        | Numeric argument                                             |                             | state:insert |
-| C-8        | Numeric argument                                             |                             | state:insert |
-| C-9        | Numeric argument                                             |                             | state:insert |
-| C-@        | Set the mark at point                                        |                             | state:insert |
-| C-M-_      | Redo                                                         | =undo-redo=                 | state:insert |
-| C-M-r      | Incremental regexp search backward                           | =isearch-backward-regexp=   | state:insert |
-| C-M-s      | Incremental regexp search forward                            | =isearch-forward-regexp=    | state:insert |
-| C-_        | Undo                                                         |                             | state:insert |
-| C-a        | Move to the start of the line                                | =move-beginning-of-line=    | state:insert |
-| C-b        | Move backward a character                                    | =backward-char=             | state:insert |
-| C-d        | Delete the character after point                             | =delete-char=               | state:insert |
-| C-e        | Move to the end of the line                                  | =move-end-of-line=          | state:insert |
-| C-f        | Move forward a character                                     | =forward-char=              | state:insert |
-| C-g        | Cancel: deactivate the mark, drop pending work               | =keyboard-quit=             | state:insert |
-| C-h ?      | Open help                                                    | =help=                      | state:insert |
-| C-h a      | Search help                                                  | =apropos=                   | state:insert |
-| C-h b      | List every key reachable here                                | =list-bindings=             | state:insert |
-| C-h f      | Browse the commands                                          | =list-commands=             | state:insert |
-| C-h k      | Describe a key sequence                                      | =describe-key=              | state:insert |
-| C-h m      | Describe the modes active here                               | =describe-mode=             | state:insert |
-| C-h v      | Browse the settings                                          | =list-settings=             | state:insert |
-| C-j        | Newline and indent                                           | =newline-and-indent=        | state:insert |
-| C-k        | Kill to the end of the line                                  | =kill-line=                 | state:insert |
-| C-n        | Move down a line                                             | =next-line=                 | state:insert |
-| C-o        | Insert a newline after point                                 | =open-line=                 | state:insert |
-| C-p        | Move up a line                                               | =previous-line=             | state:insert |
-| C-r        | Incremental search backward                                  | =isearch-backward=          | state:insert |
-| C-s        | Incremental search forward                                   | =isearch-forward=           | state:insert |
-| C-t        | Swap the characters around point                             | =transpose-chars=           | state:insert |
-| C-u        | Universal argument: C-u [digits]                             | =universal-argument=        | state:insert |
-| C-v        | Move down a page                                             | =scroll-up-command=         | state:insert |
-| C-w        | Kill the region                                              | =kill-region=               | state:insert |
-| C-x (      | Start defining a keyboard macro                              |                             | state:insert |
-| C-x )      | End the keyboard macro being defined                         | =kmacro-end-macro=          | state:insert |
-| C-x 0      | Close this window                                            | =close-window=              | state:insert |
-| C-x 1      | Close every other window                                     | =close-others=              | state:insert |
-| C-x 2      | Split the window horizontally                                | =split=                     | state:insert |
-| C-x 3      | Split the window vertically                                  | =vsplit=                    | state:insert |
-| C-x C-b    | List the open buffers                                        | =list-buffers=              | state:insert |
-| C-x C-c    | Leave the editor                                             | =quit=                      | state:insert |
-| C-x C-f    | Open a file                                                  | =edit=                      | state:insert |
-| C-x C-s    | Save the buffer                                              | =save=                      | state:insert |
-| C-x C-w    | Save the buffer under a new name                             | =write-file=                | state:insert |
-| C-x C-x    | Swap point and mark                                          | =exchange-point-and-mark=   | state:insert |
-| C-x b      | Switch to a buffer by name                                   | =buffer=                    | state:insert |
-| C-x e      | Replay the last keyboard macro                               | =kmacro-end-and-call-macro= | state:insert |
-| C-x h      | Select the whole buffer                                      | =mark-whole-buffer=         | state:insert |
-| C-x k      | Close this buffer                                            | =kill-buffer=               | state:insert |
-| C-x o      | Focus the next window                                        | =focus-next=                | state:insert |
-| C-x u      | Undo                                                         |                             | state:insert |
-| C-y        | Yank the last kill                                           | =yank=                      | state:insert |
-| C-z        | Undo                                                         |                             | base         |
-| M-%        | Replace matches one at a time                                | =replace-interactive=       | state:insert |
-| M-0        | Numeric argument                                             | =digit-argument=            | state:insert |
-| M-1        | Numeric argument                                             |                             | state:insert |
-| M-2        | Numeric argument                                             |                             | state:insert |
-| M-3        | Numeric argument                                             |                             | state:insert |
-| M-4        | Numeric argument                                             |                             | state:insert |
-| M-5        | Numeric argument                                             |                             | state:insert |
-| M-6        | Numeric argument                                             |                             | state:insert |
-| M-7        | Numeric argument                                             |                             | state:insert |
-| M-8        | Numeric argument                                             |                             | state:insert |
-| M-9        | Numeric argument                                             |                             | state:insert |
-| M-<        | Move to the start of the buffer                              | =beginning-of-buffer=       | state:insert |
-| M-<bs>     | Kill the previous word                                       | =backward-kill-word=        | state:insert |
-| M->        | Move to the end of the buffer                                | =end-of-buffer=             | state:insert |
-| M-^        | Join this line to the previous one                           | =delete-indentation=        | state:insert |
-| M-b        | Move backward a word                                         | =backward-word=             | state:insert |
-| M-c        | Capitalize the word                                          | =capitalize-word=           | state:insert |
-| M-d        | Kill the next word                                           | =kill-word=                 | state:insert |
-| M-f        | Move forward a word                                          | =forward-word=              | state:insert |
-| M-l        | Downcase to the end of the word                              | =downcase-word=             | state:insert |
-| M-m        | Move to the first non-blank                                  | =back-to-indentation=       | state:insert |
-| M-u        | Upcase to the end of the word                                | =upcase-word=               | state:insert |
-| M-v        | Move up a page                                               | =scroll-down-command=       | state:insert |
-| M-w        | Copy the region to the kill ring                             | =kill-ring-save=            | state:insert |
-| M-x        | Run a command by name                                        | =execute-extended-command=  | state:insert |
-| M-y        | Replace the yank with the previous kill                      | =yank-pop=                  | state:insert |
-| M-{        | Move back a paragraph                                        | =backward-paragraph=        | state:insert |
-| M-}        | Move forward a paragraph                                     | =forward-paragraph=         | state:insert |
+| Keys        | Does                                                         | Command                     | Where        |
+|-------------+--------------------------------------------------------------+-----------------------------+--------------|
+| <bs>        | Delete the character before point                            | =delete-backward-char=      | state:insert |
+| <cr>        | Insert a newline, indenting it when a language is attached   |                             | base         |
+| <del>       | Delete the character after point                             |                             | state:insert |
+| <down>      | Move down a line                                             |                             | state:insert |
+| <end>       | Move to the end of the line                                  |                             | state:insert |
+| <esc> %     | Replace matches one at a time                                | =replace-interactive=       | state:insert |
+| <esc> 0     | Numeric argument                                             | =digit-argument=            | state:insert |
+| <esc> 1     | Numeric argument                                             |                             | state:insert |
+| <esc> 2     | Numeric argument                                             |                             | state:insert |
+| <esc> 3     | Numeric argument                                             |                             | state:insert |
+| <esc> 4     | Numeric argument                                             |                             | state:insert |
+| <esc> 5     | Numeric argument                                             |                             | state:insert |
+| <esc> 6     | Numeric argument                                             |                             | state:insert |
+| <esc> 7     | Numeric argument                                             |                             | state:insert |
+| <esc> 8     | Numeric argument                                             |                             | state:insert |
+| <esc> 9     | Numeric argument                                             |                             | state:insert |
+| <esc> <     | Move to the start of the buffer                              | =beginning-of-buffer=       | state:insert |
+| <esc> <bs>  | Kill the previous word                                       | =backward-kill-word=        | state:insert |
+| <esc> <tab> | Open the completion menu, or select the next item            | =completion-next=           | state:insert |
+| <esc> >     | Move to the end of the buffer                                | =end-of-buffer=             | state:insert |
+| <esc> C-_   | Redo                                                         | =undo-redo=                 | state:insert |
+| <esc> C-i   | Open the completion menu, or select the next item            | =completion-next=           | state:insert |
+| <esc> C-r   | Incremental regexp search backward                           | =isearch-backward-regexp=   | state:insert |
+| <esc> C-s   | Incremental regexp search forward                            | =isearch-forward-regexp=    | state:insert |
+| <esc> ^     | Join this line to the previous one                           | =delete-indentation=        | state:insert |
+| <esc> b     | Move backward a word                                         | =backward-word=             | state:insert |
+| <esc> c     | Capitalize the word                                          | =capitalize-word=           | state:insert |
+| <esc> d     | Kill the next word                                           | =kill-word=                 | state:insert |
+| <esc> f     | Move forward a word                                          | =forward-word=              | state:insert |
+| <esc> l     | Downcase to the end of the word                              | =downcase-word=             | state:insert |
+| <esc> m     | Move to the first non-blank                                  | =back-to-indentation=       | state:insert |
+| <esc> u     | Upcase to the end of the word                                | =upcase-word=               | state:insert |
+| <esc> v     | Move up a page                                               | =scroll-down-command=       | state:insert |
+| <esc> w     | Copy the region to the kill ring                             | =kill-ring-save=            | state:insert |
+| <esc> x     | Run a command by name                                        | =execute-extended-command=  | state:insert |
+| <esc> y     | Replace the yank with the previous kill                      | =yank-pop=                  | state:insert |
+| <esc> {     | Move back a paragraph                                        | =backward-paragraph=        | state:insert |
+| <esc> }     | Move forward a paragraph                                     | =forward-paragraph=         | state:insert |
+| <f1>        | Open help                                                    | =help=                      | state:insert |
+| <f3>        | Start defining a keyboard macro                              | =kmacro-start-macro=        | state:insert |
+| <f4>        | End the keyboard macro being defined, or replay the last one | =kmacro-end-or-call-macro=  | state:insert |
+| <home>      | Move to the start of the line                                |                             | state:insert |
+| <left>      | Move left a character                                        | =left-char=                 | state:insert |
+| <pagedown>  | Move down a page                                             |                             | base         |
+| <pageup>    | Move up a page                                               |                             | base         |
+| <right>     | Move right a character                                       | =right-char=                | state:insert |
+| <tab>       | Reindent the line (conditional)                              | =indent-line=               | state:insert |
+| <up>        | Move up a line                                               |                             | state:insert |
+| C-          | Set the mark at point                                        | =set-mark-command=          | state:insert |
+| C-/         | Undo                                                         | =undo=                      | state:insert |
+| C-0         | Numeric argument                                             | =digit-argument=            | state:insert |
+| C-1         | Numeric argument                                             |                             | state:insert |
+| C-2         | Numeric argument                                             |                             | state:insert |
+| C-3         | Numeric argument                                             |                             | state:insert |
+| C-4         | Numeric argument                                             |                             | state:insert |
+| C-5         | Numeric argument                                             |                             | state:insert |
+| C-6         | Numeric argument                                             |                             | state:insert |
+| C-7         | Numeric argument                                             |                             | state:insert |
+| C-8         | Numeric argument                                             |                             | state:insert |
+| C-9         | Numeric argument                                             |                             | state:insert |
+| C-@         | Set the mark at point                                        |                             | state:insert |
+| C-M-_       | Redo                                                         | =undo-redo=                 | state:insert |
+| C-M-i       | Open the completion menu, or select the next item            | =completion-next=           | state:insert |
+| C-M-r       | Incremental regexp search backward                           | =isearch-backward-regexp=   | state:insert |
+| C-M-s       | Incremental regexp search forward                            | =isearch-forward-regexp=    | state:insert |
+| C-_         | Undo                                                         |                             | state:insert |
+| C-a         | Move to the start of the line                                | =move-beginning-of-line=    | state:insert |
+| C-b         | Move backward a character                                    | =backward-char=             | state:insert |
+| C-d         | Delete the character after point                             | =delete-char=               | state:insert |
+| C-e         | Move to the end of the line                                  | =move-end-of-line=          | state:insert |
+| C-f         | Move forward a character                                     | =forward-char=              | state:insert |
+| C-g         | Cancel: deactivate the mark, drop pending work               | =keyboard-quit=             | state:insert |
+| C-h ?       | Open help                                                    | =help=                      | state:insert |
+| C-h a       | Search help                                                  | =apropos=                   | state:insert |
+| C-h b       | List every key reachable here                                | =list-bindings=             | state:insert |
+| C-h f       | Browse the commands                                          | =list-commands=             | state:insert |
+| C-h k       | Describe a key sequence                                      | =describe-key=              | state:insert |
+| C-h m       | Describe the modes active here                               | =describe-mode=             | state:insert |
+| C-h v       | Browse the settings                                          | =list-settings=             | state:insert |
+| C-j         | Newline and indent                                           | =newline-and-indent=        | state:insert |
+| C-k         | Kill to the end of the line                                  | =kill-line=                 | state:insert |
+| C-n         | Move down a line (conditional)                               | =next-line=                 | state:insert |
+| C-o         | Insert a newline after point                                 | =open-line=                 | state:insert |
+| C-p         | Move up a line (conditional)                                 | =previous-line=             | state:insert |
+| C-r         | Incremental search backward                                  | =isearch-backward=          | state:insert |
+| C-s         | Incremental search forward                                   | =isearch-forward=           | state:insert |
+| C-t         | Swap the characters around point                             | =transpose-chars=           | state:insert |
+| C-u         | Universal argument: C-u [digits]                             | =universal-argument=        | state:insert |
+| C-v         | Move down a page                                             | =scroll-up-command=         | state:insert |
+| C-w         | Kill the region                                              | =kill-region=               | state:insert |
+| C-x (       | Start defining a keyboard macro                              |                             | state:insert |
+| C-x )       | End the keyboard macro being defined                         | =kmacro-end-macro=          | state:insert |
+| C-x 0       | Close this window                                            | =close-window=              | state:insert |
+| C-x 1       | Close every other window                                     | =close-others=              | state:insert |
+| C-x 2       | Split the window horizontally                                | =split=                     | state:insert |
+| C-x 3       | Split the window vertically                                  | =vsplit=                    | state:insert |
+| C-x C-b     | List the open buffers                                        | =list-buffers=              | state:insert |
+| C-x C-c     | Leave the editor                                             | =quit=                      | state:insert |
+| C-x C-f     | Open a file                                                  | =edit=                      | state:insert |
+| C-x C-s     | Save the buffer                                              | =save=                      | state:insert |
+| C-x C-w     | Save the buffer under a new name                             | =write-file=                | state:insert |
+| C-x C-x     | Swap point and mark                                          | =exchange-point-and-mark=   | state:insert |
+| C-x b       | Switch to a buffer by name                                   | =buffer=                    | state:insert |
+| C-x e       | Replay the last keyboard macro                               | =kmacro-end-and-call-macro= | state:insert |
+| C-x h       | Select the whole buffer                                      | =mark-whole-buffer=         | state:insert |
+| C-x k       | Close this buffer                                            | =kill-buffer=               | state:insert |
+| C-x o       | Focus the next window                                        | =focus-next=                | state:insert |
+| C-x u       | Undo                                                         |                             | state:insert |
+| C-y         | Yank the last kill                                           | =yank=                      | state:insert |
+| C-z         | Undo                                                         |                             | base         |
+| M-%         | Replace matches one at a time                                | =replace-interactive=       | state:insert |
+| M-0         | Numeric argument                                             | =digit-argument=            | state:insert |
+| M-1         | Numeric argument                                             |                             | state:insert |
+| M-2         | Numeric argument                                             |                             | state:insert |
+| M-3         | Numeric argument                                             |                             | state:insert |
+| M-4         | Numeric argument                                             |                             | state:insert |
+| M-5         | Numeric argument                                             |                             | state:insert |
+| M-6         | Numeric argument                                             |                             | state:insert |
+| M-7         | Numeric argument                                             |                             | state:insert |
+| M-8         | Numeric argument                                             |                             | state:insert |
+| M-9         | Numeric argument                                             |                             | state:insert |
+| M-<         | Move to the start of the buffer                              | =beginning-of-buffer=       | state:insert |
+| M-<bs>      | Kill the previous word                                       | =backward-kill-word=        | state:insert |
+| M-<tab>     | Open the completion menu, or select the next item            | =completion-next=           | state:insert |
+| M->         | Move to the end of the buffer                                | =end-of-buffer=             | state:insert |
+| M-^         | Join this line to the previous one                           | =delete-indentation=        | state:insert |
+| M-b         | Move backward a word                                         | =backward-word=             | state:insert |
+| M-c         | Capitalize the word                                          | =capitalize-word=           | state:insert |
+| M-d         | Kill the next word                                           | =kill-word=                 | state:insert |
+| M-f         | Move forward a word                                          | =forward-word=              | state:insert |
+| M-l         | Downcase to the end of the word                              | =downcase-word=             | state:insert |
+| M-m         | Move to the first non-blank                                  | =back-to-indentation=       | state:insert |
+| M-u         | Upcase to the end of the word                                | =upcase-word=               | state:insert |
+| M-v         | Move up a page                                               | =scroll-down-command=       | state:insert |
+| M-w         | Copy the region to the kill ring                             | =kill-ring-save=            | state:insert |
+| M-x         | Run a command by name                                        | =execute-extended-command=  | state:insert |
+| M-y         | Replace the yank with the previous kill                      | =yank-pop=                  | state:insert |
+| M-{         | Move back a paragraph                                        | =backward-paragraph=        | state:insert |
+| M-}         | Move forward a paragraph                                     | =forward-paragraph=         | state:insert |
 # end generated
 
 * The command line
@@ -239,7 +246,8 @@ The package provides emacs's editing model on iota's engine: one modeless state,
   =init.lua= ([[file:configuration.org][Configuration]]).
 - *The region is a selection, and typing does not replace it.* =C-@= (what a terminal sends for =C-<space>=) sets the mark, the region is painted, =C-g= deactivates it; =C-w= and =M-w= act on it as in emacs, but typing inserts at point rather than over the region, because there is no /delete-selection-mode/.
 - *=<esc>= is the Meta prefix* and waits forever, as in a terminal
-  Emacs, so =<esc> x= is =M-x=; =<esc>= alone does nothing.
+  Emacs, so =<esc> x= is =M-x= and =<esc> C-s= is =C-M-s=; =<esc>=
+  alone does nothing. Inside a search it cancels the search.
 - *Replace asks per match.* =M-%= is =replace-interactive=: =y= replaces, =n= skips, =!= replaces the rest, =q= stops; the recursive-edit and the other =query-replace= answers are not supported.
 - *Undo is a tree.* =C-/=, =C-_= and =C-x u= undo, =C-M-_= redoes; there is no undo-in-region, and no undoing an undo by moving point first. Emacs's linear undo is not the model.
 - *Not supported.* =C-l= (recenter), =M-t= (transpose-words), =C-x C-o=, tab bars, multiple frames, and more than one keyboard macro at a time (=<f3>= and =<f4>=, or =C-x (=, =C-x )= and =C-x e=).

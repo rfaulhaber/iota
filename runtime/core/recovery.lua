@@ -160,12 +160,13 @@ end
 
 -- Replace the buffer's text with a read journal's as one undo node, modified,
 -- and take the journal over as the buffer's own. Consumes the handle either
--- way. Every window's carets stay where they were, as a reload keeps them; the
+-- way. Every window's carets stay where they were, as a reload keeps them, or go
+-- where the session had them when the file on disk was too short for that; the
 -- replacement itself would carry them to the end of the new text. Returns
 -- `true`, or `nil, { code, message }`.
 function iota.recovery.apply(buf, handle)
   local views, carets = buf:views(), {}
-  for i, view in ipairs(views) do carets[i] = iota.window.__cursor_rows(view) end
+  for i, view in ipairs(views) do carets[i] = iota.window.__wanted_cursors(view) end
   local ok, err = iota.recovery.__apply(buf, handle)
   if not ok then return nil, err end
   -- The replacement is an edit the acting command has not acknowledged.

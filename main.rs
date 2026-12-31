@@ -52,6 +52,21 @@ fn clamp_tab_width(requested: u16) -> u16 {
     clamped
 }
 
+/// `--font-size` outside what can be laid out is clamped for the same reason: a
+/// cell of no width panics the text shaper, and a negative one hangs it.
+fn clamp_font_size(requested: f32) -> f32 {
+    if requested.is_nan() {
+        let default = iota_gui::Options::default().font_size;
+        log::warn!("--font-size is not a number; using {default}");
+        return default;
+    }
+    let clamped = requested.clamp(4.0, 256.0);
+    if clamped != requested {
+        log::warn!("--font-size {requested} is outside 4..256; using {clamped}");
+    }
+    clamped
+}
+
 fn main() -> ExitCode {
     // The statistics clock starts before anything else.
     iota_server::stats::start();
@@ -82,7 +97,7 @@ fn main() -> ExitCode {
         let defaults = iota_gui::Options::default();
         Ui::Gui(iota_gui::Options {
             font_family: font,
-            font_size: font_size.unwrap_or(defaults.font_size),
+            font_size: font_size.map_or(defaults.font_size, clamp_font_size),
             animate: !no_animate,
             tab_width,
         })
@@ -181,7 +196,7 @@ fn run_daemon(config: Option<Utf8PathBuf>) -> bool {
     // The accept thread owns the `SocketListener` and is blocked in `accept()`
     // when shutdown arrives, so its Drop (which normally removes the socket
     // file) never runs; remove it here instead.
-    let _ = fs_err::remove_file(&socket);
+    iota_protocol::remove_socket_file(&socket);
     served.is_ok()
 }
 

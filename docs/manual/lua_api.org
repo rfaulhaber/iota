@@ -233,6 +233,7 @@ node.
   ~{ anchor, head, kind, primary }~: ~anchor~ and ~head~ are offsets
   (equal for a collapsed caret), ~kind~ is "char", "line" or "block",
   and ~primary~ marks the one primary cursor.
+- ~View:is_open()~ :: Whether the view still exists. Every other method but ~id~ raises on a closed one, so a command that waited for something checks this first.
 - ~View:cursor_count()~ :: How many cursors the view has.
 - ~View:add_cursor(offset)~ :: Add a collapsed cursor at ~offset~.
 - ~View:set_selections(selections, primary)~ :: Replace the whole
@@ -306,7 +307,7 @@ commands do it.
   next open buffer, else a fresh scratch buffer. A modified buffer is
   refused unless ~force~. Returns true, or ~nil, message~.
 - ~iota.buffer.find(path)~ :: The open buffer whose file is ~path~
-  (compared absolute and normalized), or nil.
+  (compared absolute and normalized, then with symlinks followed), or nil.
 - ~iota.buffer.resolve(what)~ :: The open buffer ~what~ names, or ~nil, message~. Text is a 1-based index, a name or a path; only when no buffer is called that, it may be a part of one buffer's name or path. A results buffer (~iota.buffer.is_transient~) is found by its whole name or its index only. Text that fits several buffers is refused. A number is always an index, and a buffer is itself while it is open.
 - ~iota.buffer.list()~ :: Every open buffer in editor order as
   ~{ index, buffer, name, modified }~ rows.
@@ -405,11 +406,8 @@ A state is where a view's keys resolve first; its keymap is a trie of key tokens
 - ~iota.keymap.pending(view)~ :: The router's live pending input for
   ~view~: nil when idle, else ~{ tokens, count, register, awaiting }~,
   ~awaiting~ "register" or "arg" while it waits for one. Read-only.
-- ~iota.keymap.record(view, armed)~ :: Keyboard macros: with true, arm
-  ~view~ so every key from the next keystroke on is recorded; with
-  false, disarm and return the recorded tokens (without the sequence
-  that disarmed), or nil when nothing was recording.
-- ~iota.keymap.inject(view, tokens)~ :: Replay ~tokens~ into ~view~ as ordinary input once the current segment ends. A batch past the macro limit is refused with ~nil, err~. Returns true when queued.
+- ~iota.keymap.record(ctx, armed)~ :: Keyboard macros: with true, record every key the client of ~ctx~ types from the next keystroke on, in whichever window; with false, stop and return the recorded tokens (without the sequence that stopped it), or nil when nothing was recording.
+- ~iota.keymap.inject(view, tokens)~ :: Replay ~tokens~ into ~view~ as ordinary input once the current segment ends. A key that moves the focus takes the ones after it along. A batch past the macro limit is refused with ~nil, err~. Returns true when queued.
 - ~iota.keymap.commit_text(ctx)~ :: Insert ~ctx.text~, committed text
   from a paste or an input method, at every caret as one batch,
   coalescing into the pending undo group like typing. A state with a
@@ -882,7 +880,7 @@ buffers; there is always a default one.
   status, or ~nil, err~.
 - ~iota.io.list_dir(path)~ :: The entries of a directory as
   ~{ name, dir }~ rows sorted by name [yields]; ~nil, err~ on failure.
-- ~iota.io.resolve(path)~ :: The absolute, normalized form of ~path~, which is what gets compared to tell whether a file is already open. Symlinks keep their names, except that =..= after a symlinked directory leaves the directory it leads to. Nothing else on disk is looked at, and ~path~ need not exist.
+- ~iota.io.resolve(path)~ :: The absolute, normalized form of ~path~, which is what gets compared first to tell whether a file is already open. Symlinks keep their names, except that =..= after a symlinked directory leaves the directory it leads to. Nothing else on disk is looked at, and ~path~ need not exist.
 - ~iota.io.canonical(path)~ :: The filesystem's own spelling of ~path~, symlinks followed, or nil when it does not exist. It is one synchronous ~realpath~.
 
 * Help and introspection: =iota.help=, =iota.introspect=

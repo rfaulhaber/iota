@@ -103,7 +103,7 @@ function iota.panel.show(view, spec)
     "panel.show: spec.selected must be a non-negative integer")
   assert(spec.on_click == nil or type(spec.on_click) == "function",
     "panel.show: spec.on_click must be a function")
-  if iota.panel.__show == nil then return false end
+  if iota.panel.__show == nil or not view:is_open() then return false end
   local scope = { buffer = view:buffer() }
   local shown = iota.panel.__show(view, {
     producer = spec.producer,
