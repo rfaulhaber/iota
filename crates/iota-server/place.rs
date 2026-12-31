@@ -90,19 +90,6 @@ impl WindowPlace {
         })
     }
 
-    /// Take over from `old`, the place the same window had in another buffer.
-    /// The client goes on counting its reports and knows the line count of the
-    /// last one, so both stay; the placement tells it that this is another
-    /// place.
-    pub fn succeeding(self, old: &WindowPlace) -> Self {
-        Self {
-            placement: old.placement + 1,
-            report: old.report,
-            line_count: old.line_count,
-            ..self
-        }
-    }
-
     /// Free what the place holds in its buffer. The place of a buffer that is
     /// closed is dropped instead.
     pub fn release(self, buffer: &mut Buffer) {
@@ -110,7 +97,8 @@ impl WindowPlace {
         buffer.remove_mark(self.witness);
     }
 
-    /// The buffer the place is in.
+    /// The buffer the place is in, which is the one to
+    /// [`release`](WindowPlace::release) it from once its view is closed.
     pub fn buffer(&self) -> BufferId {
         self.buffer
     }
@@ -391,35 +379,6 @@ mod tests {
         assert!(WindowPlace::new(view, buffer, w.text(), 0, 100_000).is_err());
         assert!(WindowPlace::new(view, buffer, w.text(), 100_000, 0).is_err());
         assert_eq!(held(&mut w), before);
-    }
-
-    #[test]
-    fn a_place_in_another_buffer_keeps_what_the_client_counts_on() {
-        let mut w = Windows::new(40, 1);
-        let m = ViewportMoved {
-            serial: 7,
-            line_count: 3,
-            ..w.report(5)
-        };
-        assert_eq!(w.send(&m), Reported::Moved);
-        w.move_caret(39);
-        let old = w.places.remove(0);
-        assert_eq!(old.wire(w.text()).placement, 1);
-
-        let mut other = Windows::new(40, 0);
-        let (view, buffer) = (other.view, other.buffer);
-        let place = WindowPlace::new(view, buffer, other.text(), 0, 0)
-            .unwrap()
-            .succeeding(&old);
-        old.release(w.text());
-        let expected = Place {
-            top_line: 0,
-            placement: 2,
-            following: true,
-            report: 7,
-        };
-        assert_eq!(place.wire(other.text()), expected);
-        assert_eq!((place.buffer(), place.line_count()), (buffer, 3));
     }
 
     #[test]

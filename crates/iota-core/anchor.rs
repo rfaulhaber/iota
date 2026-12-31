@@ -24,12 +24,13 @@ new_key_type! {
     pub struct AnchorId;
 }
 
-/// What the last deletion took the anchor's line with, so the text that takes
-/// its place — a replacement, or an undo — can put the anchor back.
+/// What the last deletion to reach the anchor took, so the text that takes its
+/// place — a replacement, or an undo — can put the anchor back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Cut {
-    /// Lines between the start of the deleted text and the anchor.
-    lines: usize,
+    /// Lines between the start of the deleted text and the anchor, or `None` if
+    /// the text ended there and the anchor's own line is still in place.
+    lines: Option<usize>,
     /// Bytes and line breaks deleted. An insertion of as much at the same
     /// place is the deletion undone.
     len: usize,
@@ -107,8 +108,8 @@ impl ScrollAnchors {
             }
             let first = store.byte_to_line(pos);
             anchor.offset = pos;
-            anchor.cut = (offset < end).then(|| Cut {
-                lines: store.byte_to_line(offset) - first,
+            anchor.cut = Some(Cut {
+                lines: (offset < end).then(|| store.byte_to_line(offset) - first),
                 len,
                 breaks: store.byte_to_line(end) - first,
             });
@@ -131,11 +132,19 @@ impl ScrollAnchors {
             }
             // The insertion is exactly at the anchor.
             let (first, last) = (store.byte_to_line(pos), store.byte_to_line(end));
-            let undone = |cut: &Cut| cut.len == len && cut.breaks == last - first;
-            let cut = anchor.cut.take().filter(|cut| replacing || undone(cut));
-            if let Some(cut) = cut {
-                anchor.offset = store.line_to_byte((first + cut.lines).min(last));
-                continue;
+            if let Some(cut) = anchor.cut.take() {
+                let undone = cut.len == len && cut.breaks == last - first;
+                let back = match cut.lines {
+                    Some(lines) if replacing || undone => {
+                        Some(store.line_to_byte((first + lines).min(last)))
+                    }
+                    None if undone && !replacing => Some(end),
+                    _ => None,
+                };
+                if let Some(offset) = back {
+                    anchor.offset = offset;
+                    continue;
+                }
             }
             // Text put above the top line, which starts wherever its own text
             // went: by another window, or as the replacement of what ended
@@ -262,6 +271,36 @@ mod tests {
             ed.undo(typing).unwrap();
             assert_eq!(top(&ed, watching), ("line 5".into(), 5));
         }
+    }
+
+    #[test]
+    fn undoing_a_deletion_that_ended_at_the_top_line_returns_the_window() {
+        // Up to the top line from the start of the text, and from further down.
+        for first in [0, 3] {
+            let (mut ed, b, typing, watching) = two_windows(5);
+            scroll_to(&mut ed, typing, 5);
+            let (from, to) = (at_line(&ed, b, first), at_line(&ed, b, 5));
+            for _ in 0..2 {
+                ed.edit(typing, &[delete(from, to)]).unwrap();
+                assert_eq!(top(&ed, watching), ("line 5".into(), first));
+                assert_eq!(top(&ed, typing), ("line 5".into(), first));
+                ed.undo(typing).unwrap();
+                assert_eq!(top(&ed, watching), ("line 5".into(), 5));
+                assert_eq!(top(&ed, typing), ("line 5".into(), 5));
+            }
+        }
+    }
+
+    #[test]
+    fn other_text_where_the_lines_above_were_deleted_is_not_an_undo() {
+        let (mut ed, b, typing, watching) = two_windows(5);
+        let end = at_line(&ed, b, 5);
+        ed.edit(typing, &[delete(0, end)]).unwrap();
+        ed.edit(typing, &[insert(0, "head\n")]).unwrap();
+        assert_eq!(top(&ed, watching), ("head".into(), 0));
+        // Nor does what was deleted before it count any longer.
+        ed.undo(typing).unwrap();
+        assert_eq!(top(&ed, watching), ("line 5".into(), 0));
     }
 
     #[test]

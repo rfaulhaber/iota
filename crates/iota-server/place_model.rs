@@ -39,6 +39,9 @@ enum Fault {
     NoReveal,
     /// The server takes a layout report for a turn of the wheel.
     EveryReportIsAScroll,
+    /// The client is not told that a render is of another text than the last, so
+    /// it cannot tell that its report was ignored for that.
+    NoRenderVersion,
 }
 
 /// When a client paints, which is when it lays out and reports.
@@ -149,6 +152,11 @@ impl HiddenRows {
     }
 }
 
+/// Rows and columns.
+fn any_size(rng: &mut Rng) -> (u32, u32) {
+    (rng.range(1, 30) as u32, rng.range(5, 90) as u32)
+}
+
 /// How many rows a line of `len` characters takes in a window `cols` wide.
 fn height(len: usize, cols: u32) -> u32 {
     len.div_ceil(cols as usize).max(1) as u32
@@ -160,7 +168,7 @@ fn name(line: &str) -> &str {
 }
 
 impl Client {
-    fn new(rng: &mut Rng, wraps: bool, reveals: bool) -> Self {
+    fn new((rows, cols): (u32, u32), wraps: bool, reveals: bool) -> Self {
         let mut client = Self {
             rows: 0,
             cols: 0,
@@ -175,13 +183,13 @@ impl Client {
             from_server: VecDeque::new(),
             hidden: HiddenRows::default(),
         };
-        client.resize(rng);
+        client.resize((rows, cols));
         client
     }
 
-    fn resize(&mut self, rng: &mut Rng) {
-        self.rows = rng.range(1, 30) as u32;
-        self.cols = rng.range(5, 90) as u32;
+    fn resize(&mut self, (rows, cols): (u32, u32)) {
+        self.rows = rows;
+        self.cols = cols;
         self.unpainted = true;
         self.to_server.push_back(Input::Resize(self.rows.into()));
     }
@@ -242,7 +250,12 @@ impl Client {
             view.place.report = self.serial;
         }
         self.view = view;
-        self.layout.on_render(self.view.version, &self.view.place);
+        let version = if fault == Fault::NoRenderVersion {
+            0
+        } else {
+            self.view.version
+        };
+        self.layout.on_render(version, &self.view.place);
         self.rendered = true;
         self.unpainted = true;
     }
@@ -322,20 +335,9 @@ impl Model {
     fn new(seed: u64, schedule: Schedule, fault: Fault) -> Self {
         let mut rng = Rng::new(seed);
         let wraps = rng.below(2) == 0;
-        let reveals = fault != Fault::NoReveal;
-        let mut model = Self {
-            fault,
-            schedule,
-            editor: Editor::new(),
-            buffer: BufferId::default(),
-            windows: Vec::new(),
-            clients: Vec::new(),
-            wheel_every: [0, 3, 10][rng.below(3)],
-            lines_made: 0,
-            messages: 0,
-            caret_not_sent: None,
-            rng,
-        };
+        let wheel_every = [0, 3, 10][rng.below(3)];
+        let mut model = Self::empty(rng, schedule, fault);
+        model.wheel_every = wheel_every;
         let count = [0, 1, 20, 80][model.rng.below(4)];
         let text: String = (0..count).map(|_| model.new_line()).collect();
         model.buffer = model.editor.create_buffer_from_text(&text);
@@ -343,18 +345,48 @@ impl Model {
         for client in 0..model.rng.range(1, 3) {
             // Most clients mirror the first view.
             let view = views[usize::from(client > 0 && model.rng.below(3) == 0)];
-            let buffer = model.editor.buffer_mut(model.buffer).unwrap();
-            model.windows.push(Window {
-                view,
-                rows: 24,
-                place: WindowPlace::new(view, model.buffer, buffer, 0, 0).unwrap(),
-                sent: None,
-            });
-            model
-                .clients
-                .push(Client::new(&mut model.rng, wraps, reveals));
+            let size = any_size(&mut model.rng);
+            model.connect(view, size, wraps);
         }
         model
+    }
+
+    /// One client of `size`, showing `text` wrapped, once all is quiet.
+    fn scripted(text: &str, size: (u32, u32), fault: Fault) -> Self {
+        let mut model = Self::empty(Rng::new(0), Schedule::PaintEachMessage, fault);
+        model.buffer = model.editor.create_buffer_from_text(text);
+        let view = model.editor.open_view(model.buffer).unwrap();
+        model.connect(view, size, true);
+        model.settle(1, 0).unwrap();
+        model
+    }
+
+    fn empty(rng: Rng, schedule: Schedule, fault: Fault) -> Self {
+        Self {
+            rng,
+            fault,
+            schedule,
+            editor: Editor::new(),
+            buffer: BufferId::default(),
+            windows: Vec::new(),
+            clients: Vec::new(),
+            wheel_every: 0,
+            lines_made: 0,
+            messages: 0,
+            caret_not_sent: None,
+        }
+    }
+
+    fn connect(&mut self, view: CoreViewId, size: (u32, u32), wraps: bool) {
+        let buffer = self.editor.buffer_mut(self.buffer).unwrap();
+        self.windows.push(Window {
+            view,
+            rows: 24,
+            place: WindowPlace::new(view, self.buffer, buffer, 0, 0).unwrap(),
+            sent: None,
+        });
+        let reveals = self.fault != Fault::NoReveal;
+        self.clients.push(Client::new(size, wraps, reveals));
     }
 
     fn text(&self) -> &Buffer {
@@ -435,6 +467,15 @@ impl Model {
         let col = col.min(buffer.line_content_len_bytes(line).unwrap());
         let offset = buffer.line_col_to_byte(line, col).unwrap();
         view.primary().move_to(buffer, offset).unwrap();
+    }
+
+    /// A program puts the caret at the start of `line`.
+    fn put_caret(&mut self, line: usize) {
+        let view = self.windows[0].view;
+        let (view, buffer) = self.editor.view_and_buffer_mut(view).unwrap();
+        let offset = buffer.line_to_byte(line).unwrap();
+        view.primary().move_to(buffer, offset).unwrap();
+        self.render(0, false);
     }
 
     /// An edit through `view`, near its caret or not, or by a program.
@@ -572,10 +613,14 @@ impl Model {
                 self.render_the_others(client);
             }
             _ => {
-                self.clients[client].resize(&mut self.rng);
-                self.arrived(client);
+                self.resize(client);
             }
         }
+    }
+
+    fn resize(&mut self, client: usize) {
+        self.clients[client].resize(any_size(&mut self.rng));
+        self.arrived(client);
     }
 
     fn wheel(&mut self, client: usize) {
@@ -735,6 +780,10 @@ impl Model {
         );
 
         let hidden = &client.hidden;
+        ensure!(
+            place.following || hidden.scrolled,
+            "stopped following though no user scrolled"
+        );
         if place.following && !hidden.scrolled && !hidden.replaced {
             ensure!(
                 hidden.unexplained.is_none(),
@@ -748,7 +797,9 @@ impl Model {
     // ── One event, from rest ─────────────────────────────────────────
 
     /// An edit above a window leaves the same row at its top, unless it is the
-    /// window's own.
+    /// window's own. One window may be laying itself out again as it happens:
+    /// what row that comes to is its own affair, and if it follows the line as
+    /// well, but the edit is not to scroll it.
     fn edit_above(&mut self) -> Check {
         let by = self.rng.below(self.windows.len() + 1);
         let by = self.windows.get(by).map(|window| window.view);
@@ -779,19 +830,25 @@ impl Model {
         };
         let before = first_rows(self);
         let messages = self.messages;
+        let resized = self.rng.below(2 * self.clients.len());
+        if resized < self.clients.len() {
+            self.resize(resized);
+        }
         self.apply(by, edit);
         for client in 0..self.clients.len() {
             self.render(client, false);
         }
-        self.settle(1, messages)?;
+        self.settle(2, messages)?;
         let after = first_rows(self);
         for (client, window) in self.windows.iter().enumerate() {
             if Some(window.view) != by && end < starts[client] {
                 let (before, after) = (&before[client], &after[client]);
-                ensure!(
-                    before == after,
-                    "client {client}: {before:?} on top became {after:?}"
-                );
+                let kept = if client != resized {
+                    before == after
+                } else {
+                    window.place.wire(self.text()).following || before.0 == after.0
+                };
+                ensure!(kept, "client {client}: {before:?} on top became {after:?}");
             }
         }
         Ok(())
@@ -866,6 +923,35 @@ fn the_two_halves_agree_painting_batches() {
 #[test]
 fn the_two_halves_agree_painting_batches_2() {
     agree(500..1000, Schedule::PaintBatches);
+}
+
+/// The rule that a layout report and the render that answers it are of the same
+/// text, on a client's side. Random events come upon it too rarely: the caret
+/// has to leave the window and come back while the report that followed it is on
+/// its way, and an edit has to make the server ignore that report.
+#[test]
+fn an_ignored_report_hides_no_rows() {
+    let run = |fault| {
+        // Five rows, one, six, and one.
+        let text = [50, 10, 60, 10].map(|len| "x".repeat(len)).join("\n");
+        let mut model = Model::scripted(&text, (4, 10), fault);
+        let first = |model: &Model| model.clients[0].layout.first();
+        assert_eq!(first(&model), RowRef { line: 0, row: 0 });
+        let messages = model.messages;
+        model.put_caret(3);
+        model.clients[0].receive(fault);
+        model.clients[0].paint();
+        assert_eq!(first(&model), RowRef { line: 2, row: 3 });
+        model.put_caret(1);
+        let at = model.text().len_bytes();
+        let text = "y".to_owned();
+        model.apply(None, EditOp::Insert { at, text });
+        model.render(0, false);
+        model.settle(3, messages)
+    };
+    assert_eq!(run(Fault::None), Ok(()));
+    let broken = run(Fault::NoRenderVersion).unwrap_err();
+    assert!(broken.contains("hides rows for no reason"), "{broken}");
 }
 
 #[test]

@@ -196,8 +196,6 @@ Ryan decided the approach, that both clients are supported equally, the timing b
 
   The server accepts a layout report only if its version and placement number are both current. It then moves that window's place without raising the placement number, and no other window moves. It acknowledges every report, including one it ignores. Two mirrors of different widths therefore cannot push each other back and forth.
 
-  The serial of the last report and the line count it gave belong to the window. When the window shows another buffer its new place takes them over, with the placement number raised.
-
   Like every handled input, a report is answered by one render of the focused view, which the TUI's blocking =tick= relies on.
 
   /Known limit:/ a wheel turn that crosses an edit on its way to the server is applied by line number, so it can land off by the number of lines that edit added or removed.
@@ -282,7 +280,7 @@ DV-4 and DV-9. No feature uses them yet, so the display gallery is what exercise
 * 9. Testing
 - *One gallery, both clients.* A Lua file, =examples/display_gallery/init.lua=, builds a buffer that shows every hint, plus a panel. A matching set of protocol messages lives in =iota-client= as a test fixture. The TUI draws the fixture through =TestBackend=, and the GUI tests its rectangles and glyph positions. A new hint is not finished until it is in the gallery and asserted in both.
 - *The shared layout and the server's places* are tested together, as a model of one server and up to three clients of different sizes. It delivers random keys, wheel turns, edits, deletions and resizes in random order, lets the messages run dry, and then checks:
-  - every client shows the line the server has for it, and the caret is visible in every window that follows;
+  - every client shows the line the server has for it, the caret is visible in every window that follows, and a window whose view no user scrolled does follow;
   - after a scroll, all mirrors are on the same line;
   - an edit above a scrolled window leaves the same row at its top;
   - no row is blank for want of a line, and from rest the wheel can move one full window;
