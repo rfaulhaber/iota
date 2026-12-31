@@ -405,11 +405,8 @@ A state is where a view's keys resolve first; its keymap is a trie of key tokens
 - ~iota.keymap.pending(view)~ :: The router's live pending input for
   ~view~: nil when idle, else ~{ tokens, count, register, awaiting }~,
   ~awaiting~ "register" or "arg" while it waits for one. Read-only.
-- ~iota.keymap.record(view, armed)~ :: Keyboard macros: with true, arm
-  ~view~ so every key from the next keystroke on is recorded; with
-  false, disarm and return the recorded tokens (without the sequence
-  that disarmed), or nil when nothing was recording.
-- ~iota.keymap.inject(view, tokens)~ :: Replay ~tokens~ into ~view~ as ordinary input once the current segment ends. A batch past the macro limit is refused with ~nil, err~. Returns true when queued.
+- ~iota.keymap.record(ctx, armed)~ :: Keyboard macros: with true, record every key the client of ~ctx~ types from the next keystroke on, in whichever window; with false, stop and return the recorded tokens (without the sequence that stopped it), or nil when nothing was recording.
+- ~iota.keymap.inject(view, tokens)~ :: Replay ~tokens~ into ~view~ as ordinary input once the current segment ends. A key that moves the focus takes the ones after it along. A batch past the macro limit is refused with ~nil, err~. Returns true when queued.
 - ~iota.keymap.commit_text(ctx)~ :: Insert ~ctx.text~, committed text
   from a paste or an input method, at every caret as one batch,
   coalescing into the pending undo group like typing. A state with a

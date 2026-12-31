@@ -362,11 +362,12 @@ impl Pending {
 #[derive(Default)]
 pub struct RouterState {
     pending: HashMap<ViewId, Pending>,
-    /// The keys each armed view has been fed since `iota.keymap.record(view,
+    /// The keys each armed client has typed since `iota.keymap.record(ctx,
     /// true)` (docs/keybinding_packages.org): tokens only, appended by
     /// [`InputRouter::feed_key`] after the key has resolved, so the key that
-    /// arms and the key that disarms are never part of the recording.
-    recording: HashMap<ViewId, Vec<String>>,
+    /// arms and the key that disarms are never part of the recording. Keyed by
+    /// client, since a switch of buffer or window is a switch of view.
+    recording: HashMap<u64, Vec<String>>,
     /// Tokens queued by `iota.keymap.inject`, each naming its view, in one
     /// FIFO so a replay is deterministic across views. The server drains it
     /// after the segment that queued it ([`InputRouter::drain_injection`]).
@@ -474,9 +475,9 @@ impl InputRouter {
     /// `text` is the printable string a self-inserting fallback should commit
     /// (the character for an unmodified `Char` key), or `None`.
     ///
-    /// A view armed by `iota.keymap.record` gets the token appended to its
+    /// A client armed by `iota.keymap.record` gets the token appended to its
     /// recording once the key has been handled, whatever the key did (a raise
-    /// included), but only when the view was also armed before the key. So the
+    /// included), but only when the client was also armed before the key. So the
     /// key that starts a recording and the key that stops it are left out, and
     /// packages need no trimming (docs/keybinding_packages.org).
     pub fn feed_key(
@@ -488,11 +489,11 @@ impl InputRouter {
         token: &str,
         text: Option<&str>,
     ) -> mlua::Result<()> {
-        let armed_before = router_state(lua)?.recording.contains_key(&view);
+        let armed_before = router_state(lua)?.recording.contains_key(&client);
         let result = self.resolve_key(lua, dispatcher, client, view, token, text);
         if armed_before
             && let Ok(mut router) = router_state(lua)
-            && let Some(recording) = router.recording.get_mut(&view)
+            && let Some(recording) = router.recording.get_mut(&client)
         {
             recording.push(token.to_owned());
         }
@@ -505,7 +506,9 @@ impl InputRouter {
     /// records the keys that invoked it, not its expansion. Feeds at most
     /// [`MACRO_LIMIT`] tokens, then drops the rest (a recursive macro ends
     /// here); a token whose command raises drops the rest too, as vim aborts
-    /// a macro on the first error. Returns how many tokens were fed.
+    /// a macro on the first error. A token that takes the client's focus to
+    /// another view takes the rest of that view's tokens along, as typed keys
+    /// follow the focus. Returns how many tokens were fed.
     pub fn drain_injection(
         &mut self,
         lua: &Lua,
@@ -533,10 +536,21 @@ impl InputRouter {
                 log::warn!("cannot tell where a window is after a replayed key: {err}");
             }
             let text = token_text(&token);
+            let focused = focused_view(lua, client)?.is_none_or(|now| now == view);
             if let Err(err) = self.resolve_key(lua, dispatcher, client, view, &token, text) {
                 log::warn!("macro replay aborted at key {fed} ({token}): {err}");
                 Self::clear_injection(lua);
                 return Ok(fed);
+            }
+            if focused
+                && let Some(now) = focused_view(lua, client)?
+                && now != view
+            {
+                for (target, _) in &mut router_state(lua)?.injection {
+                    if *target == view {
+                        *target = now;
+                    }
+                }
             }
         }
     }
@@ -848,8 +862,8 @@ impl InputRouter {
             .and_then(|router| router.pending.values().filter_map(|p| p.deadline).min())
     }
 
-    /// Drop every router entry for a destroyed view (its pending input, its
-    /// recording and its queued replay); called from the server's
+    /// Drop every router entry for a destroyed view (its pending input and its
+    /// queued replay); called from the server's
     /// `forget_view_state`. A pending entry that outlived its view would keep
     /// an armed deadline the loop wakes for and the timeout can never resolve
     /// (the context build fails on a closed view), so this is what keeps the
@@ -857,8 +871,14 @@ impl InputRouter {
     pub fn forget_view(lua: &Lua, view: ViewId) {
         if let Ok(mut router) = router_state(lua) {
             router.pending.remove(&view);
-            router.recording.remove(&view);
             router.injection.retain(|(owner, _)| *owner != view);
+        }
+    }
+
+    /// Drop a departed client's recording.
+    pub fn forget_client(lua: &Lua, client: u64) {
+        if let Ok(mut router) = router_state(lua) {
+            router.recording.remove(&client);
         }
     }
 
@@ -1223,21 +1243,21 @@ fn install_router_state(lua: &Lua) -> mlua::Result<()> {
             Ok(Value::Table(out))
         })?,
     )?;
-    // `iota.keymap.record(view, armed)`: arming starts a fresh
-    // recording for the view; disarming returns the tokens captured, or nil
-    // when the view was not recording. Called from inside a binding's
+    // `iota.keymap.record(ctx, armed)`: arming starts a fresh recording for
+    // the client; disarming returns the tokens captured, or nil when the
+    // client was not recording. Called from inside a binding's
     // dispatch, so the borrow is short and calls no Lua.
     keymap.set(
         "__record",
         lua.create_function(
-            |lua, (view, armed): (mlua::UserDataRef<ViewHandle>, bool)| {
+            |lua, (client, view, armed): (u64, mlua::UserDataRef<ViewHandle>, bool)| {
                 let mut router = router_state(lua)?;
                 let view = view.view_id();
                 if armed {
-                    router.recording.insert(view, Vec::new());
+                    router.recording.insert(client, Vec::new());
                     return Ok(Value::Nil);
                 }
-                let Some(mut tokens) = router.recording.remove(&view) else {
+                let Some(mut tokens) = router.recording.remove(&client) else {
                     return Ok(Value::Nil);
                 };
                 // The sequence that invoked the disarming command is not part
@@ -1381,6 +1401,18 @@ fn build_context(
         ctx.set("args", table)?;
     }
     Ok(ctx)
+}
+
+/// The view in `client`'s focused window; None when it has had no windows laid
+/// out, or in a runtime without them.
+fn focused_view(lua: &Lua, client: u64) -> mlua::Result<Option<ViewId>> {
+    let iota: Table = lua.globals().get("iota")?;
+    let Some(window) = iota.get::<Option<Table>>("window")? else {
+        return Ok(None);
+    };
+    let focused: Option<mlua::UserDataRef<ViewHandle>> =
+        window.get::<Function>("__focus_of")?.call(client)?;
+    Ok(focused.map(|view| view.view_id()))
 }
 
 /// The active state name on a view.
@@ -11219,6 +11251,11 @@ pub(crate) mod tests {
         assert_eq!(view_text(&rt, v), "[one] two\nfour three\n6 five\n");
     }
 
+    /// The view the last layout focused, or `v` when nothing was laid out.
+    fn focused(rt: &LuaRuntime, v: ViewId) -> ViewId {
+        drain_layouts(rt).pop().map_or(v, |layout| layout.1)
+    }
+
     /// A vim runtime holding `text`, in normal state with the caret at the
     /// start.
     fn vim_with(text: &str) -> (LuaRuntime, Dispatcher, InputRouter, ViewId) {
@@ -12702,6 +12739,131 @@ pub(crate) mod tests {
         assert_eq!(
             messages(&rt).last().map(String::as_str),
             Some("I-search: cat  1/1  [w]")
+        );
+    }
+
+    #[tokio::test]
+    async fn vim_macro_recording_survives_a_change_of_window_or_buffer() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut got = Vec::new();
+        for (name, switch) in [
+            ("buffer switch", &["C-^"][..]),
+            ("split", &["C-w", "v"][..]),
+            ("focus", &["C-w", "w"][..]),
+        ] {
+            let (rt, mut d, mut r, v) = setup();
+            set_state(&rt, v, "normal");
+            let a = format!("{}/{}-a.txt", dir.path().display(), got.len());
+            let b = format!("{}/{}-b.txt", dir.path().display(), got.len());
+            edit(&mut r, &rt, &mut d, v, &a, "").await;
+            let v = focused(&rt, v);
+            edit(&mut r, &rt, &mut d, v, &b, "").await;
+            let mut v = focused(&rt, v);
+            if name == "focus" {
+                press(&mut r, &rt, &mut d, v, &["C-w", "v"]);
+                v = focused(&rt, v);
+            }
+            press(&mut r, &rt, &mut d, v, &["q", "a", "i", "x", "<esc>"]);
+            press(&mut r, &rt, &mut d, v, switch);
+            let v = focused(&rt, v);
+            press(&mut r, &rt, &mut d, v, &["i", "y", "<esc>", "q"]);
+            let register: Option<String> = rt
+                .eval(r#"local s = iota.register.get("a"); return s and s[1]"#)
+                .unwrap();
+            let waiting: Option<String> = {
+                rt.lua()
+                    .globals()
+                    .set("TEST_VIEW", crate::view::ViewHandle::new(v))
+                    .unwrap();
+                rt.eval("local p = iota.keymap.pending(TEST_VIEW); return p and p.awaiting")
+                    .unwrap()
+            };
+            got.push((name, register, waiting));
+        }
+        assert!(
+            got.iter().all(|(_, reg, waiting)| reg
+                .as_deref()
+                .is_some_and(|s| s.ends_with("i y <esc>"))
+                && waiting.is_none()),
+            "(switch, register a after `q`, what the router waits for): {got:?}"
+        );
+    }
+
+    /// Recording, a visit to the other window, back again, `q`.
+    #[tokio::test]
+    async fn vim_macro_records_the_keys_typed_in_another_window() {
+        let (rt, mut d, mut r, v) = setup();
+        set_state(&rt, v, "normal");
+        press(&mut r, &rt, &mut d, v, &["C-w", "v"]);
+        let first = focused(&rt, v);
+        press(
+            &mut r,
+            &rt,
+            &mut d,
+            first,
+            &["q", "a", "i", "x", "<esc>", "C-w", "w"],
+        );
+        let second = focused(&rt, first);
+        assert_ne!(first, second, "control: another window");
+        press(
+            &mut r,
+            &rt,
+            &mut d,
+            second,
+            &["i", "y", "<esc>", "C-w", "w"],
+        );
+        assert_eq!(focused(&rt, second), first, "control: back");
+        press(&mut r, &rt, &mut d, first, &["q"]);
+        let register: String = rt
+            .eval(r#"local s = iota.register.get("a"); return s and s[1] or """#)
+            .unwrap();
+        assert_eq!(register, "i x <esc> C-w w i y <esc> C-w w");
+        // The replay goes to the window its keys move to, as typing them would.
+        press(&mut r, &rt, &mut d, first, &["g", "g", "0"]);
+        let before = view_text(&rt, first);
+        press(&mut r, &rt, &mut d, first, &["@", "a"]);
+        assert_eq!(
+            r.drain_injection(rt.lua(), &mut d, TEST_CLIENT).unwrap(),
+            10
+        );
+        assert_eq!(focused(&rt, first), first, "and back");
+        assert_eq!(view_text(&rt, first).len(), before.len() + 2);
+    }
+
+    #[tokio::test]
+    async fn emacs_macro_recording_survives_a_change_of_window_or_buffer() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut got = Vec::new();
+        for switch in ["buffer switch", "split"] {
+            let (rt, mut d, mut r, v) = setup_emacs();
+            let a = format!("{}/{}-a.txt", dir.path().display(), got.len());
+            let b = format!("{}/{}-b.txt", dir.path().display(), got.len());
+            edit(&mut r, &rt, &mut d, v, &a, "").await;
+            let v = focused(&rt, v);
+            edit(&mut r, &rt, &mut d, v, &b, "").await;
+            let v = focused(&rt, v);
+            // An earlier macro, typing `z`.
+            press(&mut r, &rt, &mut d, v, &["<f3>", "z", "<f4>", "<f3>", "x"]);
+            if switch == "split" {
+                press(&mut r, &rt, &mut d, v, &["C-x", "2"]);
+            } else {
+                cmd(&mut r, &rt, &mut d, v, "buffer-alternate", &[]);
+            }
+            let v = focused(&rt, v);
+            key(&mut r, &rt, &mut d, v, "y");
+            let _ = messages(&rt);
+            press(&mut r, &rt, &mut d, v, &["C-x", ")"]);
+            let said = messages(&rt);
+            let before = view_text(&rt, v);
+            // `<f4>` ends a definition, or replays the last macro.
+            key(&mut r, &rt, &mut d, v, "<f4>");
+            r.drain_injection(rt.lua(), &mut d, TEST_CLIENT).unwrap();
+            got.push((switch, said, before, view_text(&rt, v)));
+        }
+        assert!(
+            got.iter()
+                .all(|(_, said, _, _)| said.iter().any(|m| m == "Keyboard macro defined")),
+            "(switch, messages on C-x ), text before <f4>, text after <f4>): {got:?}"
         );
     }
 

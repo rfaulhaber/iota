@@ -1190,37 +1190,38 @@ local replaying = {}   -- view id -> bool
 -- `"Ayy`. The register holds the tokens space-joined (`"ap` shows a macro, and
 -- an edited register can be replayed), so the space key itself is spelled
 -- `<space>` in it and parsed back. vim keeps one `@@` register, not one per
--- view; the recording target is per view because the recording is.
-local recording = {}   -- view id -> the register being recorded into
-local last_macro = nil -- the register `@@` repeats
+-- view; the recording target is per client because the recording is.
+local macro = {
+  recording = {}, -- client id -> the register being recorded into
+  last = nil,     -- the register `@@` repeats
+}
 
-local function macro_join(tokens)
+function macro.join(tokens)
   local out = {}
   for i, token in ipairs(tokens) do out[i] = token == " " and "<space>" or token end
   return table.concat(out, " ")
 end
 
-local function macro_split(text)
+function macro.split(text)
   local tokens = {}
   for word in text:gmatch("%S+") do tokens[#tokens + 1] = word == "<space>" and " " or word end
   return tokens
 end
 
-local function macro_start(ctx, reg)
+function macro.start(ctx, reg)
   if not reg or not reg:match("^[%w]$") then
     iota.message("Invalid register for a macro: " .. tostring(reg))
     return
   end
-  recording[ctx.view:id()] = reg
-  iota.keymap.record(ctx.view, true)
+  macro.recording[ctx.client] = reg
+  iota.keymap.record(ctx, true)
   iota.status("recording @" .. reg)
 end
 
-local function macro_stop(ctx)
-  local id = ctx.view:id()
-  local reg = recording[id]
-  recording[id] = nil
-  local text = macro_join(iota.keymap.record(ctx.view, false) or {})
+function macro.stop(ctx)
+  local reg = macro.recording[ctx.client]
+  macro.recording[ctx.client] = nil
+  local text = macro.join(iota.keymap.record(ctx, false) or {})
   if is_upper(reg) then
     reg = reg:lower()
     local old = iota.register.get(reg)
@@ -1231,19 +1232,19 @@ local function macro_stop(ctx)
   iota.status("")
 end
 
-local function macro_run(ctx, reg, count)
-  if reg == "@" then reg = last_macro end
+function macro.run(ctx, reg, count)
+  if reg == "@" then reg = macro.last end
   if not reg then
     iota.message("No previously used register")
     return
   end
   local slots = iota.register.get(reg:lower())
-  local tokens = macro_split(slots and slots[1] or "")
+  local tokens = macro.split(slots and slots[1] or "")
   if #tokens == 0 then
     iota.message("Register " .. reg .. " is empty")
     return
   end
-  last_macro = reg
+  macro.last = reg
   for _ = 1, count do
     local ok, err = iota.keymap.inject(ctx.view, tokens)
     if not ok then
@@ -2991,13 +2992,13 @@ iota.state.define("normal", {
     -- recording, it stops at once), so its capture is a predicate rather
     -- than a flag. A results window's own `q` (close) takes precedence, like
     -- `<cr>` above.
-    ["q"] = { capture = function(ctx) return recording[ctx.view:id()] == nil end,
+    ["q"] = { capture = function(ctx) return macro.recording[ctx.client] == nil end,
       when = not_ui_mode_key,
       run = function(ctx)
-        if recording[ctx.view:id()] then macro_stop(ctx) else macro_start(ctx, ctx.arg) end
+        if macro.recording[ctx.client] then macro.stop(ctx) else macro.start(ctx, ctx.arg) end
       end,
       desc = "Record a macro into a register: q{reg} … q" },
-    ["@"] = { capture = true, run = function(ctx) macro_run(ctx, ctx.arg, ctx.count or 1) end,
+    ["@"] = { capture = true, run = function(ctx) macro.run(ctx, ctx.arg, ctx.count or 1) end,
       desc = "Replay a macro: @{reg}, @@ repeats the last one" },
     -- Named marks: the next key is the mark name, captured into `ctx.arg`.
     ["m"] = { capture = true, run = function(ctx) set_mark(ctx, ctx.arg) end, desc = "Set a mark: m{a-z}" },

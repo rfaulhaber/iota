@@ -1929,6 +1929,7 @@ impl ServeLoop {
             }
         }
         forget_view_state(&self.runtime, &to_close, snapshots);
+        InputRouter::forget_client(self.runtime.lua(), id);
     }
 
     /// Fire `client-detach` `{ client }` for session `id`, before any

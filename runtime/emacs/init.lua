@@ -103,24 +103,23 @@ end
 -- ── Keyboard macros (docs/keybinding_packages.org) ───────────────────────────
 -- `F3` / `C-x (` start defining, `F4` / `C-x )` end, `F4` / `C-x e` replay the
 -- last macro defined, with the universal argument as the repeat count. emacs
--- keeps one last macro, not one per view; the recording itself is per view.
+-- keeps one last macro, not one per view; the recording itself is per client.
 local kbd_macro = nil -- the tokens of the last keyboard macro defined
-local defining = {}   -- view id → true between F3 and F4
+local defining = {}   -- client id → true between F3 and F4
 
 local function kmacro_start(ctx)
-  defining[ctx.view:id()] = true
-  iota.keymap.record(ctx.view, true)
+  defining[ctx.client] = true
+  iota.keymap.record(ctx, true)
   iota.status("Defining kbd macro...")
 end
 
 local function kmacro_end(ctx)
-  local id = ctx.view:id()
-  if not defining[id] then
+  if not defining[ctx.client] then
     iota.message("Not defining a keyboard macro")
     return
   end
-  defining[id] = nil
-  kbd_macro = iota.keymap.record(ctx.view, false) or kbd_macro
+  defining[ctx.client] = nil
+  kbd_macro = iota.keymap.record(ctx, false) or kbd_macro
   iota.status("Keyboard macro defined")
 end
 
@@ -139,7 +138,7 @@ local function kmacro_call(ctx)
 end
 
 local function kmacro_end_or_call(ctx)
-  if defining[ctx.view:id()] then kmacro_end(ctx) else kmacro_call(ctx) end
+  if defining[ctx.client] then kmacro_end(ctx) else kmacro_call(ctx) end
 end
 
 -- ── The command wrapper ───────────────────────────────────────────────────────

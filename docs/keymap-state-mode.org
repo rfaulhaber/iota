@@ -126,7 +126,7 @@ The which-key panel lists the continuations of a pending sequence after =which_k
 
 ** Recording and replay
 
-=iota.keymap.record(view, armed)= starts or stops recording the keys a view receives, and =iota.keymap.inject(view, tokens)= replays a list of tokens as ordinary input. vim's =q= and =@= and emacs's keyboard macros are built on them. One replay feeds at most 10,000 keys, which also ends a recursive macro, and a command that raises stops it. Replayed keys are not recorded. Committed text has no token, so it is not recorded either.
+=iota.keymap.record(ctx, armed)= starts or stops recording the keys a client types, and =iota.keymap.inject(view, tokens)= replays a list of tokens as ordinary input. vim's =q= and =@= and emacs's keyboard macros are built on them. One replay feeds at most 10,000 keys, which also ends a recursive macro, and a command that raises stops it. Replayed keys are not recorded. Committed text has no token, so it is not recorded either.
 
 =iota.keymap.pending(view)= returns the pending tokens, count and register, or =nil=. =iota.keymap.explain=, =continuations= and =bindings_for= report how keys resolve, for =describe-key=, which-key and the binding lists.
 

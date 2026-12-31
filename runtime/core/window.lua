@@ -605,6 +605,13 @@ function iota.window.focused(ctx)
   return tree_for(ctx).focus.view
 end
 
+-- The focused view of `client`, or nil when it has no tree. Unlike `focused`,
+-- it never seeds one.
+function iota.window.__focus_of(client)
+  local t = trees[client]
+  return t and t.focus.view
+end
+
 -- The views this client's windows show, in tree order.
 function iota.window.views(ctx)
   local views = {}

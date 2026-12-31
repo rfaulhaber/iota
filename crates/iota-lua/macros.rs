@@ -1,5 +1,5 @@
 //! Keyboard macros (docs/keybinding_packages.org): the router records the keys
-//! a view is fed while armed, and an injection queue replays tokens as ordinary
+//! a client types while armed, and an injection queue replays tokens as ordinary
 //! input when the server drains it after the segment. The tests cover the
 //! neutral mechanism first, then vim's `q`/`@` and emacs's `F3`/`F4` built on
 //! it.
@@ -17,13 +17,17 @@ use crate::test_support::{
 use crate::ui::UiEffect;
 use crate::view::ViewHandle;
 
-/// Expose `v` to Lua as `TEST_VIEW` so a chunk can arm, disarm or inject
+/// Expose `v` to Lua as `TEST_VIEW`, and a `TEST_CTX` around it, so a chunk can arm, disarm or inject
 /// against it directly — the way a package command would through `ctx.view`.
 fn expose(rt: &LuaRuntime, v: ViewId) {
     rt.lua()
         .globals()
         .set("TEST_VIEW", ViewHandle::new(v))
         .unwrap();
+    rt.exec(&format!(
+        "TEST_CTX = {{ client = {TEST_CLIENT}, view = TEST_VIEW }}"
+    ))
+    .unwrap();
 }
 
 fn keys(r: &mut InputRouter, rt: &LuaRuntime, d: &mut Dispatcher, v: ViewId, tokens: &[&str]) {
@@ -49,16 +53,16 @@ fn register(rt: &LuaRuntime, name: &str) -> Option<String> {
 async fn recording_captures_the_keys_fed_while_armed() {
     let (rt, mut d, mut r, v) = setup_cua();
     expose(&rt, v);
-    rt.exec("iota.keymap.record(TEST_VIEW, true)").unwrap();
+    rt.exec("iota.keymap.record(TEST_CTX, true)").unwrap();
     keys(&mut r, &rt, &mut d, v, &["a", "b", "<left>", "c"]);
     let captured: Vec<String> = rt
-        .eval("return iota.keymap.record(TEST_VIEW, false)")
+        .eval("return iota.keymap.record(TEST_CTX, false)")
         .unwrap();
     assert_eq!(captured, ["a", "b", "<left>", "c"]);
     assert_eq!(view_text(&rt, v), "acb");
     // Disarming an idle view reports that nothing was recording.
     let again: Option<Vec<String>> = rt
-        .eval("return iota.keymap.record(TEST_VIEW, false)")
+        .eval("return iota.keymap.record(TEST_CTX, false)")
         .unwrap();
     assert_eq!(again, None);
 }
@@ -72,10 +76,10 @@ async fn the_arming_and_disarming_keys_are_not_recorded() {
         iota.keymap.base["<f9>"] = function(ctx)
           if ARMED then
             ARMED = false
-            CAPTURED = iota.keymap.record(ctx.view, false)
+            CAPTURED = iota.keymap.record(ctx, false)
           else
             ARMED = true
-            iota.keymap.record(ctx.view, true)
+            iota.keymap.record(ctx, true)
           end
         end
         "#,
@@ -97,9 +101,9 @@ async fn a_multi_key_disarming_sequence_is_left_out_entirely() {
         r#"
         CAPTURED = nil
         iota.keymap.base["<f9>"] = {
-          ["<f10>"] = function(ctx) CAPTURED = iota.keymap.record(ctx.view, false) end,
+          ["<f10>"] = function(ctx) CAPTURED = iota.keymap.record(ctx, false) end,
         }
-        iota.keymap.record(TEST_VIEW, true)
+        iota.keymap.record(TEST_CTX, true)
         "#,
     )
     .unwrap();
@@ -114,7 +118,7 @@ async fn a_key_whose_command_raises_is_still_recorded() {
     expose(&rt, v);
     rt.exec(r#"iota.keymap.base["<f6>"] = function() error("boom") end"#)
         .unwrap();
-    rt.exec("iota.keymap.record(TEST_VIEW, true)").unwrap();
+    rt.exec("iota.keymap.record(TEST_CTX, true)").unwrap();
     key(&mut r, &rt, &mut d, v, "x");
     // A key whose command raises was still typed, so it stays in the
     // recording.
@@ -124,7 +128,7 @@ async fn a_key_whose_command_raises_is_still_recorded() {
     );
     key(&mut r, &rt, &mut d, v, "y");
     let captured: Vec<String> = rt
-        .eval("return iota.keymap.record(TEST_VIEW, false)")
+        .eval("return iota.keymap.record(TEST_CTX, false)")
         .unwrap();
     assert_eq!(captured, ["x", "<f6>", "y"]);
 }
@@ -135,13 +139,13 @@ async fn committed_text_is_not_recorded() {
     // recording rather than given invented tokens.
     let (rt, mut d, mut r, v) = setup_cua();
     expose(&rt, v);
-    rt.exec("iota.keymap.record(TEST_VIEW, true)").unwrap();
+    rt.exec("iota.keymap.record(TEST_CTX, true)").unwrap();
     key(&mut r, &rt, &mut d, v, "a");
     r.feed_text(rt.lua(), &mut d, TEST_CLIENT, v, "pasted")
         .unwrap();
     key(&mut r, &rt, &mut d, v, "b");
     let captured: Vec<String> = rt
-        .eval("return iota.keymap.record(TEST_VIEW, false)")
+        .eval("return iota.keymap.record(TEST_CTX, false)")
         .unwrap();
     assert_eq!(captured, ["a", "b"]);
     assert_eq!(view_text(&rt, v), "apastedb");
@@ -172,11 +176,11 @@ async fn replayed_keys_are_not_recorded_again() {
         r#"iota.keymap.base["<f5>"] = function(ctx) iota.keymap.inject(ctx.view, { "x" }) end"#,
     )
     .unwrap();
-    rt.exec("iota.keymap.record(TEST_VIEW, true)").unwrap();
+    rt.exec("iota.keymap.record(TEST_CTX, true)").unwrap();
     key(&mut r, &rt, &mut d, v, "<f5>");
     assert_eq!(drain(&mut r, &rt, &mut d), 1);
     let captured: Vec<String> = rt
-        .eval("return iota.keymap.record(TEST_VIEW, false)")
+        .eval("return iota.keymap.record(TEST_CTX, false)")
         .unwrap();
     assert_eq!(captured, ["<f5>"]);
     assert_eq!(view_text(&rt, v), "x");

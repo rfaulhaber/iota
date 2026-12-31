@@ -329,9 +329,9 @@ Selections are painted per view: two clients mirroring one view see the same reg
 
 ** Recording and replay
 
-=iota.keymap.record(view, true)= starts recording the keys fed to a view, and =record(view, false)= stops and returns the list of tokens, or =nil= when the view was not recording. A key is recorded when the view was recording both before and after it. Stopping also drops the earlier keys of the sequence that stopped it, such as the =C-x= of =C-x )=. So neither the starting nor the stopping keys appear, and a package has nothing to trim.
+=iota.keymap.record(ctx, true)= starts recording the keys the client of =ctx= types, and =record(ctx, false)= stops and returns the list of tokens, or =nil= when the client was not recording. The recording belongs to the client and not to a view, because showing another buffer or moving to another window means another view. A key is recorded when the client was recording both before and after it. Stopping also drops the earlier keys of the sequence that stopped it, such as the =C-x= of =C-x )=. So neither the starting nor the stopping keys appear, and a package has nothing to trim.
 
-=iota.keymap.inject(view, tokens)= queues tokens for replay and returns =true=, or =nil= and an error when the queue would exceed =MACRO_LIMIT= (10 000). Replay is queued because a command cannot re-enter the router from inside a dispatch. The server drains the queue after the input segment that filled it, before the LSP, completion and spawn sweeps. Each token resolves as if typed, so a replayed command may yield, and the whole replay lands in one render. A token of one character inserts itself; named and modified keys insert nothing. Replayed keys are not recorded, so recording =@a= captures =@ a= and not the macro's expansion.
+=iota.keymap.inject(view, tokens)= queues tokens for replay and returns =true=, or =nil= and an error when the queue would exceed =MACRO_LIMIT= (10 000). Replay is queued because a command cannot re-enter the router from inside a dispatch. The server drains the queue after the input segment that filled it, before the LSP, completion and spawn sweeps. Each token resolves as if typed, so a replayed command may yield, and the whole replay lands in one render. A token of one character inserts itself; named and modified keys insert nothing. A replayed key that moves the focus to another view takes the keys after it along, as typing them would. Replayed keys are not recorded, so recording =@a= captures =@ a= and not the macro's expansion.
 
 One drain feeds at most =MACRO_LIMIT= tokens and drops the rest with a warning. This ends a recursive macro, whose queue stays short, so a cap on the queue alone would never stop it. A replayed command that raises drops the rest of the queue, and =C-g= empties it.
 
@@ -351,8 +351,6 @@ One drain feeds at most =MACRO_LIMIT= tokens and drops the rest with a warning. 
 - Tokens carry no pauses, so a prefix that was resolved by its timeout while recording may resolve to the longer binding on replay.
 - A macro holds keys, not states. Keys recorded in normal mode are typed as text when replayed from insert mode.
 - Motions stop at the edge of the text without failing, so a recursive macro that vim would end at the last line runs to the limit.
-- Recording and replay are tied to one view, and showing another buffer or moving to another window means another view. A switch during a recording leaves the recording behind, and replayed keys after a switch still go to the view the replay started in.
-- Keys that another client types into a mirrored view are recorded too.
 - The length of a recording is not bounded.
 - A key whose command raised is still recorded.
 - There is no =:let @a=, =q:= or emacs macro editing and counters.
