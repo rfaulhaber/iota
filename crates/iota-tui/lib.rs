@@ -29,7 +29,7 @@ use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
-use iota_client::layout::{Geometry, unwrapped};
+use iota_client::layout::Geometry;
 use iota_client::{Client, ClientError};
 use iota_protocol::{CursorStyle, ViewId};
 use ratatui::Terminal;
@@ -51,6 +51,11 @@ const SETTLE: Duration = Duration::from_millis(2);
 /// loop clears it itself (G4-8) — a message is transient chrome, not a
 /// standing status.
 const MESSAGE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How many answers of the server's a window waits for before it is painted
+/// where it is. One or two settle it; a server that has something else to say
+/// each time, as while another client types, is not to hold up the screen.
+const SETTLE_ROUNDS: usize = 4;
 
 type Term = Terminal<CrosstermBackend<Stdout>>;
 
@@ -119,7 +124,7 @@ fn event_loop(terminal: &mut Term, client: &mut Client, display: &mut Display) -
         if signal::terminate_requested() {
             return Ok(());
         }
-        if painted != Some(client.revision()) && settle_windows(client).is_err() {
+        if painted != Some(client.revision()) && settle_windows(client, display).is_err() {
             break;
         }
         paint(terminal, client, display, &mut painted)?;
@@ -205,34 +210,46 @@ fn event_loop(terminal: &mut Term, client: &mut Client, display: &mut Display) -
 
 /// Fit every window to the text it is about to show (docs/display.org DV-14),
 /// so that what is painted, clicked and scrolled is at one position. When that
-/// is news to the server, wait for the lines around it.
-fn settle_windows(client: &mut Client) -> Result<(), ClientError> {
+/// is news to the server, wait for the lines around it. The report after the
+/// last round is not waited for: its answer comes in with the next messages and
+/// settles the window then.
+fn settle_windows(client: &mut Client, display: &Display) -> Result<(), ClientError> {
     let windows = client.layout().map(|layout| layout.windows.clone());
     for window in windows.into_iter().flatten() {
-        while settle(client, window.view)? {
+        let mut rounds = 0;
+        while settle(client, display, window.view)? && rounds < SETTLE_ROUNDS {
             catch_up(client)?;
+            rounds += 1;
         }
     }
     Ok(())
 }
 
 /// [`Client::settle`] for the window showing `view`.
-fn settle(client: &Client, view: ViewId) -> Result<bool, ClientError> {
-    lay_out(client, view, |g| client.settle(view, g))
+///
+/// In a view that wraps, a move to a line with a wider or narrower gutter
+/// changes where the text breaks. Such a move is always reported, so the window
+/// is settled once more, with the gutter of its new place. That is the last
+/// time: a wider gutter means more rows and leads no less far down, and a window
+/// that moves up goes to the caret's line at any width.
+fn settle(client: &Client, display: &Display, view: ViewId) -> Result<bool, ClientError> {
+    lay_out(client, display, view, |g| client.settle(view, g)).unwrap_or(Ok(false))
 }
 
-/// Do `act` with what the window showing `view` looks like laid out; false for
-/// a view that was never rendered.
-fn lay_out(
+/// Do `act` with what the window showing `view` looks like laid out where it
+/// is; nothing for a view that was never rendered.
+fn lay_out<R>(
     client: &Client,
+    display: &Display,
     view: ViewId,
-    act: impl FnOnce(&Geometry) -> Result<bool, ClientError>,
-) -> Result<bool, ClientError> {
-    let rows = client
+    act: impl FnOnce(&Geometry) -> R,
+) -> Option<R> {
+    let size = client
         .layout()
-        .map_or(0, |layout| mouse::text_rows(layout, view));
-    let state = client.view(view);
-    state.map_or(Ok(false), |state| unwrapped(state, rows, act))
+        .map_or_else(Default::default, |layout| mouse::text_size(layout, view));
+    let state = client.view(view)?;
+    let first = client.top_row(view).line;
+    Some(render::lay_out(view, state, first, size, display, act))
 }
 
 /// Paint the cached state unless the screen already shows it: a frame costs as
@@ -334,10 +351,11 @@ fn forward_mouse(
     if let Some(rows) = mouse::wheel_rows(mouse.kind) {
         // Focus itself never changes here (hover ≠ click), nor does the caret:
         // the window stays where it is scrolled to until the caret moves.
-        if let Some(view) = hovered
-            && lay_out(client, view, |g| client.wheel(view, rows, g))?
-        {
-            catch_up(client)?;
+        if let Some(view) = hovered {
+            let turn = |g: &Geometry| client.wheel(view, rows, g);
+            if lay_out(client, display, view, turn).unwrap_or(Ok(false))? {
+                catch_up(client)?;
+            }
         }
     } else if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
         // G4-4: click-to-caret, left press only — every other button/kind is
@@ -351,15 +369,16 @@ fn forward_mouse(
             .is_some_and(|layout| layout.windows.len() >= 2);
         let click = window.and_then(|window| {
             let view_state = client.view(window.view)?;
+            let size = mouse::text_area(&window, split).as_size();
+            let rows = render::shown_rows(client, window.view, view_state, size, display);
             mouse::click_position(
                 &window,
                 split,
                 view_state,
-                client.top_line(window.view),
+                &rows,
                 mouse.column,
                 mouse.row,
-                display.tab_width(),
-                display.left_col(window.view),
+                display,
             )
             .map(|(line, col)| (window.view, line, col))
         });
@@ -528,12 +547,14 @@ impl MessageTimer {
 mod tests {
     use super::*;
     use crossterm::event::KeyModifiers;
-    use iota_client::gallery;
+    use iota_client::gutter::gutter_cells;
+    use iota_client::layout::RowRef;
+    use iota_client::{ViewState, gallery};
     use iota_protocol::{
-        ClientNotification, FromClient, FromServer, HelloResult, Layout, LineUpdate, Modifiers,
-        MouseKind, PROTOCOL_VERSION, Panel, PanelAnchor, PanelRow, Place, RequestId,
-        ServerNotification, ServerResponse, ServerTransport, StyleId, StyledSpan, ViewDelta,
-        ViewSnapshot, Window, WindowId, in_process,
+        ClientNotification, FromClient, FromServer, HelloResult, KeyCode, KeyEvent, Layout,
+        LineUpdate, Modifiers, MouseKind, PROTOCOL_VERSION, Panel, PanelAnchor, PanelRow, Place,
+        RequestId, ServerNotification, ServerResponse, ServerTransport, StyleId, StyledSpan,
+        ViewDelta, ViewHint, ViewSnapshot, Window, WindowId, in_process,
     };
     use ratatui::backend::TestBackend;
     use ratatui::layout::Rect;
@@ -672,7 +693,7 @@ mod tests {
         }
 
         fn repaint(&mut self) {
-            settle_windows(&mut self.client).unwrap();
+            self.answered(|client, display| settle_windows(client, display).unwrap());
             paint(
                 &mut self.terminal,
                 &self.client,
@@ -702,24 +723,46 @@ mod tests {
                 row,
                 modifiers,
             };
+            self.answered(|client, display| forward_mouse(client, display, event).unwrap())
+        }
+
+        /// Do `act` and return what it sent. Every message is answered by one
+        /// render, so a wrong one fails the test instead of leaving it waiting.
+        /// A layout report is granted; the answer to anything else is a render
+        /// from before the server knew of it.
+        fn answered(&mut self, act: impl FnOnce(&mut Client, &Display)) -> Vec<ClientNotification> {
+            let shown = self.client.layout().into_iter().flat_map(|l| &l.windows);
+            let states: Vec<_> = shown
+                .filter_map(|w| Some((w.view, self.client.view(w.view)?.clone())))
+                .collect();
             let server = &self.server;
             std::thread::scope(|scope| {
-                // Every send is answered, so a wrong one fails the test
-                // instead of leaving it waiting for a render.
                 let answering = scope.spawn(move || {
                     let mut sent = Vec::new();
                     loop {
-                        match server.recv().unwrap() {
+                        let notification = match server.recv().unwrap() {
                             FromClient::Notification(ClientNotification::Goodbye) => break sent,
-                            FromClient::Notification(notification) => {
-                                sent.push(notification);
-                                server.send(nothing_changed()).unwrap();
-                            }
+                            FromClient::Notification(notification) => notification,
                             other => panic!("unexpected {other:?}"),
-                        }
+                        };
+                        let answer = match notification {
+                            ClientNotification::ViewportMoved {
+                                view,
+                                serial,
+                                first_line,
+                                by_user: false,
+                                ..
+                            } => {
+                                let (_, state) = states.iter().find(|(id, _)| *id == view).unwrap();
+                                granted(view, state, first_line, serial)
+                            }
+                            _ => nothing_changed(),
+                        };
+                        sent.push(notification);
+                        server.send(answer).unwrap();
                     }
                 });
-                forward_mouse(&mut self.client, &self.display, event).unwrap();
+                act(&mut self.client, &self.display);
                 self.client.goodbye().unwrap();
                 answering.join().unwrap()
             })
@@ -740,6 +783,22 @@ mod tests {
             truncate: None,
             lines: vec![],
             cursors: vec![],
+        }))
+    }
+
+    /// The answer to a layout report the server goes along with.
+    fn granted(view: ViewId, state: &ViewState, top_line: u64, report: u64) -> FromServer {
+        FromServer::Notification(ServerNotification::ViewDelta(ViewDelta {
+            view,
+            version: state.version,
+            place: Place {
+                top_line,
+                report,
+                ..state.place
+            },
+            truncate: None,
+            lines: vec![],
+            cursors: state.cursors.clone(),
         }))
     }
 
@@ -1111,6 +1170,599 @@ mod tests {
                 "{text:?}"
             );
         }
+    }
+
+    // ── Wrapped lines (docs/display.org DV-8, DV-14) ─────────────────────
+
+    /// The gallery without its panel in a window of `columns` by `rows`, with a
+    /// row for the status below it.
+    fn wrapped_gallery(columns: u16, rows: u16) -> Painted {
+        let mut messages = gallery::messages();
+        messages.push(ServerNotification::PanelClose {
+            view: gallery::VIEW,
+        });
+        in_window(messages, columns, rows)
+    }
+
+    fn in_window(mut messages: Vec<ServerNotification>, columns: u16, rows: u16) -> Painted {
+        let size = (columns.into(), rows.into());
+        messages.push(ServerNotification::LayoutUpdate(Layout {
+            windows: vec![window(1, gallery::VIEW, (0, 0), size)],
+            focused: gallery::VIEW,
+        }));
+        Painted::showing(messages, (columns, rows + 1))
+    }
+
+    /// A window that wraps `lines`, beside a one-cell gutter, with the caret at
+    /// the line and column `caret`.
+    fn wrapped(lines: &[&str], caret: (u64, u64), columns: u16, rows: u16) -> Painted {
+        let view = gallery::VIEW;
+        let hints = vec![ViewHint::Wrap, ViewHint::NoLineNumbers];
+        let messages = vec![info(view, hints), snapshot(view, lines), caret_at(caret)];
+        in_window(messages, columns, rows)
+    }
+
+    fn info(view: ViewId, hints: Vec<ViewHint>) -> ServerNotification {
+        ServerNotification::ViewInfo(iota_protocol::ViewInfo {
+            view,
+            path: None,
+            name: None,
+            hints,
+        })
+    }
+
+    fn caret_at(caret: (u64, u64)) -> ServerNotification {
+        gallery_delta(vec![], Some(caret))
+    }
+
+    /// The rows of `line` in `width` cells, as the shared module breaks it, each
+    /// filled up with blanks.
+    fn broken(line: &str, width: u16) -> Vec<String> {
+        let starts = iota_client::wrap::break_rows(&width::cells(line, 8), width);
+        let ends = starts.iter().skip(1).copied().chain([line.len()]);
+        let cells = usize::from(width);
+        starts
+            .iter()
+            .zip(ends)
+            .map(|(&start, end)| {
+                let row: String = line[start..end].chars().take(cells).collect();
+                format!("{row:<cells$}")
+            })
+            .collect()
+    }
+
+    impl Painted {
+        /// The text of screen rows `rows`, beside a one-cell gutter.
+        fn texts(&self, rows: std::ops::Range<u16>) -> Vec<String> {
+            let width = self.terminal.backend().buffer().area.width - 1;
+            rows.map(|y| self.cells(1, y, width)).collect()
+        }
+
+        fn caret(&mut self) -> (u16, u16) {
+            let at = self.terminal.get_cursor_position().unwrap();
+            (at.x, at.y)
+        }
+    }
+
+    #[test]
+    fn a_wrapped_line_takes_the_rows_it_breaks_into() {
+        let gallery = wrapped_gallery(20, 5);
+        let line = gallery.client.view(gallery::VIEW).unwrap().line_text(2);
+        let rows = broken(&line, 19);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(gallery.texts(0..1), broken("The display gallery", 19));
+        assert_eq!(gallery.texts(1..2), broken("", 19));
+        assert_eq!(gallery.texts(2..5), rows[..3]);
+
+        // Lines and rows past the window's height are not painted over the
+        // status row.
+        assert_eq!(gallery.texts(5..6), [" ".repeat(19)]);
+    }
+
+    #[test]
+    fn a_caret_behind_the_blank_a_wrapped_row_breaks_at_is_in_the_last_cell() {
+        // Ten cells of text: the first blank hangs from the full row.
+        let line = "abcdefghij klm";
+        for (column, cell) in [
+            (9, (10, 0)),
+            (10, (10, 0)),
+            (11, (1, 1)),
+            (13, (3, 1)),
+            (14, (4, 1)),
+        ] {
+            let mut painted = wrapped(&[line], (0, column), 11, 3);
+            assert_eq!(painted.caret(), cell, "column {column}");
+        }
+        for (line, column) in [("abcdefghij", 10), ("abcdefghij  ", 12)] {
+            let mut painted = wrapped(&[line, "below"], (0, column), 11, 3);
+            assert_eq!(painted.caret(), (10, 0), "{line:?}");
+            assert_eq!(painted.cells(1, 1, 5), "below", "{line:?}");
+        }
+    }
+
+    #[test]
+    fn a_click_on_a_wrapped_row_reaches_its_character() {
+        let mut painted = wrapped(&["hello brave new world", "next"], (0, 0), 11, 5);
+        assert_eq!(painted.cells(1, 1, 10), "brave new ");
+        assert_eq!(painted.click(1, 0), [text_click(0, 0)]);
+        assert_eq!(painted.click(3, 1), [text_click(0, 8)]);
+        assert_eq!(painted.click(2, 2), [text_click(0, 17)]);
+        // Right of the first row is the blank it ends in, right of the last one
+        // the end of the line, and the gutter the start of the row beside it.
+        assert_eq!(painted.click(9, 0), [text_click(0, 5)]);
+        assert_eq!(painted.click(9, 2), [text_click(0, 21)]);
+        assert_eq!(painted.click(0, 1), [text_click(0, 6)]);
+        assert_eq!(painted.click(2, 3), [text_click(1, 1)]);
+        assert_eq!(painted.click(2, 4), [text_click(2, 0)]);
+    }
+
+    #[test]
+    fn a_fill_covers_every_row_of_a_wrapped_line_and_its_sign_only_the_first() {
+        let mut painted = wrapped_gallery(20, 9);
+        // The added line, on top.
+        let caret = Some((10, 0));
+        painted.apply(vec![ServerNotification::ViewDelta(ViewDelta {
+            place: Place {
+                top_line: 9,
+                placement: 1,
+                following: false,
+                report: 1,
+            },
+            ..delta_of(gallery_delta(vec![], caret))
+        })]);
+        painted.repaint();
+        let none = ratatui::style::Color::Reset;
+        let (added, changed) = (color(0x2c3b2e), color(0x3b3727));
+        let line = painted.client.view(gallery::VIEW).unwrap().line_text(9);
+        let rows = broken(&line, 19);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(painted.texts(0..3), rows);
+        let word = painted.cells(1, 1, 19).find("new").unwrap() as u16 + 1;
+        let buffer = painted.terminal.backend().buffer();
+        for (y, fill) in [(0, added), (1, added), (2, added), (3, changed)] {
+            for x in 1..20 {
+                let bg = if y == 1 && (word..word + 3).contains(&x) {
+                    color(0x47694b)
+                } else {
+                    fill
+                };
+                assert_eq!(buffer[(x, y)].bg, bg, "cell {x},{y}");
+            }
+        }
+        // The sign has a background of its own.
+        assert_eq!(painted.cells(0, 0, 1), "+");
+        for y in 1..4 {
+            let cell = &buffer[(0, y)];
+            assert_eq!((cell.symbol(), cell.bg), (" ", none), "row {y}");
+        }
+    }
+
+    #[test]
+    fn only_the_first_row_of_a_wrapped_line_has_its_number() {
+        let view = gallery::VIEW;
+        let messages = vec![
+            info(view, vec![ViewHint::Wrap]),
+            snapshot(view, &["hello brave new world", "next"]),
+        ];
+        let mut painted = in_window(messages, 14, 5);
+        let screen = |painted: &Painted| -> Vec<String> {
+            (0..5).map(|y| painted.cells(0, y, 14)).collect()
+        };
+        assert_eq!(
+            screen(&painted),
+            [
+                "  1 hello     ",
+                "    brave new ",
+                "    world     ",
+                "  2 next      ",
+                "~             ",
+            ]
+        );
+        // With its first row scrolled off, the line has none.
+        painted.mouse(MouseEventKind::ScrollDown, KeyModifiers::NONE, 5, 1);
+        painted.repaint();
+        assert_eq!(screen(&painted)[..2], ["  2 next      ", "~             "]);
+        painted.mouse(MouseEventKind::ScrollUp, KeyModifiers::NONE, 5, 1);
+        painted.repaint();
+        assert_eq!(screen(&painted)[0], "  1 hello     ");
+        let at = |client: &Client| client.top_row(view);
+        let turn = |g: &Geometry| painted.client.wheel(view, 1, g);
+        lay_out(&painted.client, &painted.display, view, turn);
+        assert_eq!((at(&painted.client).line, at(&painted.client).row), (0, 1));
+        painted.repaint();
+        assert_eq!(screen(&painted)[0], "    brave new ");
+    }
+
+    #[test]
+    fn a_panel_opens_under_the_wrapped_row_of_its_word() {
+        // "word" is on the second of the line's rows.
+        let mut painted = in_window(gallery::messages(), 60, 9);
+        let mut anchored = |col, columns: u16| {
+            let mut messages = vec![window_of(columns, 9)];
+            if let Some(ServerNotification::PanelUpdate(panel)) = gallery::messages().pop() {
+                let anchor = PanelAnchor::Text { line: 2, col };
+                messages.push(ServerNotification::PanelUpdate(Panel { anchor, ..panel }));
+            }
+            painted.apply(messages);
+            painted.repaint();
+            painted.display.panel(gallery::VIEW).unwrap().rect
+        };
+        assert_eq!(anchored(25, 60), Rect::new(17, 3, 43, 4));
+        // "A panel opens below / this word and / covers the text / under it."
+        assert_eq!(anchored(25, 20), Rect::new(0, 4, 20, 4));
+        assert_eq!(anchored(34, 20), Rect::new(0, 5, 20, 4));
+        assert_eq!(painted.cells(1, 4, 19).trim_end(), "covers the text");
+    }
+
+    fn window_of(columns: u16, rows: u16) -> ServerNotification {
+        let size = (columns.into(), rows.into());
+        ServerNotification::LayoutUpdate(Layout {
+            windows: vec![window(1, gallery::VIEW, (0, 0), size)],
+            focused: gallery::VIEW,
+        })
+    }
+
+    fn delta_of(message: ServerNotification) -> ViewDelta {
+        match message {
+            ServerNotification::ViewDelta(delta) => delta,
+            other => panic!("no delta: {other:?}"),
+        }
+    }
+
+    /// Whatever the size, a wrapped window is painted and takes a click.
+    #[test]
+    fn no_wrapped_window_is_too_small() {
+        let lines = ["日本 a\tb\u{1b}", "", "   ", "e\u{301}\u{200b}x"];
+        for columns in 1..=9u16 {
+            for rows in 1..=5u16 {
+                for hints in [vec![], vec![ViewHint::NoLineNumbers]] {
+                    let hints = [hints, vec![ViewHint::Wrap]].concat();
+                    let (view, at) = (gallery::VIEW, format!("{columns} by {rows}, {hints:?}"));
+                    let mut messages = vec![info(view, hints), snapshot(view, &lines)];
+                    messages.push(panel_update(view, 1, 1, vec![panel_row(&["save"])]));
+                    let mut painted = in_window(messages, columns, rows);
+                    for (line, text) in (0..).zip(lines) {
+                        for column in 0..=text.chars().count() as u64 {
+                            let mut delta = delta_of(caret_at((line, column)));
+                            let place = painted.client.view(view).unwrap().place;
+                            delta.place = Place {
+                                following: true,
+                                ..place
+                            };
+                            painted.apply(vec![ServerNotification::ViewDelta(delta)]);
+                            painted.repaint();
+                            let shown = caret_row(&painted.client, &painted.display);
+                            assert!(shown.is_some(), "{at}: {line},{column}");
+                        }
+                    }
+                    for y in 0..rows {
+                        for x in 0..columns {
+                            painted.click(x, y);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The row of the focused window its caret is on.
+    fn caret_row(client: &Client, display: &Display) -> Option<usize> {
+        let (view, state) = client.primary_view()?;
+        let layout = client.layout()?;
+        let size = mouse::text_size(layout, view);
+        let rows = render::shown_rows(client, view, state, size, display);
+        let (line, row) = lay_out(client, display, view, |g| g.caret)??;
+        rows.iter()
+            .position(|shown| (shown.line, shown.row) == (line, row))
+    }
+
+    /// A window whose every report is answered with an edit from elsewhere,
+    /// which takes the line it was laid out for out of its place.
+    #[test]
+    fn a_wrapped_window_is_painted_although_the_server_keeps_moving_it() {
+        let view = gallery::VIEW;
+        let long = "word ".repeat(9);
+        let lines = vec![long.as_str(); 40];
+        let mut painted = wrapped(&lines, (0, 0), 11, 6);
+        let server = &painted.server;
+        let (client, display) = (&mut painted.client, &painted.display);
+        let reports = std::thread::scope(|scope| {
+            let elsewhere = scope.spawn(move || {
+                let mut reports = 0;
+                while let FromClient::Notification(sent) = server.recv().unwrap() {
+                    let ClientNotification::ViewportMoved { serial, .. } = sent else {
+                        break;
+                    };
+                    reports += 1;
+                    let ServerNotification::ViewSnapshot(mut moved) = snapshot(view, &lines) else {
+                        panic!("no snapshot");
+                    };
+                    moved.version = 1 + serial;
+                    moved.place = Place {
+                        top_line: serial % 7,
+                        placement: serial,
+                        following: true,
+                        report: serial,
+                    };
+                    moved.cursors = delta_of(caret_at((20 + serial % 9, 3))).cursors;
+                    let moved = ServerNotification::ViewSnapshot(moved);
+                    server.send(FromServer::Notification(moved)).unwrap();
+                }
+                reports
+            });
+            let mut delta = delta_of(caret_at((30, 3)));
+            delta.place.following = true;
+            delta.place.report = client.view(view).unwrap().place.report;
+            client
+                .apply_message(FromServer::Notification(ServerNotification::ViewDelta(
+                    delta,
+                )))
+                .unwrap();
+            settle_windows(client, display).unwrap();
+            client.goodbye().unwrap();
+            elsewhere.join().unwrap()
+        });
+        assert_eq!(reports, SETTLE_ROUNDS + 1);
+        // Its caret is in sight nevertheless, and the last answer is settled
+        // like any message.
+        assert!(caret_row(client, display).is_some());
+        let before = client.revision();
+        client.drain().unwrap();
+        assert_ne!(client.revision(), before);
+    }
+
+    /// This client and a server, in one process.
+    struct Live {
+        client: Client,
+        display: Display,
+        terminal: Terminal<TestBackend>,
+        server: std::thread::JoinHandle<()>,
+    }
+
+    impl Live {
+        /// A window of `columns` by `rows` on `text`, a Lua expression, with
+        /// `config` run first.
+        fn new(config: &str, text: &str, (columns, rows): (u16, u16)) -> Self {
+            let (client_t, server_t) = in_process();
+            let config = format!(
+                r#"{config}
+                   iota.command.define("fill", function(ctx)
+                     ctx.view:buffer():insert(0, {text})
+                     ctx.view:set_selections({{ {{ anchor = 0, head = 0 }} }})
+                   end)
+                   iota.command.define("wrap", function(ctx)
+                     iota.settings.set("display.wrap", true)
+                   end)
+                   iota.command.define("tell-viewport", function(ctx)
+                     local v = ctx.view:viewport()
+                     iota.message(("%d %d"):format(v.top_line, v.height))
+                   end)"#
+            );
+            let server = std::thread::spawn(move || {
+                let server = iota_server::Server::new().unwrap();
+                server.load_config(&config).unwrap();
+                server.run(server_t).unwrap();
+            });
+            let mut live = Live {
+                client: Client::connect(client_t, "test").unwrap(),
+                display: Display::new(8),
+                terminal: Terminal::new(TestBackend::new(columns, rows + 1)).unwrap(),
+                server,
+            };
+            live.resize(columns, rows);
+            live.run("fill");
+            live
+        }
+
+        /// What the event loop does before it waits for the next event.
+        fn paint(&mut self) {
+            self.client.drain().unwrap();
+            settle_windows(&mut self.client, &self.display).unwrap();
+            paint(
+                &mut self.terminal,
+                &self.client,
+                &mut self.display,
+                &mut None,
+            )
+            .unwrap();
+        }
+
+        fn resize(&mut self, columns: u16, rows: u16) {
+            self.terminal.backend_mut().resize(columns, rows + 1);
+            assert!(report_resize(&mut self.client, columns, rows + 1));
+            self.paint();
+        }
+
+        fn press(&mut self, code: KeyCode) {
+            let key = KeyEvent::new(code, Modifiers::NONE);
+            self.client.send_key(key).unwrap();
+            catch_up(&mut self.client).unwrap();
+            self.paint();
+        }
+
+        fn run(&mut self, command: &str) {
+            self.client.execute_command(command, vec![]).unwrap();
+            catch_up(&mut self.client).unwrap();
+            self.paint();
+        }
+
+        fn wheel(&mut self, kind: MouseEventKind) {
+            let event = MouseEvent {
+                kind,
+                column: 5,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            };
+            forward_mouse(&mut self.client, &self.display, event).unwrap();
+            self.paint();
+        }
+
+        /// What each row of the window shows.
+        fn rows(&self) -> Vec<RowRef> {
+            let (view, state) = self.client.primary_view().unwrap();
+            let size = mouse::text_size(self.client.layout().unwrap(), view);
+            render::shown_rows(&self.client, view, state, size, &self.display)
+        }
+
+        /// The caret's row in the window, which has to be painted there.
+        fn caret(&mut self) -> usize {
+            let row = caret_row(&self.client, &self.display);
+            let row = row.unwrap_or_else(|| panic!("no caret in {:?}", self.rows()));
+            let at = self.terminal.get_cursor_position().unwrap();
+            assert_eq!(usize::from(at.y), row);
+            row
+        }
+
+        /// The first line and the line count `view:viewport()` answers.
+        fn viewport(&mut self) -> (u64, u64) {
+            self.run("tell-viewport");
+            let (top, height) = self.client.message().split_once(' ').unwrap();
+            (top.parse().unwrap(), height.parse().unwrap())
+        }
+
+        /// The first line in sight, and how many are.
+        fn lines_in_sight(&self) -> (u64, u64) {
+            let state = self.client.primary_view().unwrap().1;
+            let rows = self.rows();
+            let held = |row: &&RowRef| state.lines.contains_key(&row.line);
+            let (first, last) = (rows[0].line, rows.iter().rfind(held).unwrap().line);
+            (first, last - first + 1)
+        }
+
+        fn end(self) {
+            self.client.goodbye().unwrap();
+            self.server.join().unwrap();
+        }
+    }
+
+    const PARAGRAPHS: &str = r#"(("word "):rep(30) .. "\n"):rep(60)"#;
+    const WRAP: &str = r#"iota.settings.set("display.wrap", true)"#;
+
+    #[test]
+    fn shrinking_from_40_rows_to_10_keeps_the_caret_on_screen() {
+        // Two rows of a paragraph and more in 80 columns.
+        let mut live = Live::new(WRAP, PARAGRAPHS, (80, 40));
+        for _ in 0..15 {
+            live.press(KeyCode::Down);
+        }
+        assert!(live.caret() > 10);
+        live.resize(80, 10);
+        assert_eq!(live.rows().len(), 10);
+        live.caret();
+        live.resize(24, 10);
+        live.caret();
+        assert_eq!(live.viewport(), live.lines_in_sight());
+        live.end();
+    }
+
+    #[test]
+    fn turning_wrap_on_keeps_the_caret_on_screen() {
+        let mut live = Live::new("", PARAGRAPHS, (40, 10));
+        for _ in 0..8 {
+            live.press(KeyCode::Down);
+        }
+        live.press(KeyCode::End);
+        let (view, _) = live.client.primary_view().unwrap();
+        assert_eq!(live.caret(), 8);
+        assert_ne!(live.display.left_col(view), 0);
+        live.run("wrap");
+        assert!(live.rows().iter().any(|row| row.row > 0));
+        live.caret();
+        assert_eq!(live.display.left_col(view), 0);
+        assert_eq!(live.viewport(), live.lines_in_sight());
+        live.end();
+    }
+
+    #[test]
+    fn the_end_of_a_wrapped_line_of_a_megabyte_is_shown() {
+        let text = r#"("abcdefgh "):rep(116508) .. "END""#;
+        let mut live = Live::new(WRAP, text, (80, 10));
+        assert_eq!(live.rows()[0], RowRef { line: 0, row: 0 });
+        live.press(KeyCode::End);
+        let row = live.caret() as u16;
+        let shown: String = (0..80)
+            .map(|x| {
+                live.terminal.backend().buffer()[(x, row)]
+                    .symbol()
+                    .to_owned()
+            })
+            .collect();
+        assert!(shown.trim_end().ends_with("END"), "{shown:?}");
+        live.end();
+    }
+
+    /// The numbers take a cell more from line 1000 on, and the text here a row
+    /// more beside them.
+    #[test]
+    fn a_wrapped_window_settles_where_its_gutter_changes_width() {
+        let text = r#"(("a"):rep(36) .. "\n"):rep(1020)"#;
+        let mut live = Live::new(WRAP, text, (22, 10));
+        for _ in 0..300 {
+            live.press(KeyCode::PageDown);
+            if live.rows()[0].line > 980 {
+                break;
+            }
+        }
+        let mut widths = std::collections::HashSet::new();
+        for code in [KeyCode::Down, KeyCode::Up, KeyCode::Down] {
+            for _ in 0..40 {
+                live.press(code);
+                live.caret();
+                let (view, state) = live.client.primary_view().unwrap();
+                let rows = live.rows();
+                let gutter = gutter_cells(state, rows[0].line, 10, 22);
+                widths.insert(gutter);
+                // A line is in as many rows as it needs beside that gutter.
+                let whole = rows.iter().filter(|at| at.line == rows[4].line);
+                assert_eq!(whole.count(), if gutter == 4 { 2 } else { 3 });
+                // At rest: settling again sends nothing and moves nothing.
+                assert!(!settle(&live.client, &live.display, view).unwrap());
+                assert_eq!(live.rows(), rows);
+            }
+        }
+        assert_eq!(widths, [4, 5].into());
+        live.end();
+    }
+
+    #[test]
+    fn a_wrapped_window_scrolled_to_its_end_tells_how_many_lines_it_shows() {
+        let mut live = Live::new(WRAP, PARAGRAPHS, (40, 10));
+        for _ in 0..130 {
+            live.wheel(MouseEventKind::ScrollDown);
+        }
+        let shown = live.lines_in_sight();
+        assert_eq!(shown.0 + shown.1, 61, "the end of the text");
+        assert_eq!(live.viewport(), shown);
+        // The caret comes back into sight, and the count with it.
+        live.press(KeyCode::Down);
+        live.caret();
+        assert!(live.lines_in_sight().1 > shown.1);
+        assert_eq!(live.viewport(), live.lines_in_sight());
+        live.end();
+    }
+
+    #[test]
+    fn a_page_in_a_wrapped_window_is_as_many_lines_as_it_shows() {
+        let mut live = Live::new(WRAP, PARAGRAPHS, (40, 10));
+        let line = |live: &Live| {
+            let (_, state) = live.client.primary_view().unwrap();
+            state.primary_cursor().unwrap().line
+        };
+        let mut pages = std::collections::HashSet::new();
+        for size in [(40, 10), (24, 10), (80, 10), (80, 4)] {
+            live.resize(size.0, size.1);
+            for _ in 0..3 {
+                let (before, shown) = (line(&live), live.lines_in_sight());
+                assert_eq!(live.viewport(), shown, "{size:?}");
+                live.press(KeyCode::PageDown);
+                assert_eq!(line(&live) - before, shown.1, "{size:?}");
+                live.caret();
+                pages.insert(shown.1);
+            }
+        }
+        // A paragraph has two rows of these to nine.
+        assert!(pages.len() > 2, "{pages:?}");
+        live.end();
     }
 
     #[test]

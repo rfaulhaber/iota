@@ -49,7 +49,8 @@ pub fn break_rows(clusters: &[Cell], width: u16) -> Vec<usize> {
             }
         }
         used += cells;
-        if cluster.space {
+        // Breaking after nothing but spaces of no width would leave an empty row.
+        if cluster.space && used > 0 {
             after_space = Some((index + 1, used));
         }
     }
@@ -137,6 +138,7 @@ mod tests {
         assert_eq!(break_rows(&[LETTER, LETTER, NOTHING, LETTER], 2), [0, 3]);
         assert_eq!(break_rows(&[LETTER, LETTER, SPACE, NOTHING], 2), [0]);
         assert_eq!(break_rows(&[NOTHING, WIDE], 1), [0]);
+        assert_eq!(break_rows(&[tab(0), WIDE], 1), [0]);
     }
 
     fn xorshift(state: &mut u64) -> u64 {

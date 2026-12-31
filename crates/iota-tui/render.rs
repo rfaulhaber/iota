@@ -4,9 +4,12 @@
 //! its own status row when the layout is a real split (G3-6). Pure over its
 //! inputs so a `TestBackend` can assert the result.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use iota_client::gutter::{fill_of, gutter_cells, has_line_numbers, sign_of, view_label};
+use iota_client::layout::{Geometry, RowRef, unwrapped, wraps};
 use iota_client::panel::{PanelSpot, place_panel};
 use iota_client::{Client, ViewState};
 use iota_protocol::{
@@ -14,26 +17,42 @@ use iota_protocol::{
     Window,
 };
 use ratatui::Frame;
-use ratatui::layout::{Position, Rect};
+use ratatui::layout::{Position, Rect, Size};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph};
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
-use crate::width;
+use crate::width::{self, Row, RowStart};
 
 /// Client-local display state (docs/documentation_and_polish.org DP-15,
 /// DP-16): the tab width the flag set, the horizontal scroll of every view
-/// this client paints, and where its panel was painted. All are client
-/// geometry the server never learns — the wire's columns are char scalars,
-/// and a terminal's tab stops and width are the painter's business (TU-7);
-/// mirrors of one view scroll independently. `draw` settles them as it paints
-/// each frame and the mouse mapping reads the same values for that frame.
+/// this client paints, where its panel was painted, and where the rows of its
+/// wrapped lines start (docs/display.org DV-8). All are client geometry the
+/// server never learns — the wire's columns are char scalars, and a terminal's
+/// tab stops and width are the painter's business (TU-7); mirrors of one view
+/// scroll independently. `draw` settles them as it paints each frame and the
+/// mouse mapping reads the same values for that frame.
 #[derive(Debug, Clone)]
 pub struct Display {
     tab_width: u16,
     left_cols: HashMap<ViewId, u16>,
     panels: HashMap<ViewId, PaintedPanel>,
+    /// By view, width of the text and line. In a cell because laying a window
+    /// out only reads, and that is when lines are broken.
+    broken: RefCell<HashMap<(ViewId, u16, u64), BrokenLine>>,
+}
+
+/// A line that was broken into rows, a count worth keeping: a window is laid
+/// out several times for every frame.
+#[derive(Debug, Clone)]
+struct BrokenLine {
+    /// What the line held then. An edit changes it, and so does whatever
+    /// brings another line to this number.
+    spans: Vec<StyledSpan>,
+    starts: Rc<[RowStart]>,
+    /// Whether anything asked for it since the last frame.
+    used: bool,
 }
 
 /// A panel as the last frame painted it.
@@ -51,6 +70,7 @@ impl Display {
             tab_width,
             left_cols: HashMap::new(),
             panels: HashMap::new(),
+            broken: RefCell::default(),
         }
     }
 
@@ -85,10 +105,48 @@ impl Display {
         settled
     }
 
+    /// Where the rows of `spans`, line `line` of `view`, start when they are
+    /// `width` cells wide.
+    fn row_starts(
+        &self,
+        view: ViewId,
+        width: u16,
+        line: u64,
+        spans: &[StyledSpan],
+    ) -> Rc<[RowStart]> {
+        let key = (view, width, line);
+        let mut broken = self.broken.borrow_mut();
+        if let Some(known) = broken.get_mut(&key).filter(|known| known.spans == spans) {
+            known.used = true;
+            return Rc::clone(&known.starts);
+        }
+        let text: String = spans.iter().map(|span| span.text.as_str()).collect();
+        let starts: Rc<[RowStart]> = width::row_starts(&text, width, self.tab_width).into();
+        let line = BrokenLine {
+            spans: spans.to_vec(),
+            starts: Rc::clone(&starts),
+            used: true,
+        };
+        broken.insert(key, line);
+        starts
+    }
+
     /// Drop the scroll of every view not in `live` — views this frame did
-    /// not paint — so a closed view's entry does not outlive it.
+    /// not paint — so a closed view's entry does not outlive it, and the rows
+    /// of every line that nothing asked for since the last frame.
     fn retain(&mut self, live: &[ViewId]) {
         self.left_cols.retain(|view, _| live.contains(view));
+        self.broken
+            .get_mut()
+            .retain(|_, line| std::mem::take(&mut line.used));
+    }
+
+    /// A display that scrolled `view` to `left_col`.
+    #[cfg(test)]
+    pub(crate) fn scrolled(tab_width: u16, view: ViewId, left_col: u16) -> Self {
+        let mut display = Display::new(tab_width);
+        display.left_cols.insert(view, left_col);
+        display
     }
 }
 
@@ -101,6 +159,173 @@ fn settle(current: u16, column: u16, width: u16) -> u16 {
     } else {
         column.saturating_sub(width / 2)
     }
+}
+
+/// Call `act` with what a window of `size` showing `view` looks like laid out,
+/// with the gutter it has when line `first_line` is on top.
+pub(crate) fn lay_out<R>(
+    view_id: ViewId,
+    view: &ViewState,
+    first_line: u64,
+    size: Size,
+    display: &Display,
+    act: impl FnOnce(&Geometry) -> R,
+) -> R {
+    let rows = u32::from(size.height);
+    if !wraps(view) {
+        return unwrapped(view, rows, act);
+    }
+    let width = size.width - gutter_in(view, first_line, size);
+    let starts = |line| {
+        let spans = view.lines.get(&line)?;
+        Some(display.row_starts(view_id, width, line, spans))
+    };
+    let caret = view.primary_cursor().map(|caret| {
+        let row = starts(caret.line).map_or(0, |starts| width::row_of(&starts, caret.column));
+        (caret.line, row as u32)
+    });
+    act(&Geometry {
+        rows,
+        row_count: &|line| starts(line).map(|starts| starts.len() as u32),
+        caret,
+        reports: true,
+    })
+}
+
+/// What each row of `view_id`'s window shows in a text area of `size`. Past the
+/// end of the text the lines are counted on, one to a row.
+pub(crate) fn shown_rows(
+    client: &Client,
+    view_id: ViewId,
+    view: &ViewState,
+    size: Size,
+    display: &Display,
+) -> Vec<RowRef> {
+    let first = client.top_row(view_id).line;
+    let layout = client.layout_of(view_id).filter(|_| wraps(view));
+    let mut rows = layout.map_or_else(Vec::new, |layout| {
+        lay_out(view_id, view, first, size, display, |g| layout.visible(g))
+    });
+    let next = rows.last().map_or(first, |last| last.line + 1);
+    let past_end = (next..).map(|line| RowRef { line, row: 0 });
+    rows.extend(past_end.take(usize::from(size.height) - rows.len()));
+    rows
+}
+
+/// The part of `rect` that shows text: all of it, less the status row on its
+/// last if it `has_status`.
+pub(crate) fn text_area_of(rect: Rect, has_status: bool) -> Rect {
+    Rect {
+        height: rect.height.saturating_sub(u16::from(has_status)),
+        ..rect
+    }
+}
+
+/// One window's text as it is laid out. The text, the caret, a panel's anchor
+/// and the mouse all go by it, so that they cannot disagree.
+pub(crate) struct TextWindow<'a> {
+    view_id: ViewId,
+    view: &'a ViewState,
+    area: Rect,
+    /// The cells of `area` the gutter takes (`iota_client::gutter`).
+    gutter: u16,
+    /// What each row of `area` shows, from [`shown_rows`].
+    rows: &'a [RowRef],
+}
+
+impl<'a> TextWindow<'a> {
+    pub fn new(view_id: ViewId, view: &'a ViewState, rows: &'a [RowRef], area: Rect) -> Self {
+        let rows = &rows[..rows.len().min(usize::from(area.height))];
+        let first_line = rows.first().map_or(0, |first| first.line);
+        TextWindow {
+            view_id,
+            view,
+            area,
+            gutter: gutter_in(view, first_line, area.as_size()),
+            rows,
+        }
+    }
+
+    fn text_width(&self) -> u16 {
+        self.area.width - self.gutter
+    }
+
+    /// The part of the area beside the gutter.
+    fn beside_gutter(&self) -> Rect {
+        Rect {
+            x: self.area.x + self.gutter,
+            width: self.text_width(),
+            ..self.area
+        }
+    }
+
+    /// Where the rows of `line` start; `None` if they are not broken, and for a
+    /// line that is not there.
+    fn starts(&self, line: u64, display: &Display) -> Option<Rc<[RowStart]>> {
+        let spans = self.view.lines.get(&line).filter(|_| wraps(self.view))?;
+        Some(display.row_starts(self.view_id, self.text_width(), line, spans))
+    }
+
+    /// The char column `char_col` of `line` as a display column of its row, and
+    /// that row, counted from the window's first; `None` when it is out of sight.
+    fn cell_of(&self, line: u64, char_col: u64, display: &Display) -> Option<(u16, u16)> {
+        let starts = self.starts(line, display);
+        let row = starts.as_ref().map_or(0, |s| width::row_of(s, char_col));
+        let at = RowRef {
+            line,
+            row: row as u32,
+        };
+        let shown = self.rows.iter().position(|&shown| shown == at)?;
+        let text = self.view.line_text(line);
+        let row = row_in(&text, starts.as_deref(), at);
+        Some((row.cell_of(char_col, display.tab_width()), shown as u16))
+    }
+
+    /// [`cell_of`](Self::cell_of) as a cell of the area, with the text scrolled
+    /// to `left_col`. A column past the right edge is held at the last cell: a
+    /// blank that a row breaks at can lie there, and so does the end of a full
+    /// row.
+    fn cell_in_area(
+        &self,
+        line: u64,
+        char_col: u64,
+        left_col: u16,
+        display: &Display,
+    ) -> Option<(u16, u16)> {
+        let (column, row) = self.cell_of(line, char_col, display)?;
+        let last = self.text_width().saturating_sub(1);
+        Some((self.gutter + column.saturating_sub(left_col).min(last), row))
+    }
+
+    /// The line and char column a click on cell `(x, y)` of the area means. The
+    /// gutter is the start of the row beside it — vim's own convention for a
+    /// line's first — and a row past the end of the text the start of the line
+    /// that would be there.
+    pub fn position_at(&self, x: u16, y: u16, display: &Display) -> Option<(u64, u64)> {
+        if x >= self.area.width {
+            return None;
+        }
+        let at = *self.rows.get(usize::from(y))?;
+        let starts = self.starts(at.line, display);
+        let text = self.view.line_text(at.line);
+        let row = row_in(&text, starts.as_deref(), at);
+        let char_col = match x.checked_sub(self.gutter) {
+            Some(cell) => {
+                let cell = cell.saturating_add(display.left_col(self.view_id));
+                row.char_col_at(cell, display.tab_width())
+            }
+            None => row.start.char_col,
+        };
+        Some((at.line, char_col))
+    }
+}
+
+/// Row `at` of its line, whose text is `text` and whose rows begin at `starts`
+/// if it is broken into any.
+fn row_in<'t>(text: &'t str, starts: Option<&[RowStart]>, at: RowRef) -> Row<'t> {
+    starts.map_or(Row::whole(text), |starts| {
+        Row::nth(text, starts, at.row as usize)
+    })
 }
 
 /// Draw the client's current state. The status line shows `message` when set
@@ -127,12 +352,14 @@ pub fn draw(frame: &mut Frame, client: &Client, display: &mut Display) {
         }
         None => match client.primary_view() {
             Some((id, view)) => {
+                let size = text_area_of(area, true).as_size();
+                let rows = shown_rows(client, id, view, size, display);
                 draw_view(
                     frame,
                     area,
                     id,
                     view,
-                    client.top_line(id),
+                    &rows,
                     |id| client.style(id),
                     status,
                     client.panel(id),
@@ -181,12 +408,14 @@ fn draw_layout(
             continue;
         };
         let focused = window.view == layout.focused;
+        let size = text_area_of(rect, split).as_size();
+        let rows = shown_rows(client, window.view, view, size, display);
         let cursor = draw_window(
             frame,
             rect,
             window.view,
             view,
-            client.top_line(window.view),
+            &rows,
             |id| client.style(id),
             focused,
             split,
@@ -240,26 +469,19 @@ fn draw_window(
     rect: Rect,
     view_id: ViewId,
     view: &ViewState,
-    top_line: u64,
+    rows: &[RowRef],
     style_of: impl Fn(StyleId) -> ProtoStyle,
     focused: bool,
     split: bool,
     panel: Option<&Panel>,
     display: &mut Display,
 ) -> Option<Position> {
-    let text_height = if split {
-        rect.height.saturating_sub(1)
-    } else {
-        rect.height
-    };
-    let text_area = Rect::new(rect.x, rect.y, rect.width, text_height);
-
-    let caret = paint_text_area(
-        frame, text_area, view_id, view, top_line, &style_of, panel, display,
-    );
+    let text_area = text_area_of(rect, split);
+    let window = TextWindow::new(view_id, view, rows, text_area);
+    let caret = paint_text_area(frame, &window, &style_of, panel, display);
 
     if split {
-        let status_area = Rect::new(rect.x, rect.y + text_height, rect.width, 1);
+        let status_area = Rect::new(rect.x, text_area.bottom(), rect.width, 1);
         let mut status_style = Style::default();
         if focused {
             status_style = status_style.add_modifier(Modifier::REVERSED);
@@ -280,26 +502,25 @@ fn chrome(text: &str, tab_width: u16) -> Paragraph<'static> {
 }
 
 /// Render `view` into `area`: text in all rows but the last, `status` on the
-/// last, and the primary caret. `style_of` resolves a span's palette id.
+/// last, and the primary caret. `rows` is what each text row shows, `style_of`
+/// resolves a span's palette id.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_view(
     frame: &mut Frame,
     area: Rect,
     view_id: ViewId,
     view: &ViewState,
-    top_line: u64,
+    rows: &[RowRef],
     style_of: impl Fn(StyleId) -> ProtoStyle,
     status: &str,
     panel: Option<&Panel>,
     display: &mut Display,
 ) {
-    let text_height = area.height.saturating_sub(1);
-    let text_area = Rect::new(area.x, area.y, area.width, text_height);
-    let status_area = Rect::new(area.x, area.y + text_height, area.width, 1).intersection(area);
+    let text_area = text_area_of(area, true);
+    let status_area = Rect::new(area.x, text_area.bottom(), area.width, 1).intersection(area);
 
-    let caret = paint_text_area(
-        frame, text_area, view_id, view, top_line, &style_of, panel, display,
-    );
+    let window = TextWindow::new(view_id, view, rows, text_area);
+    let caret = paint_text_area(frame, &window, &style_of, panel, display);
     frame.render_widget(chrome(status, display.tab_width()), status_area);
 
     if let Some(position) = caret {
@@ -308,139 +529,139 @@ pub fn draw_view(
 }
 
 /// Paint one window's text area — the part `draw_view` and `draw_window`
-/// share, from line `top_line` on: settle the view's horizontal scroll on the
-/// primary caret (DP-16), then the text from that scroll, the panel over it,
-/// and return the caret's screen position. The scroll settles before anything
-/// paints so the text, the panel anchor and the caret all read the one value
-/// this frame.
-#[allow(clippy::too_many_arguments)]
+/// share: settle the view's horizontal scroll on the primary caret (DP-16),
+/// then the text from that scroll, the panel over it, and return the caret's
+/// screen position. The scroll settles before anything paints so the text, the
+/// panel anchor and the caret all read the one value this frame. A view that
+/// wraps has none, and forgets the one it had.
 fn paint_text_area(
     frame: &mut Frame,
-    text_area: Rect,
-    view_id: ViewId,
-    view: &ViewState,
-    top_line: u64,
+    window: &TextWindow,
     style_of: &impl Fn(StyleId) -> ProtoStyle,
     panel: Option<&Panel>,
     display: &mut Display,
 ) -> Option<Position> {
-    let tab_width = display.tab_width();
-    let text_width = text_area
-        .width
-        .saturating_sub(gutter_in(view, top_line, text_area));
-    let left_col = match caret_cell(view, top_line, text_area, tab_width) {
-        Some((column, _)) => display.ensure_visible(view_id, column, text_width),
-        None => display.left_col(view_id),
+    let left_col = if wraps(window.view) {
+        display.left_cols.remove(&window.view_id);
+        0
+    } else if let Some(caret) = window.view.primary_cursor()
+        && let Some((column, _)) = window.cell_of(caret.line, caret.column, display)
+    {
+        display.ensure_visible(window.view_id, column, window.text_width())
+    } else {
+        display.left_col(window.view_id)
     };
 
-    render_text(
-        frame, text_area, view, top_line, style_of, tab_width, left_col,
-    );
+    render_text(frame, window, style_of, left_col, display);
     if let Some(panel) = panel
-        && let Some(rect) = draw_panel(
-            frame, text_area, view, top_line, panel, style_of, tab_width, left_col,
-        )
+        && let Some(rect) = draw_panel(frame, window, panel, style_of, left_col, display)
     {
         let serial = panel.serial;
         display
             .panels
-            .insert(view_id, PaintedPanel { rect, serial });
+            .insert(window.view_id, PaintedPanel { rect, serial });
     }
-    cursor_position(view, top_line, text_area, tab_width, left_col)
+    cursor_position(window, left_col, display)
 }
 
-/// The gutter `text_area` paints (`iota_client::gutter`), shared with the
-/// caret, the panel anchor and the mouse so they can never disagree.
-pub(crate) fn gutter_in(view: &ViewState, top_line: u64, text_area: Rect) -> u16 {
-    gutter_cells(view, top_line, text_area.height, text_area.width)
+/// The gutter of a text area of `size` with line `first_line` on top. It leaves
+/// room for the numbers of as many lines as there are rows, however many rows
+/// they take, so that it does not depend on where they break.
+fn gutter_in(view: &ViewState, first_line: u64, size: Size) -> u16 {
+    gutter_cells(view, first_line, size.height, size.width)
 }
 
-/// Paint `view`'s buffer text into `text_area`, one row per screen line
-/// starting at `top_line`, behind a line-number gutter (G4-3). A row
-/// whose line is present in the cache gets its 1-based number, right-aligned
-/// and dimmed, and its sign in the gutter's last column; a row absent from the
-/// cache is past the buffer's end — the server's snapshot sends a `LineUpdate`
-/// for every existing line in the viewport, including empty ones, so within the
-/// rendered viewport an absent row can only mean past-EOF — and gets a dim
-/// `~` at the gutter's left edge instead, with no text after it. A view without
-/// line numbers has neither, only the signs' column. A window too
-/// narrow for the gutter plus one text cell drops the gutter entirely rather
-/// than squeezing text into nothing. Text paints from display column
-/// `left_col` to the window's right edge with tabs at stops of `tab_width`
-/// (`visible_spans`), a filled line's over its fill, which reaches that edge.
-/// Shared by the single-view fallback (`draw_view`) and per-window painting
-/// (`draw_window`, G3-6) so both stay pixel-identical over the same inputs.
+/// Paint the text of `window`, behind a line-number gutter (G4-3). The first
+/// row of a line that is present in the cache gets its 1-based number,
+/// right-aligned and dimmed, and its sign in the gutter's last column; beside
+/// the rows it goes on in, the gutter is blank. A line absent from the cache is
+/// past the buffer's end — the server's snapshot sends a `LineUpdate` for every
+/// existing line in the viewport, including empty ones, so within the rendered
+/// viewport an absent row can only mean past-EOF — and gets a dim `~` at the
+/// gutter's left edge instead, with no text after it. A view without line
+/// numbers has neither, only the signs' column. A window too narrow for the
+/// gutter plus one text cell drops the gutter entirely rather than squeezing
+/// text into nothing. Text paints from display column `left_col` to the
+/// window's right edge with tabs at stops of the display's width
+/// (`visible_spans`), a filled line's over its fill, which reaches that edge on
+/// every row. Shared by the single-view fallback (`draw_view`) and per-window
+/// painting (`draw_window`, G3-6) so both stay pixel-identical over the same
+/// inputs.
 fn render_text(
     frame: &mut Frame,
-    text_area: Rect,
-    view: &ViewState,
-    top_line: u64,
+    window: &TextWindow,
     style_of: impl Fn(StyleId) -> ProtoStyle,
-    tab_width: u16,
     left_col: u16,
+    display: &Display,
 ) {
-    let gutter = gutter_in(view, top_line, text_area);
-    let text_width = text_area.width.saturating_sub(gutter);
+    let (view, gutter) = (window.view, window.gutter);
+    let (tab_width, text_width) = (display.tab_width(), window.text_width());
 
-    let mut lines: Vec<Line> = Vec::with_capacity(text_area.height as usize);
-    let mut fills: Vec<Option<Color>> = Vec::with_capacity(text_area.height as usize);
-    for row in 0..u64::from(text_area.height) {
-        let index = top_line + row;
+    let mut lines: Vec<Line> = Vec::with_capacity(window.rows.len());
+    let mut fills: Vec<Option<Color>> = Vec::with_capacity(window.rows.len());
+    for of_line in window
+        .rows
+        .chunk_by(|above, below| above.line == below.line)
+    {
+        let index = of_line[0].line;
         let present = view.lines.get(&index);
         let hints = view.line_hints.get(&index).map_or(&[][..], Vec::as_slice);
-        fills.push(fill_color(hints, &style_of));
-        let mut spans: Vec<Span> = Vec::new();
-        if gutter > 0 {
-            if has_line_numbers(view) {
-                spans.push(gutter_span(index, present.is_some(), gutter - 1));
+        let fill = fill_color(hints, &style_of);
+        let text = view.line_text(index);
+        let starts = window.starts(index, display);
+        for &at in of_line {
+            fills.push(fill);
+            let mut spans: Vec<Span> = Vec::new();
+            if gutter > 0 && at.row > 0 {
+                spans.push(Span::styled(" ".repeat(usize::from(gutter)), GUTTER));
+            } else if gutter > 0 {
+                if has_line_numbers(view) {
+                    spans.push(gutter_span(index, present.is_some(), gutter - 1));
+                }
+                spans.push(match sign_of(hints) {
+                    Some(sign) => sign_span(sign, &style_of, tab_width),
+                    None => Span::styled(" ", GUTTER),
+                });
             }
-            spans.push(match sign_of(hints) {
-                Some(sign) => sign_span(sign, &style_of, tab_width),
-                None => Span::styled(" ", GUTTER),
-            });
+            if let Some(line_spans) = present {
+                let row = row_in(&text, starts.as_deref(), at);
+                spans.extend(
+                    visible_spans(line_spans, row, tab_width, left_col, text_width)
+                        .into_iter()
+                        .map(|(text, style)| Span::styled(text, to_ratatui(style_of(style)))),
+                );
+            }
+            lines.push(Line::from(spans));
         }
-        if let Some(line_spans) = present {
-            spans.extend(
-                visible_spans(line_spans, tab_width, left_col, text_width)
-                    .into_iter()
-                    .map(|(text, style)| Span::styled(text, to_ratatui(style_of(style)))),
-            );
-        }
-        lines.push(Line::from(spans));
     }
-    let beside_gutter = Rect {
-        x: text_area.x + gutter,
-        width: text_width,
-        ..text_area
-    };
-    paint_fills(frame, beside_gutter, &fills);
-    frame.render_widget(Paragraph::new(lines), text_area);
+    paint_fills(frame, window.beside_gutter(), &fills);
+    frame.render_widget(Paragraph::new(lines), window.area);
 }
 
-/// A line's spans as the painter must see them: cluster-aligned, every cluster
-/// as `width::painted` writes it — tabs expanded to the spaces that reach
-/// their next stop of `tab_width`, control characters spelled out — and only
-/// the `cells` display cells from `left_col` on. `Paragraph` would otherwise
-/// write a raw `\t` as one cell while the terminal jumps to its own stop and
-/// the next repositioned write lands on top of the shifted text — the garble
-/// the DP-15 live check recorded — and would pass an escape sequence in a file
-/// straight to the terminal. A cluster straddling the left cut — an expanded
-/// tab, a wide char — contributes blank cells for the part past it, the tail
-/// a terminal shows of a tab that began off-screen. Nothing starting past the
-/// right edge is built, so a long line costs a frame little more than what
-/// shows of it.
+/// The spans of `row` of a line as the painter must see them: cluster-aligned,
+/// every cluster as `width::painted` writes it — tabs expanded to the spaces
+/// that reach their next stop of `tab_width`, control characters spelled out —
+/// and only the `cells` display cells from the row's `left_col` on. `Paragraph`
+/// would otherwise write a raw `\t` as one cell while the terminal jumps to its
+/// own stop and the next repositioned write lands on top of the shifted text —
+/// the garble the DP-15 live check recorded — and would pass an escape sequence
+/// in a file straight to the terminal. A cluster straddling the left cut — an
+/// expanded tab, a wide char — contributes blank cells for the part past it,
+/// the tail a terminal shows of a tab that began off-screen. Nothing starting
+/// past the right edge is built, so a long line costs a frame little more than
+/// what shows of it, and a blank that a row breaks at is not painted there.
 fn visible_spans(
     line_spans: &[StyledSpan],
+    row: Row,
     tab_width: u16,
     left_col: u16,
     cells: u16,
 ) -> Vec<(String, StyleId)> {
-    let full: String = line_spans.iter().map(|span| span.text.as_str()).collect();
-    let cut = usize::from(left_col);
+    let mut col = row.start.display_col;
+    let cut = col + usize::from(left_col);
     let edge = cut + usize::from(cells);
     let mut out = Vec::new();
-    let mut col = 0usize;
-    for (text, style) in cluster_aligned(&full, line_spans) {
+    for (text, style) in cluster_aligned(row, line_spans) {
         if col >= edge {
             break;
         }
@@ -468,28 +689,31 @@ fn visible_spans(
     out
 }
 
-/// A line's spans with every edge on a grapheme-cluster boundary, over `full`,
-/// their concatenated text. A style run that ends inside a cluster — a search
-/// match on the base of a composed character, a highlight ending between an
-/// emoji and its skin tone — is extended to the cluster's end and the run
-/// after it shortened (or dropped): a cell holds one symbol in one style, and
-/// `Paragraph` segments each span on its own, so a split cluster would paint
-/// as two symbols where `width.rs` counts one (docs/text-units.org TU-7).
-/// Spans already on boundaries pass through unchanged.
+/// The spans of `row` of a line with every edge on a grapheme-cluster boundary.
+/// A style run that ends inside a cluster — a search match on the base of a
+/// composed character, a highlight ending between an emoji and its skin tone —
+/// is extended to the cluster's end and the run after it shortened (or
+/// dropped): a cell holds one symbol in one style, and `Paragraph` segments
+/// each span on its own, so a split cluster would paint as two symbols where
+/// `width.rs` counts one (docs/text-units.org TU-7). Spans already on
+/// boundaries pass through unchanged.
 fn cluster_aligned<'a>(
-    full: &'a str,
+    row: Row<'a>,
     line_spans: &'a [StyledSpan],
 ) -> impl Iterator<Item = (&'a str, StyleId)> {
     let mut taken = 0usize;
     let mut span_end = 0usize;
     line_spans.iter().filter_map(move |span| {
         span_end += span.text.len();
-        let end = boundary_from(full, span_end);
-        (end > taken).then(|| {
-            let run = &full[taken..end];
-            taken = end;
-            (run, span.style)
-        })
+        // Rows start and end between clusters, so the text of one tells where
+        // its own are.
+        let end = span_end.saturating_sub(row.start.byte).min(row.text.len());
+        if end <= taken {
+            return None;
+        }
+        let run = taken..boundary_from(row.text, end);
+        taken = run.end;
+        Some((&row.text[run], span.style))
     })
 }
 
@@ -541,40 +765,28 @@ fn sign_span(
 
 /// Paint `panel` over `text_area` (CP-1) and return the screen cells it
 /// covers. The client's half is placement only — map the logical anchor to a
-/// cell the way `cursor_position` does and let `place_panel` say where the rows
-/// go. Rows arrive pre-paged and pre-styled; a filled row takes its fill to the
-/// panel's edge, and trailing pad inherits any other row's last span style, so
-/// the panel reads as a solid block. A text anchor shifts by
-/// the window's horizontal scroll like the caret does; rows paint the way text
-/// does, so their widths are measured on what is painted.
-#[allow(clippy::too_many_arguments)]
+/// cell, on the row that shows it, the way `cursor_position` does and let
+/// `place_panel` say where the rows go. Rows arrive pre-paged and pre-styled; a
+/// filled row takes its fill to the panel's edge, and trailing pad inherits any
+/// other row's last span style, so the panel reads as a solid block. A text
+/// anchor shifts by the window's horizontal scroll like the caret does; rows
+/// paint the way text does, so their widths are measured on what is painted.
 fn draw_panel(
     frame: &mut Frame,
-    text_area: Rect,
-    view: &ViewState,
-    top_line: u64,
+    window: &TextWindow,
     panel: &Panel,
     style_of: &impl Fn(StyleId) -> ProtoStyle,
-    tab_width: u16,
     left_col: u16,
+    display: &Display,
 ) -> Option<Rect> {
+    let (text_area, tab_width) = (window.area, display.tab_width());
     if panel.rows.is_empty() || text_area.is_empty() {
         return None;
     }
     let spot = match panel.anchor {
         PanelAnchor::Text { line, col } => {
-            let row = line.checked_sub(top_line)?;
-            if row >= u64::from(text_area.height) {
-                return None;
-            }
-            let gutter = gutter_in(view, top_line, text_area);
-            let line_text = view.line_text(line);
-            let column = width::display_column(&line_text, col, tab_width).saturating_sub(left_col);
-            let max_col = text_area.width.saturating_sub(gutter).saturating_sub(1);
-            PanelSpot::Cell {
-                col: gutter + column.min(max_col),
-                row: row as u16,
-            }
+            let (col, row) = window.cell_in_area(line, col, left_col, display)?;
+            PanelSpot::Cell { col, row }
         }
         // The commandline site (CS-4): adjacent to the echo/status area,
         // which sits below the text.
@@ -584,7 +796,11 @@ fn draw_panel(
     let rows: Vec<Vec<(String, StyleId)>> = panel
         .rows
         .iter()
-        .map(|row| visible_spans(&row.spans, tab_width, 0, text_area.width))
+        .map(|row| {
+            let text: String = row.spans.iter().map(|span| span.text.as_str()).collect();
+            let whole = Row::whole(&text);
+            visible_spans(&row.spans, whole, tab_width, 0, text_area.width)
+        })
         .collect();
     let width = rows
         .iter()
@@ -663,46 +879,15 @@ fn paint_fills(frame: &mut Frame, area: Rect, fills: &[Option<Color>]) {
     }
 }
 
-/// The primary caret as (display column, text row), or `None` when its line
-/// is scrolled out of the vertical viewport. The column converts the wire's
-/// char-scalar cursor column to an actual display column (G4-2) over the
-/// caret line's cached text, tabs at stops of `tab_width`.
-fn caret_cell(
-    view: &ViewState,
-    top_line: u64,
-    text_area: Rect,
-    tab_width: u16,
-) -> Option<(u16, u16)> {
-    let cursor = view.primary_cursor()?;
-    let row = cursor.line.checked_sub(top_line)?;
-    if row >= u64::from(text_area.height) {
-        return None;
-    }
-    let line_text = view.line_text(cursor.line);
-    let column = width::display_column(&line_text, cursor.column, tab_width);
-    Some((column, row as u16))
-}
-
-/// The screen position of the primary caret within `text_area`, or `None`
-/// when it is scrolled out of the vertical viewport: `caret_cell`'s column
-/// less the horizontal scroll, offset by the gutter (contract 5) —
-/// `gutter_in` is the same rule `render_text` painted with, so the two can
-/// never disagree. Clamped to the text area's right edge so a caret the
-/// scroll has not settled for (a secondary view's, a test's) cannot land
-/// off-screen.
-fn cursor_position(
-    view: &ViewState,
-    top_line: u64,
-    text_area: Rect,
-    tab_width: u16,
-    left_col: u16,
-) -> Option<Position> {
-    let (column, row) = caret_cell(view, top_line, text_area, tab_width)?;
-    let gutter = gutter_in(view, top_line, text_area);
-    let max_col = text_area.width.saturating_sub(gutter).saturating_sub(1);
-    let x = text_area.x + gutter + column.saturating_sub(left_col).min(max_col);
-    let y = text_area.y + row;
-    Some(Position::new(x, y))
+/// The screen position of the primary caret of `window`, or `None` when it is
+/// scrolled out of the vertical viewport: the wire's char-scalar cursor column
+/// as an actual display column (G4-2) of its row, less the horizontal scroll and
+/// past the gutter `render_text` painted (contract 5), so the two can never
+/// disagree.
+fn cursor_position(window: &TextWindow, left_col: u16, display: &Display) -> Option<Position> {
+    let caret = window.view.primary_cursor()?;
+    let (x, y) = window.cell_in_area(caret.line, caret.column, left_col, display)?;
+    Some(Position::new(window.area.x + x, window.area.y + y))
 }
 
 fn to_ratatui(style: ProtoStyle) -> Style {
@@ -806,6 +991,24 @@ mod tests {
         }
     }
 
+    /// The rows of a window that starts at line `top` and does not wrap.
+    fn from_line(top: u64) -> Vec<RowRef> {
+        (top..top + 100)
+            .map(|line| RowRef { line, row: 0 })
+            .collect()
+    }
+
+    fn concat(spans: &[StyledSpan]) -> String {
+        spans.iter().map(|span| span.text.as_str()).collect()
+    }
+
+    /// Where the caret of `view` is in a text area at `area`, tabs being 8 wide.
+    fn caret_in(view: &ViewState, area: Rect) -> Option<Position> {
+        let rows = from_line(view.place.top_line);
+        let window = TextWindow::new(ViewId(1), view, &rows, area);
+        cursor_position(&window, 0, &Display::new(8))
+    }
+
     fn row_text(backend: &TestBackend, y: u16, width: u16) -> String {
         let buffer = backend.buffer();
         (0..width).map(|x| buffer[(x, y)].symbol()).collect()
@@ -822,7 +1025,7 @@ mod tests {
                     frame.area(),
                     ViewId(1),
                     &view,
-                    view.place.top_line,
+                    &from_line(view.place.top_line),
                     |_| ProtoStyle::default(),
                     "-- INSERT --",
                     None,
@@ -845,7 +1048,7 @@ mod tests {
         // 12x3 area → text_area height 2. Caret at (line 0, col 2), top_line 0.
         // Gutter width 4 (only line 0 present); display column of "ab" is 2.
         let text_area = Rect::new(0, 0, 12, 2);
-        let pos = cursor_position(&view("abc", 0, 2), 0, text_area, 8, 0).unwrap();
+        let pos = caret_in(&view("abc", 0, 2), text_area).unwrap();
         assert_eq!(pos, Position::new(6, 0));
     }
 
@@ -858,9 +1061,7 @@ mod tests {
             column: 0,
             primary: true,
         }];
-        assert!(
-            cursor_position(&view, view.place.top_line, Rect::new(0, 0, 12, 2), 8, 0).is_none()
-        );
+        assert!(caret_in(&view, Rect::new(0, 0, 12, 2)).is_none());
     }
 
     #[test]
@@ -868,8 +1069,7 @@ mod tests {
         // A line long enough that its display width outruns the area (12
         // wide, minus a 4-wide gutter leaves 8 text cells) clamps the caret
         // to the last cell rather than rendering off-screen.
-        let pos =
-            cursor_position(&view("abcdefghij", 0, 999), 0, Rect::new(0, 0, 12, 2), 8, 0).unwrap();
+        let pos = caret_in(&view("abcdefghij", 0, 999), Rect::new(0, 0, 12, 2)).unwrap();
         assert_eq!(pos, Position::new(11, 0));
     }
 
@@ -891,7 +1091,7 @@ mod tests {
                     frame.area(),
                     ViewId(1),
                     view,
-                    view.place.top_line,
+                    &from_line(view.place.top_line),
                     |_| ProtoStyle::default(),
                     "",
                     None,
@@ -969,7 +1169,7 @@ mod tests {
                     frame.area(),
                     ViewId(1),
                     &view,
-                    view.place.top_line,
+                    &from_line(view.place.top_line),
                     |id| ProtoStyle {
                         bold: id == StyleId(1),
                         ..ProtoStyle::default()
@@ -1109,7 +1309,7 @@ mod tests {
                     frame.area(),
                     ViewId(1),
                     &view,
-                    view.place.top_line,
+                    &from_line(view.place.top_line),
                     |_| ProtoStyle::default(),
                     "",
                     Some(&panel),
@@ -1233,7 +1433,7 @@ mod tests {
                     frame.area(),
                     ViewId(1),
                     &view("x", 0, 0),
-                    0,
+                    &from_line(0),
                     |_| ProtoStyle::default(),
                     "a\x1b[2Jb",
                     None,
@@ -1255,7 +1455,7 @@ mod tests {
                     frame.area(),
                     ViewId(1),
                     &view("text", 0, 0),
-                    0,
+                    &from_line(0),
                     |_| ProtoStyle::default(),
                     "closed one\n  7 two",
                     None,
@@ -1293,20 +1493,20 @@ mod tests {
             })
             .collect();
         assert_eq!(
-            visible_spans(&line, 8, 4, 8),
+            visible_spans(&line, Row::whole(&concat(&line)), 8, 4, 8),
             vec![
                 ("efghij".to_owned(), StyleId(0)),
                 ("ab".to_owned(), StyleId(1)),
             ]
         );
-        assert!(visible_spans(&line, 8, 0, 0).is_empty());
+        assert!(visible_spans(&line, Row::whole(&concat(&line)), 8, 0, 0).is_empty());
         // A wide cluster straddling the edge is kept for `Paragraph` to cut.
         let wide = [StyledSpan {
             text: "a日本".to_owned(),
             style: StyleId(0),
         }];
         assert_eq!(
-            visible_spans(&wide, 8, 0, 2),
+            visible_spans(&wide, Row::whole(&concat(&wide)), 8, 0, 2),
             vec![("a日".to_owned(), StyleId(0))]
         );
     }
@@ -1322,6 +1522,92 @@ mod tests {
             let expected = ends.iter().copied().find(|&end| end >= at);
             assert_eq!(Some(boundary_from(text, at)), expected, "at byte {at}");
         }
+    }
+
+    #[test]
+    fn a_wrapped_row_is_the_part_of_its_line_between_two_breaks() {
+        let spans = |texts: &[&str]| -> Vec<StyledSpan> {
+            (0..)
+                .zip(texts)
+                .map(|(style, text)| StyledSpan {
+                    text: (*text).to_owned(),
+                    style: StyleId(style),
+                })
+                .collect()
+        };
+        let rows = |line: &[StyledSpan], width| -> Vec<Vec<(String, StyleId)>> {
+            let text = concat(line);
+            let starts = width::row_starts(&text, width, 8);
+            (0..starts.len())
+                .map(|row| visible_spans(line, Row::nth(&text, &starts, row), 8, 0, width))
+                .collect()
+        };
+        let painted = |text: &str, style| (text.to_owned(), StyleId(style));
+
+        // A span that crosses a break is painted on both rows, and one that
+        // ends at it on the first alone.
+        let line = spans(&["ab ", "cd", "ef gh"]);
+        assert_eq!(
+            rows(&line, 5),
+            [
+                vec![painted("ab ", 0)],
+                vec![painted("cd", 1), painted("ef ", 2)],
+                vec![painted("gh", 2)],
+            ]
+        );
+        // The blank a row breaks at has no cell in a row that is full.
+        let line = spans(&["abc ", "d"]);
+        assert_eq!(
+            rows(&line, 3),
+            [vec![painted("abc", 0)], vec![painted("d", 1)]]
+        );
+        // The tab's stop is counted from the start of the line: it is at column
+        // 8, five cells from the start of the second row.
+        let line = spans(&["ab cd\tx"]);
+        assert_eq!(
+            rows(&line, 4),
+            [
+                vec![painted("ab ", 0)],
+                vec![painted("cd   ", 0)],
+                vec![painted("x", 0)],
+            ]
+        );
+    }
+
+    #[test]
+    fn a_wrapped_line_is_broken_again_when_anything_about_it_changes() {
+        let spans = |text: &str, style| {
+            vec![StyledSpan {
+                text: text.to_owned(),
+                style: StyleId(style),
+            }]
+        };
+        let mut display = Display::new(8);
+        let rows = |display: &Display, width, spans: &[StyledSpan]| {
+            display.row_starts(ViewId(1), width, 0, spans)
+        };
+        let first = rows(&display, 4, &spans("abc def", 0));
+        assert_eq!(first.len(), 2);
+        let again = rows(&display, 4, &spans("abc def", 0));
+        assert!(Rc::ptr_eq(&first, &again), "kept");
+
+        assert_eq!(rows(&display, 4, &spans("abc defg hi", 0)).len(), 3);
+        assert_eq!(rows(&display, 4, &spans("abc def", 0)).len(), 2);
+        assert_eq!(rows(&display, 2, &spans("abc def", 0)).len(), 4);
+        assert_eq!(rows(&display, 9, &spans("abc def", 0)).len(), 1);
+        let bold = rows(&display, 4, &spans("abc def", 1));
+        assert_eq!((&bold, Rc::ptr_eq(&first, &bold)), (&first, false));
+        assert_eq!(rows(&display, 9, &spans("\tabc", 0)).len(), 2);
+        assert_eq!(rows(&Display::new(2), 9, &spans("\tabc", 0)).len(), 1);
+
+        // What a frame does not ask for is gone after it.
+        display.retain(&[ViewId(1)]);
+        rows(&display, 4, &spans("abc def", 1));
+        display.retain(&[ViewId(1)]);
+        let kept: Vec<_> = display.broken.borrow().keys().copied().collect();
+        assert_eq!(kept, [(ViewId(1), 4, 0)]);
+        display.retain(&[ViewId(1)]);
+        assert!(display.broken.borrow().is_empty());
     }
 
     // ── Small terminals ────────────────────────────────────────────────
@@ -1351,7 +1637,7 @@ mod tests {
                     frame.area(),
                     ViewId(1),
                     &view("abc", 0, 0),
-                    0,
+                    &from_line(0),
                     |_| ProtoStyle::default(),
                     "ok",
                     Some(&panel),
@@ -1732,7 +2018,7 @@ mod tests {
                     frame.area(),
                     ViewId(1),
                     &view,
-                    view.place.top_line,
+                    &from_line(view.place.top_line),
                     |_| ProtoStyle::default(),
                     "",
                     None,
@@ -1769,7 +2055,7 @@ mod tests {
                     frame.area(),
                     ViewId(1),
                     &view,
-                    view.place.top_line,
+                    &from_line(view.place.top_line),
                     |_| ProtoStyle::default(),
                     "",
                     None,
@@ -1826,7 +2112,7 @@ mod tests {
                     frame.area(),
                     ViewId(1),
                     &view,
-                    view.place.top_line,
+                    &from_line(view.place.top_line),
                     |_| ProtoStyle::default(),
                     "",
                     None,
@@ -1856,7 +2142,7 @@ mod tests {
                     frame.area(),
                     ViewId(1),
                     &view,
-                    view.place.top_line,
+                    &from_line(view.place.top_line),
                     |_| ProtoStyle::default(),
                     "",
                     None,
@@ -1902,7 +2188,7 @@ mod tests {
                     frame.area(),
                     ViewId(1),
                     &view,
-                    view.place.top_line,
+                    &from_line(view.place.top_line),
                     |_| ProtoStyle::default(),
                     "",
                     Some(&panel),
@@ -1948,7 +2234,7 @@ mod tests {
                     frame.area(),
                     ViewId(1),
                     &view("", 0, 0),
-                    0,
+                    &from_line(0),
                     |id| ProtoStyle {
                         bg: (id.0 != 0).then_some(Rgb {
                             r: id.0 as u8,
@@ -2007,7 +2293,7 @@ mod tests {
                     frame.area(),
                     ViewId(1),
                     &view,
-                    view.place.top_line,
+                    &from_line(view.place.top_line),
                     |_| ProtoStyle::default(),
                     "",
                     Some(&panel),
@@ -2037,7 +2323,7 @@ mod tests {
                     frame.area(),
                     ViewId(1),
                     &view,
-                    view.place.top_line,
+                    &from_line(view.place.top_line),
                     |_| ProtoStyle::default(),
                     "",
                     None,

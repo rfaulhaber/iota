@@ -20,6 +20,8 @@ unicode-width.workspace = true
 
 [dev-dependencies]
 iota-client = { path = "../iota-client", features = ["test-support"] }
+# Tests of what a server and this client make of a window together.
+iota-server = { path = "../iota-server" }
 
 # Catching the signals that would leave the terminal raw needs sigaction.
 [target.'cfg(unix)'.dependencies]

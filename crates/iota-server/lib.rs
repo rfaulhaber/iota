@@ -3025,6 +3025,8 @@ mod tests {
     }
 
     use super::*;
+    use iota_client::layout::{Geometry, RowRef};
+    use iota_client::wrap::{Cell, break_rows};
     use iota_protocol::{LineHint, LineUpdate, Place, Style, ViewHint, in_process};
 
     /// Drive the server with a Hello request and assert it opens a view and
@@ -5915,6 +5917,8 @@ mod tests {
         seen: Vec<Seen>,
         /// What the client library makes of the messages to each client.
         models: Vec<iota_client::Client>,
+        /// Where the messages of `models` arrive.
+        outboxes: Vec<ServerTransport>,
     }
 
     #[derive(Debug, Clone, Default)]
@@ -5926,9 +5930,9 @@ mod tests {
         sent: Vec<ServerNotification>,
     }
 
-    /// A client that takes in what it is given. Connecting waits for a render,
-    /// so it has been given an empty one.
-    fn model_client() -> iota_client::Client {
+    /// A client that takes in what it is given, and where what it says arrives.
+    /// Connecting waits for a render, so it has been given an empty one.
+    fn model_client() -> (iota_client::Client, ServerTransport) {
         let (client, server) = in_process();
         let hello = iota_protocol::HelloResult {
             server_name: "test".to_owned(),
@@ -5945,11 +5949,20 @@ mod tests {
             cursors: vec![],
         });
         server.send(FromServer::Notification(empty)).unwrap();
-        iota_client::Client::connect(client, "test").unwrap()
+        let client = iota_client::Client::connect(client, "test").unwrap();
+        server.recv().unwrap(); // its Hello
+        (client, server)
     }
 
     fn resize_to(height: u32) -> FromClient {
         FromClient::Notification(ClientNotification::Resize { width: 80, height })
+    }
+
+    fn end_key() -> FromClient {
+        FromClient::Notification(ClientNotification::Key(KeyEvent::new(
+            KeyCode::End,
+            Modifiers::NONE,
+        )))
     }
 
     fn page_down_key() -> FromClient {
@@ -5976,6 +5989,7 @@ mod tests {
                 clients: Vec::new(),
                 seen: Vec::new(),
                 models: Vec::new(),
+                outboxes: Vec::new(),
             };
             for &height in heights {
                 let client = stage.join();
@@ -5998,7 +6012,9 @@ mod tests {
             self.serve.register_session(server);
             self.clients.push(client);
             self.seen.push(Seen::default());
-            self.models.push(model_client());
+            let (model, outbox) = model_client();
+            self.models.push(model);
+            self.outboxes.push(outbox);
             let hello = ClientRequest::Hello {
                 client_name: "test".to_owned(),
                 version: PROTOCOL_VERSION,
@@ -6710,6 +6726,137 @@ mod tests {
         assert_eq!(page(&mut stage), 4);
         stage.set_wrap(false);
         assert_eq!(page(&mut stage), 8);
+    }
+
+    /// What the client library makes of a window `columns` by `rows` that wraps,
+    /// in a client that has a cell for every character.
+    fn laid_out<R>(
+        model: &iota_client::Client,
+        view: WireViewId,
+        (columns, rows): (u32, u32),
+        act: impl FnOnce(&Geometry) -> R,
+    ) -> R {
+        let state = model.view(view).unwrap();
+        let starts = |line| {
+            state.lines.contains_key(&line).then(|| {
+                let cells: Vec<Cell> = state
+                    .line_text(line)
+                    .chars()
+                    .map(|c| Cell {
+                        width: 1,
+                        space: c == ' ',
+                    })
+                    .collect();
+                break_rows(&cells, columns as u16)
+            })
+        };
+        let caret = state.primary_cursor().map(|caret| {
+            let starts = starts(caret.line).unwrap_or_default();
+            let row = starts.iter().rposition(|&at| at as u64 <= caret.column);
+            (caret.line, row.unwrap_or(0) as u32)
+        });
+        act(&Geometry {
+            rows,
+            row_count: &|line| starts(line).map(|starts| starts.len() as u32),
+            caret,
+            reports: true,
+        })
+    }
+
+    /// Two mirrors that break the lines at different places come to rest after
+    /// every input, with the caret in sight of each that follows it.
+    #[test]
+    fn wrapped_mirrors_settle() {
+        const SIZES: [(u32, u32); 2] = [(30, 10), (80, 25)];
+        let seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut state = seed;
+        let mut below = |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % bound
+        };
+        let mut stage = Stage::mirrors(&[10, 25]);
+        stage.set_wrap(true);
+        for (client, (width, height)) in SIZES.into_iter().enumerate() {
+            let resize = ClientNotification::Resize { width, height };
+            stage.send(client, FromClient::Notification(resize));
+        }
+        // Paragraphs of up to seventeen rows in the narrow window.
+        stage.run(
+            0,
+            r#"for i = 0, 59 do buf:insert(0, ("word "):rep(i * 37 % 101) .. "\n") end
+               ctx.view:set_selections({ { anchor = 0, head = 0 } })"#,
+        );
+        // Each connection has its own name for the view.
+        let windows = [stage.focused(0), stage.focused(1)];
+
+        let (mut followed, mut scrolled) = (0, 0);
+        for step in 0..100 {
+            let at = format!("seed {seed:#x}, step {step}");
+            let client = below(2) as usize;
+            let mut messages = 0;
+            if below(3) == 0 {
+                let rows = below(41) as i64 - 20;
+                let model = &stage.models[client];
+                let turn = |g: &Geometry| model.wheel(windows[client], rows, g).unwrap();
+                assert!(
+                    laid_out(model, windows[client], SIZES[client], turn),
+                    "{at}"
+                );
+            } else {
+                let key = match below(9) {
+                    0 => char_key('x'),
+                    1 => char_key(' '),
+                    2 => cr_key(),
+                    3 => page_down_key(),
+                    4 => up_key(),
+                    5 | 6 => end_key(),
+                    _ => down_key(),
+                };
+                stage.send(client, key);
+                messages += stage.seen.iter().map(|seen| seen.sent.len()).sum::<usize>();
+            }
+            loop {
+                for ((model, size), window) in stage.models.iter().zip(SIZES).zip(windows) {
+                    laid_out(model, window, size, |g| model.settle(window, g)).unwrap();
+                }
+                let said = stage.outboxes.iter().enumerate();
+                let said: Vec<(usize, FromClient)> = said
+                    .flat_map(|(id, outbox)| {
+                        std::iter::from_fn(|| outbox.try_recv().unwrap()).map(move |m| (id, m))
+                    })
+                    .collect();
+                if said.is_empty() {
+                    break;
+                }
+                for (id, message) in said {
+                    stage.send(id, message);
+                    messages += 1;
+                    messages += stage.seen.iter().map(|seen| seen.sent.len()).sum::<usize>();
+                }
+                assert!(messages <= 16, "{at}: {messages} messages and no rest");
+            }
+
+            for (id, (model, size)) in stage.models.iter().zip(SIZES).enumerate() {
+                let window = windows[id];
+                let layout = model.layout_of(window).unwrap();
+                let place = model.view(window).unwrap().place;
+                assert!(layout.answered_by(&place), "{at}: client {id}");
+                assert_eq!(layout.first().line, place.top_line, "{at}: client {id}");
+                if !layout.follows() {
+                    scrolled += 1;
+                    continue;
+                }
+                followed += 1;
+                laid_out(model, window, size, |g| {
+                    let caret = g.caret.map(|(line, row)| RowRef { line, row }).unwrap();
+                    let shown = layout.visible(g);
+                    assert!(shown.contains(&caret), "{at}: client {id}, {shown:?}");
+                });
+            }
+        }
+        assert!(followed > 50 && scrolled > 50, "{followed}, {scrolled}");
     }
 
     #[test]

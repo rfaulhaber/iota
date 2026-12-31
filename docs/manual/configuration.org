@@ -168,6 +168,17 @@ iota.mode.define("markdown", {
 
 Redefining a shipped mode replaces it, keymap and hooks included; a
 new mode with its own name and the same =activate= sits beside it.
+That is the way to add to what a shipped mode does. This one breaks the long lines of Markdown files into rows at the window's edge, and leaves the bundled =markdown= mode with its highlighting alone:
+
+#+begin_src lua
+iota.mode.define("wrapped-prose", {
+  category = "language",
+  activate = { extensions = { "md", "markdown" } },
+  settings = { ["display.wrap"] = true },
+})
+#+end_src
+
+=set-option display.wrap true= does the same for the current buffer only.
 
 * Hooks
 A hook event carries a payload table whose fields are listed below;

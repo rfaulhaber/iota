@@ -1679,6 +1679,7 @@ dependencies = [
  "crossterm",
  "iota-client",
  "iota-protocol",
+ "iota-server",
  "libc",
  "ratatui",
  "unicode-segmentation",
