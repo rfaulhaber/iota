@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use crossterm::cursor::{SetCursorStyle, Show};
 use crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    Event, MouseButton, MouseEventKind,
+    Event, MouseButton, MouseEvent, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -33,6 +33,7 @@ use iota_client::{Client, ClientError};
 use iota_protocol::CursorStyle;
 use ratatui::Terminal;
 use ratatui::backend::{Backend, CrosstermBackend};
+use ratatui::layout::Position;
 
 pub use render::Display;
 
@@ -162,69 +163,8 @@ fn event_loop(terminal: &mut Term, client: &mut Client, display: &mut Display) -
                     }
                 }
                 Event::Mouse(mouse) => {
-                    if let Some(direction) = mouse::wheel_direction(mouse.kind) {
-                        // G4-6: hover routing — the wheel scrolls the window
-                        // *under the pointer*, using that window's own cached
-                        // `top_line`, not the focused view's. Falls back to
-                        // the focused-view behavior (as before G4-6) when no
-                        // layout is cached yet, or the pointer sits outside
-                        // every window. Focus itself never changes here
-                        // (hover ≠ click) — the server's caret-moved gate
-                        // (G1-1) leaves the caret alone regardless of which
-                        // view scrolled.
-                        let hovered = client
-                            .layout()
-                            .and_then(|layout| mouse::window_at(layout, mouse.column, mouse.row))
-                            .map(|window| window.view);
-                        let target = match hovered {
-                            Some(view) => client.view(view).map(|state| (view, state.top_line)),
-                            None => client
-                                .primary_view()
-                                .map(|(view, state)| (view, state.top_line)),
-                        };
-                        if let Some((view, top_line)) = target {
-                            let first_line = mouse::wheel_target(top_line, direction);
-                            let line_count = client
-                                .layout()
-                                .map_or(0, |layout| mouse::text_rows(layout, view));
-                            if client.scroll_to(view, first_line, line_count).is_err()
-                                || catch_up(client).is_err()
-                            {
-                                break;
-                            }
-                        }
-                    } else if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
-                        // G4-4: click-to-caret, left press only — every other
-                        // button/kind is client-dropped in v1. Ignored (no
-                        // send, no tick) when the pointer is outside every
-                        // window, or the clicked window's view has no cached
-                        // state yet. Resolved to owned (view, line, col) before
-                        // sending, so no cached-state borrow outlives the
-                        // lookup into the `client.click`/`catch_up` calls below.
-                        let click = client
-                            .layout()
-                            .and_then(|layout| {
-                                let window = *mouse::window_at(layout, mouse.column, mouse.row)?;
-                                Some((window, layout.windows.len() >= 2))
-                            })
-                            .and_then(|(window, split)| {
-                                let view_state = client.view(window.view)?;
-                                mouse::click_position(
-                                    &window,
-                                    split,
-                                    view_state,
-                                    mouse.column,
-                                    mouse.row,
-                                    display.tab_width(),
-                                    display.left_col(window.view),
-                                )
-                                .map(|(line, col)| (window.view, line, col))
-                            });
-                        if let Some((view, line, col)) = click
-                            && (client.click(view, line, col).is_err() || catch_up(client).is_err())
-                        {
-                            break;
-                        }
+                    if forward_mouse(client, display, mouse).is_err() {
+                        break;
                     }
                 }
                 _ => {}
@@ -314,6 +254,88 @@ fn report_resize(client: &mut Client, width: u16, height: u16) -> bool {
         .resize(u32::from(width), u32::from(text_height))
         .is_ok()
         && catch_up(client).is_ok()
+}
+
+/// Forward a wheel turn or a click to the server and block for the render
+/// answering it. An event that means nothing sends nothing.
+fn forward_mouse(
+    client: &mut Client,
+    display: &Display,
+    mouse: MouseEvent,
+) -> Result<(), ClientError> {
+    let window = client
+        .layout()
+        .and_then(|layout| mouse::window_at(layout, mouse.column, mouse.row))
+        .copied();
+    // G4-6: hover routing. The window *under the pointer*, else — no layout
+    // cached yet, or the pointer outside every window — the focused view.
+    let hovered = window
+        .map(|window| window.view)
+        .or_else(|| client.primary_view().map(|(view, _)| view));
+
+    // A panel paints over the text, so neither a click on it nor the wheel
+    // reaches what is beneath.
+    if let Some(view) = hovered
+        && let Some(rect) = display.panel_rect(view)
+        && rect.contains(Position::new(mouse.column, mouse.row))
+    {
+        let index = mouse.row - rect.y;
+        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+            && mouse.modifiers.is_empty()
+            && let Some(row) = client
+                .panel(view)
+                .and_then(|panel| panel.rows.get(usize::from(index)))
+        {
+            let col = mouse::panel_column(row, mouse.column - rect.x, display.tab_width());
+            client.panel_click(view, u32::from(index), col)?;
+            catch_up(client)?;
+        }
+        return Ok(());
+    }
+
+    if let Some(direction) = mouse::wheel_direction(mouse.kind) {
+        // The wheel scrolls the hovered window from its own cached `top_line`.
+        // Focus itself never changes here (hover ≠ click) — the server's
+        // caret-moved gate (G1-1) leaves the caret alone regardless of which
+        // view scrolled.
+        let target = hovered.and_then(|view| client.view(view).map(|state| (view, state.top_line)));
+        if let Some((view, top_line)) = target {
+            let first_line = mouse::wheel_target(top_line, direction);
+            let line_count = client
+                .layout()
+                .map_or(0, |layout| mouse::text_rows(layout, view));
+            client.scroll_to(view, first_line, line_count)?;
+            catch_up(client)?;
+        }
+    } else if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+        // G4-4: click-to-caret, left press only — every other button/kind is
+        // client-dropped in v1. Ignored (no send, no tick) when the pointer is
+        // outside every window, or the clicked window's view has no cached
+        // state yet. Resolved to owned (view, line, col) before sending, so no
+        // cached-state borrow outlives the lookup into the
+        // `client.click`/`catch_up` calls below.
+        let split = client
+            .layout()
+            .is_some_and(|layout| layout.windows.len() >= 2);
+        let click = window.and_then(|window| {
+            let view_state = client.view(window.view)?;
+            mouse::click_position(
+                &window,
+                split,
+                view_state,
+                mouse.column,
+                mouse.row,
+                display.tab_width(),
+                display.left_col(window.view),
+            )
+            .map(|(line, col)| (window.view, line, col))
+        });
+        if let Some((view, line, col)) = click {
+            client.click(view, line, col)?;
+            catch_up(client)?;
+        }
+    }
+    Ok(())
 }
 
 /// Register the OSC 52 clipboard-write handler (P4-23). The write goes
@@ -472,26 +494,39 @@ impl MessageTimer {
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
+    use crossterm::event::KeyModifiers;
     use iota_protocol::{
-        FromServer, HelloResult, LineUpdate, PROTOCOL_VERSION, Place, RequestId,
-        ServerNotification, ServerResponse, ServerTransport, StyleId, StyledSpan, ViewId,
-        ViewSnapshot, in_process,
+        ClientNotification, FromClient, FromServer, HelloResult, Layout, LineUpdate, Modifiers,
+        MouseKind, PROTOCOL_VERSION, Panel, PanelAnchor, PanelRow, Place, RequestId,
+        ServerNotification, ServerResponse, ServerTransport, StyleId, StyledSpan, ViewDelta,
+        ViewId, ViewSnapshot, Window, WindowId, in_process,
     };
     use ratatui::backend::TestBackend;
 
+    fn span(text: &str) -> StyledSpan {
+        StyledSpan {
+            text: text.to_owned(),
+            style: StyleId(0),
+        }
+    }
+
     fn render_of(view: ViewId, text: &str) -> FromServer {
+        render_of_lines(view, &[text])
+    }
+
+    fn render_of_lines(view: ViewId, texts: &[&str]) -> FromServer {
         FromServer::Notification(ServerNotification::ViewSnapshot(ViewSnapshot {
             view,
             version: 1,
             place: Place::default(),
-            lines: vec![LineUpdate {
-                line: 0,
-                spans: vec![StyledSpan {
-                    text: text.to_owned(),
-                    style: StyleId(0),
-                }],
-                hints: vec![],
-            }],
+            lines: (0..)
+                .zip(texts)
+                .map(|(line, text)| LineUpdate {
+                    line,
+                    spans: vec![span(text)],
+                    hints: vec![],
+                })
+                .collect(),
             cursors: vec![],
         }))
     }
@@ -512,6 +547,257 @@ mod tests {
             .unwrap();
         server_t.send(render_of(ViewId(1), "")).unwrap();
         (Client::connect(client_t, "test").unwrap(), server_t)
+    }
+
+    fn panel_row(spans: &[&str]) -> PanelRow {
+        PanelRow {
+            spans: spans.iter().map(|text| span(text)).collect(),
+            hints: vec![],
+        }
+    }
+
+    /// A client with one 30 by 4 window over `lines`, painted once under a
+    /// panel of `rows` anchored at the start of line `line`. The server end
+    /// holds nothing the client has sent since.
+    struct Painted {
+        client: Client,
+        server: ServerTransport,
+        terminal: Terminal<TestBackend>,
+        display: Display,
+    }
+
+    impl Painted {
+        fn new(lines: &[&str], line: u64, rows: Vec<PanelRow>) -> Self {
+            let (mut client, server) = connected();
+            let view = ViewId(1);
+            server.send(render_of_lines(view, lines)).unwrap();
+            for notification in [
+                ServerNotification::LayoutUpdate(Layout {
+                    windows: vec![Window {
+                        id: WindowId(1),
+                        view,
+                        x: 0,
+                        y: 0,
+                        width: 30,
+                        height: 4,
+                    }],
+                    focused: view,
+                }),
+                ServerNotification::PanelUpdate(Panel {
+                    view,
+                    serial: 7,
+                    anchor: PanelAnchor::Text { line, col: 0 },
+                    rows,
+                    selected: None,
+                }),
+            ] {
+                server.send(FromServer::Notification(notification)).unwrap();
+            }
+            client.drain().unwrap();
+            // The handshake's `Hello`.
+            server.try_recv().unwrap();
+            let mut painted = Painted {
+                client,
+                server,
+                terminal: Terminal::new(TestBackend::new(30, 5)).unwrap(),
+                display: Display::new(8),
+            };
+            painted.repaint();
+            painted
+        }
+
+        fn repaint(&mut self) {
+            paint(
+                &mut self.terminal,
+                &self.client,
+                &mut self.display,
+                &mut None,
+            )
+            .unwrap();
+        }
+
+        /// The `cells` cells of screen row `y` from column `x`.
+        fn cells(&self, x: u16, y: u16, cells: u16) -> String {
+            let buffer = self.terminal.backend().buffer();
+            (x..x + cells).map(|x| buffer[(x, y)].symbol()).collect()
+        }
+
+        /// Forward a mouse event as the loop does and return what it sent.
+        fn mouse(
+            &mut self,
+            kind: MouseEventKind,
+            modifiers: KeyModifiers,
+            column: u16,
+            row: u16,
+        ) -> Vec<ClientNotification> {
+            let event = MouseEvent {
+                kind,
+                column,
+                row,
+                modifiers,
+            };
+            let server = &self.server;
+            std::thread::scope(|scope| {
+                // Every send is answered, so a wrong one fails the test
+                // instead of leaving it waiting for a render.
+                let answering = scope.spawn(move || {
+                    let mut sent = Vec::new();
+                    loop {
+                        match server.recv().unwrap() {
+                            FromClient::Notification(ClientNotification::Goodbye) => break sent,
+                            FromClient::Notification(notification) => {
+                                sent.push(notification);
+                                server.send(nothing_changed()).unwrap();
+                            }
+                            other => panic!("unexpected {other:?}"),
+                        }
+                    }
+                });
+                forward_mouse(&mut self.client, &self.display, event).unwrap();
+                self.client.goodbye().unwrap();
+                answering.join().unwrap()
+            })
+        }
+
+        fn click(&mut self, column: u16, row: u16) -> Vec<ClientNotification> {
+            let left = MouseEventKind::Down(MouseButton::Left);
+            self.mouse(left, KeyModifiers::NONE, column, row)
+        }
+    }
+
+    /// A render that leaves what the client shows as it was.
+    fn nothing_changed() -> FromServer {
+        FromServer::Notification(ServerNotification::ViewDelta(ViewDelta {
+            view: ViewId(1),
+            version: 1,
+            place: Place::default(),
+            truncate: None,
+            lines: vec![],
+            cursors: vec![],
+        }))
+    }
+
+    fn panel_click(row: u32, col: u32) -> ClientNotification {
+        ClientNotification::PanelClick {
+            view: ViewId(1),
+            serial: 7,
+            row,
+            col,
+            kind: MouseKind::Press(iota_protocol::MouseButton::Left),
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    /// Where a click on the buffer's text goes: not to the panel.
+    fn text_click(line: u64, col: u32) -> ClientNotification {
+        ClientNotification::Mouse(iota_protocol::MouseEvent {
+            kind: MouseKind::Press(iota_protocol::MouseButton::Left),
+            view: ViewId(1),
+            line,
+            col,
+            modifiers: Modifiers::NONE,
+        })
+    }
+
+    // The window's gutter is 4 cells, so a panel anchored at the start of a
+    // line begins at column 4, on the row below it.
+
+    #[test]
+    fn a_click_on_a_wide_first_column_reports_the_second() {
+        let rows = vec![panel_row(&["漢字  ", "save"])];
+        let mut painted = Painted::new(&["abc"], 0, rows);
+        let s = (0..30).find(|&x| painted.cells(x, 1, 1) == "s").unwrap();
+        assert_eq!(painted.click(s, 1), [panel_click(0, 4)]);
+    }
+
+    #[test]
+    fn a_click_in_the_padding_reports_the_text_length() {
+        let rows = vec![panel_row(&["hi"]), panel_row(&["longer row"])];
+        let mut painted = Painted::new(&["abc"], 0, rows);
+        assert_eq!(painted.click(9, 1), [panel_click(0, 2)]);
+        assert_eq!(painted.click(13, 2), [panel_click(1, 9)]);
+    }
+
+    #[test]
+    fn the_wheel_over_a_panel_scrolls_nothing() {
+        let mut painted = Painted::new(&["abc"], 0, vec![panel_row(&["save"])]);
+        for kind in [MouseEventKind::ScrollDown, MouseEventKind::ScrollUp] {
+            assert_eq!(painted.mouse(kind, KeyModifiers::NONE, 5, 1), []);
+        }
+        // Beside the panel the wheel still scrolls the window.
+        let sent = painted.mouse(MouseEventKind::ScrollDown, KeyModifiers::NONE, 20, 1);
+        assert!(
+            matches!(sent[..], [ClientNotification::ViewportMoved { .. }]),
+            "{sent:?}"
+        );
+    }
+
+    #[test]
+    fn a_click_under_a_panel_does_not_move_the_caret() {
+        let rows = vec![panel_row(&["save"]), panel_row(&["quit"])];
+        let mut painted = Painted::new(&["abc", "def", "ghijklm"], 0, rows);
+        assert_eq!(painted.click(5, 1), [panel_click(0, 1)]);
+        // Only a plain left press means anything on a panel; no other reaches
+        // the text either.
+        let left = MouseEventKind::Down(MouseButton::Left);
+        for modifiers in [
+            KeyModifiers::CONTROL,
+            KeyModifiers::ALT,
+            KeyModifiers::SHIFT,
+        ] {
+            assert_eq!(painted.mouse(left, modifiers, 5, 1), [], "{modifiers:?}");
+        }
+        for button in [MouseButton::Right, MouseButton::Middle] {
+            let press = MouseEventKind::Down(button);
+            assert_eq!(painted.mouse(press, KeyModifiers::NONE, 5, 1), []);
+        }
+        assert_eq!(painted.click(9, 2), [text_click(2, 5)]);
+    }
+
+    #[test]
+    fn a_panel_row_with_an_escape_and_a_newline_stays_on_one_row() {
+        let rows = vec![panel_row(&["a\nb\u{1b}[2J"]), panel_row(&["next"])];
+        let mut painted = Painted::new(&["abc"], 0, rows);
+        assert_eq!(painted.cells(4, 1, 8), "a b^[[2J");
+        assert_eq!(painted.cells(4, 2, 8), "next    ");
+        // The column counts the row's own characters: the escape is one,
+        // painted as two cells.
+        for (cell, col) in [(2, 2), (3, 3), (4, 3), (5, 4)] {
+            assert_eq!(
+                painted.click(4 + cell, 1),
+                [panel_click(0, col)],
+                "cell {cell}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_panel_cut_short_reports_only_the_rows_it_shows() {
+        let rows = (0..8).map(|n| panel_row(&[&format!("r{n}")])).collect();
+        // Anchored on the window's last row, the panel opens upward into the
+        // three rows above it.
+        let mut painted = Painted::new(&["a", "b", "c", "d"], 3, rows);
+        assert_eq!(painted.cells(4, 0, 2), "r0");
+        assert_eq!(painted.cells(4, 2, 2), "r2");
+        for row in 0..3u16 {
+            assert_eq!(painted.click(4, row), [panel_click(row.into(), 0)]);
+        }
+        assert_eq!(painted.click(4, 3), [text_click(3, 0)]);
+    }
+
+    #[test]
+    fn a_closed_panel_gives_its_cells_back() {
+        let mut painted = Painted::new(&["abc", "def"], 0, vec![panel_row(&["save"])]);
+        painted
+            .server
+            .send(FromServer::Notification(ServerNotification::PanelClose {
+                view: ViewId(1),
+            }))
+            .unwrap();
+        painted.client.drain().unwrap();
+        painted.repaint();
+        assert_eq!(painted.display.panel_rect(ViewId(1)), None);
+        assert_eq!(painted.click(5, 1), [text_click(1, 1)]);
     }
 
     #[test]

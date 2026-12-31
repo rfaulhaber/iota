@@ -8,6 +8,8 @@
 //!
 //! Per Protocol Discipline (Rule 2), this crate depends only on `iota-protocol`.
 
+pub mod panel;
+
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 
@@ -363,6 +365,25 @@ impl Client {
             col,
             modifiers: Modifiers::NONE,
         }))
+    }
+
+    /// Report a left press on row `row` of `view`'s panel, at char column
+    /// `col` of the row's text (docs/display.org DV-12). It carries the serial
+    /// of the cached panel, so the server can drop a click on rows it has
+    /// replaced since. Without a panel nothing is sent, and so no render
+    /// follows.
+    pub fn panel_click(&self, view: ViewId, row: u32, col: u32) -> Result<(), ClientError> {
+        let Some(panel) = self.panels.get(&view) else {
+            return Ok(());
+        };
+        self.notify(ClientNotification::PanelClick {
+            view,
+            serial: panel.serial,
+            row,
+            col,
+            kind: MouseKind::Press(MouseButton::Left),
+            modifiers: Modifiers::NONE,
+        })
     }
 
     /// Mirror the session's primary shared view (F-3, DESIGN §3.2): the client's
@@ -1332,6 +1353,54 @@ mod tests {
         client.click(ViewId(1), 70_000, 7).unwrap();
 
         fake_server.join().unwrap();
+    }
+
+    #[test]
+    fn a_panel_click_carries_the_shown_panels_serial_and_needs_a_panel() {
+        let (client_t, server_t) = in_process();
+        server_t
+            .send(FromServer::Response {
+                id: RequestId(0),
+                result: Ok(ServerResponse::Hello(HelloResult {
+                    server_name: "test".to_owned(),
+                    version: PROTOCOL_VERSION,
+                })),
+            })
+            .unwrap();
+        server_t
+            .send(FromServer::Notification(snapshot_for(ViewId(1))))
+            .unwrap();
+        let mut client = Client::connect(client_t, "test").unwrap();
+        // The handshake's `Hello`.
+        server_t.try_recv().unwrap();
+
+        client.panel_click(ViewId(1), 0, 0).unwrap();
+        assert_eq!(server_t.try_recv().unwrap(), None);
+
+        server_t
+            .send(FromServer::Notification(ServerNotification::PanelUpdate(
+                Panel {
+                    view: ViewId(1),
+                    serial: 5,
+                    anchor: iota_protocol::PanelAnchor::EchoArea,
+                    rows: vec![],
+                    selected: None,
+                },
+            )))
+            .unwrap();
+        client.drain().unwrap();
+        client.panel_click(ViewId(1), 2, 3).unwrap();
+        assert_eq!(
+            server_t.try_recv().unwrap(),
+            Some(FromClient::Notification(ClientNotification::PanelClick {
+                view: ViewId(1),
+                serial: 5,
+                row: 2,
+                col: 3,
+                kind: MouseKind::Press(MouseButton::Left),
+                modifiers: Modifiers::NONE,
+            }))
+        );
     }
 
     #[test]

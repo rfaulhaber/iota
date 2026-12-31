@@ -1,10 +1,10 @@
-//! Mouse → server translation: wheel scroll (G1-4, hover-routed per G4-6) and
-//! click-to-caret (G4-4). Release/drag/middle/right stay client-dropped in
-//! v1.
+//! Mouse → server translation: wheel scroll (G1-4, hover-routed per G4-6),
+//! click-to-caret (G4-4) and clicks on panel rows (docs/display.org DV-12).
+//! Release/drag/middle/right stay client-dropped in v1.
 
 use crossterm::event::MouseEventKind;
 use iota_client::ViewState;
-use iota_protocol::{Layout, ViewId, Window};
+use iota_protocol::{Layout, PanelRow, ViewId, Window};
 use ratatui::layout::{Position, Rect};
 
 use crate::render;
@@ -140,6 +140,15 @@ pub(crate) fn click_position(
     };
 
     Some((line, u32::try_from(char_col).unwrap_or(u32::MAX)))
+}
+
+/// The column a click `cell` cells into the panel row `row` reports: a
+/// char-scalar column in the row's text, its length past the end. Rows paint
+/// from their own start, so there is no scroll to add back and tab stops count
+/// from there.
+pub(crate) fn panel_column(row: &PanelRow, cell: u16, tab_width: u16) -> u32 {
+    let text: String = row.spans.iter().map(|span| span.text.as_str()).collect();
+    u32::try_from(width::char_column_at(&text, cell, tab_width)).unwrap_or(u32::MAX)
 }
 
 #[cfg(test)]

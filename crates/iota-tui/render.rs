@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 
+use iota_client::panel::{PanelSpot, place_panel};
 use iota_client::{Client, ViewState};
 use iota_protocol::{
     Layout, Panel, PanelAnchor, Rgb, Style as ProtoStyle, StyleId, StyledSpan, ViewId, Window,
@@ -20,16 +21,17 @@ use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 use crate::width;
 
 /// Client-local display state (docs/documentation_and_polish.org DP-15,
-/// DP-16): the tab width the flag set, and the horizontal scroll of every
-/// view this client paints. Both are client geometry the server never
-/// learns — the wire's columns are char scalars, and a terminal's tab stops
-/// and width are the painter's business (TU-7); mirrors of one view scroll
-/// independently. `draw` settles the scroll as it paints each frame and the
-/// mouse mapping reads the same values for that frame.
+/// DP-16): the tab width the flag set, the horizontal scroll of every view
+/// this client paints, and where its panel was painted. All are client
+/// geometry the server never learns — the wire's columns are char scalars,
+/// and a terminal's tab stops and width are the painter's business (TU-7);
+/// mirrors of one view scroll independently. `draw` settles them as it paints
+/// each frame and the mouse mapping reads the same values for that frame.
 #[derive(Debug, Clone)]
 pub struct Display {
     tab_width: u16,
     left_cols: HashMap<ViewId, u16>,
+    panel_rects: HashMap<ViewId, Rect>,
 }
 
 impl Display {
@@ -37,6 +39,7 @@ impl Display {
         Display {
             tab_width,
             left_cols: HashMap::new(),
+            panel_rects: HashMap::new(),
         }
     }
 
@@ -49,6 +52,11 @@ impl Display {
     /// has scrolled it.
     pub fn left_col(&self, view: ViewId) -> u16 {
         self.left_cols.get(&view).copied().unwrap_or(0)
+    }
+
+    /// The screen cells `view`'s panel covers, if the last frame painted one.
+    pub fn panel_rect(&self, view: ViewId) -> Option<Rect> {
+        self.panel_rects.get(&view).copied()
     }
 
     /// Settle `view`'s scroll so the primary caret, at display column
@@ -93,6 +101,7 @@ fn settle(current: u16, column: u16, width: u16) -> u16 {
 /// no windows — this falls back to the single full-frame view, unchanged
 /// from before splits existed.
 pub fn draw(frame: &mut Frame, client: &Client, display: &mut Display) {
+    display.panel_rects.clear();
     let area = frame.area();
     let status = if client.message().is_empty() {
         client.status()
@@ -318,8 +327,10 @@ fn paint_text_area(
     };
 
     render_text(frame, text_area, view, style_of, tab_width, left_col);
-    if let Some(panel) = panel {
-        draw_panel(frame, text_area, view, panel, style_of, tab_width, left_col);
+    if let Some(panel) = panel
+        && let Some(rect) = draw_panel(frame, text_area, view, panel, style_of, tab_width, left_col)
+    {
+        display.panel_rects.insert(view_id, rect);
     }
     cursor_position(view, text_area, tab_width, left_col)
 }
@@ -519,15 +530,13 @@ fn gutter_span(index: u64, present: bool, width: u16) -> Span<'static> {
     Span::styled(text, Style::default().fg(Color::DarkGray))
 }
 
-/// Paint `panel` over `text_area` (CP-1): the client's half is placement
-/// only — map the logical anchor to a screen cell the way `cursor_position`
-/// does, open below when the rows fit, flip above when they don't, and clamp
-/// to the window's own rect (a panel that fits nowhere renders truncated —
-/// lossy is legal; a one-row text area has no row but the anchor's, and no
-/// panel). Rows arrive pre-paged and pre-styled; trailing pad inherits each
-/// row's last span style so the panel reads as a solid block. A text anchor
-/// shifts by the window's horizontal scroll like the caret does; rows paint the
-/// way text does, so their widths are measured on what is painted.
+/// Paint `panel` over `text_area` (CP-1) and return the screen cells it
+/// covers. The client's half is placement only — map the logical anchor to a
+/// cell the way `cursor_position` does and let `place_panel` say where the rows
+/// go. Rows arrive pre-paged and pre-styled; trailing pad inherits each row's
+/// last span style so the panel reads as a solid block. A text anchor shifts by
+/// the window's horizontal scroll like the caret does; rows paint the way text
+/// does, so their widths are measured on what is painted.
 fn draw_panel(
     frame: &mut Frame,
     text_area: Rect,
@@ -536,28 +545,28 @@ fn draw_panel(
     style_of: &impl Fn(StyleId) -> ProtoStyle,
     tab_width: u16,
     left_col: u16,
-) {
+) -> Option<Rect> {
     if panel.rows.is_empty() || text_area.is_empty() {
-        return;
+        return None;
     }
-    let (anchor_x, anchor_row) = match panel.anchor {
+    let spot = match panel.anchor {
         PanelAnchor::Text { line, col } => {
-            let Some(row) = line.checked_sub(view.top_line) else {
-                return;
-            };
+            let row = line.checked_sub(view.top_line)?;
             if row >= u64::from(text_area.height) {
-                return;
+                return None;
             }
             let gutter = gutter_in(view, text_area);
             let line_text = view.line_text(line);
             let column = width::display_column(&line_text, col, tab_width).saturating_sub(left_col);
             let max_col = text_area.width.saturating_sub(gutter).saturating_sub(1);
-            (text_area.x + gutter + column.min(max_col), row as u16)
+            PanelSpot::Cell {
+                col: gutter + column.min(max_col),
+                row: row as u16,
+            }
         }
         // The commandline site (CS-4): adjacent to the echo/status area,
-        // which sits below the text — so the panel opens upward from the
-        // bottom row.
-        PanelAnchor::EchoArea => (text_area.x, text_area.height.saturating_sub(1)),
+        // which sits below the text.
+        PanelAnchor::EchoArea => PanelSpot::Echo,
     };
 
     let rows: Vec<Vec<(String, StyleId)>> = panel
@@ -573,28 +582,17 @@ fn draw_panel(
                 .sum::<u16>()
         })
         .max()
-        .unwrap_or(0)
-        .clamp(1, text_area.width);
-    let x = anchor_x.min(text_area.right().saturating_sub(width));
-
-    let below = text_area.height - anchor_row - 1;
-    if below == 0 && anchor_row == 0 {
-        return;
-    }
-    let height = (panel.rows.len() as u16).min(text_area.height);
-    let (y, height) = if height <= below {
-        (text_area.y + anchor_row + 1, height)
-    } else if height <= anchor_row {
-        (text_area.y + anchor_row - height, height)
-    } else if below >= anchor_row {
-        (text_area.y + anchor_row + 1, below)
-    } else {
-        (text_area.y, anchor_row)
-    };
+        .unwrap_or(0);
+    let placed = place_panel(
+        spot,
+        width,
+        u16::try_from(rows.len()).unwrap_or(u16::MAX),
+        (text_area.width, text_area.height),
+    )?;
 
     let lines: Vec<Line> = rows
         .into_iter()
-        .take(usize::from(height))
+        .take(usize::from(placed.height))
         .map(|row| {
             let mut spans: Vec<Span> = Vec::with_capacity(row.len() + 1);
             let mut used = 0u16;
@@ -604,9 +602,9 @@ fn draw_panel(
                 last_style = to_ratatui(style_of(style));
                 spans.push(Span::styled(text, last_style));
             }
-            if used < width {
+            if used < placed.width {
                 spans.push(Span::styled(
-                    " ".repeat(usize::from(width - used)),
+                    " ".repeat(usize::from(placed.width - used)),
                     last_style,
                 ));
             }
@@ -615,9 +613,16 @@ fn draw_panel(
         .collect();
 
     // `Clear` indexes the buffer directly and panics outside it.
-    let rect = Rect::new(x, y, width, height).intersection(frame.area());
+    let rect = Rect::new(
+        text_area.x + placed.x,
+        text_area.y + placed.y,
+        placed.width,
+        placed.height,
+    )
+    .intersection(frame.area());
     frame.render_widget(Clear, rect);
     frame.render_widget(Paragraph::new(lines), rect);
+    Some(rect)
 }
 
 /// The primary caret as (display column, text row), or `None` when its line
