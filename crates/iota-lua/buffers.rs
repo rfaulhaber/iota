@@ -914,6 +914,28 @@ async fn list_buffers_leaves_out_its_own_window() {
     assert!(ui_effects(&rt).contains(&ui::UiEffect::Status("2 buffers".to_owned())));
 }
 
+/// Results that are no longer on screen are a buffer like any other: the list
+/// opens a window of its own and does not fill them.
+#[tokio::test]
+async fn list_buffers_has_a_row_for_results_that_left_the_screen() {
+    let (rt, mut d, mut r, v) = setup();
+    set_state(&rt, v, "normal");
+    cmd(&mut r, &rt, &mut d, v, "list-modes", &[]);
+    let (left, _) = focused(&rt);
+    cmd(&mut r, &rt, &mut d, left, "close-window", &[]);
+    assert_eq!(focused(&rt), (v, 1));
+    let text = view_text(&rt, left);
+    cmd(&mut r, &rt, &mut d, v, "list-buffers", &[]);
+    let (results, _) = focused(&rt);
+    assert_ne!(results, left);
+    assert_eq!(
+        view_text(&rt, results),
+        "  1   [No Name]\n  2 + Modes\n",
+        "beside it: {text}"
+    );
+    assert_eq!(view_text(&rt, left), text);
+}
+
 /// The command line's `buffer` source completes buffer names after `b `.
 #[tokio::test]
 async fn buffer_completion_source_lists_names_after_a_buffer_command() {

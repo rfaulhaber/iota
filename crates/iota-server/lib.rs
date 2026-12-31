@@ -1933,8 +1933,7 @@ struct Connection {
     views: HashMap<WireViewId, CoreViewId>,
     focused: Option<WireViewId>,
     /// The view this connection's own `Hello` opened (P4-17): where `DetachView`
-    /// returns focus, and the "already connected" guard for a second `Hello`
-    /// (P4-20). `None` until the handshake completes.
+    /// returns focus. `None` until then, and again once that view is closed.
     own_view: Option<WireViewId>,
     /// Height of the drawable area in lines (updated by `Resize`), at least 1.
     height: u64,
@@ -1964,9 +1963,9 @@ struct Connection {
     /// of both minors under the shared major. What a lower minor has no arm
     /// for is to be withheld against it, by
     /// [`ProtocolVersion::at_least`] — the client would fail to decode it,
-    /// not skip it. Starts at `(major, 0)`; a pre-`Hello` connection receives
-    /// no notification anyway.
-    negotiated: ProtocolVersion,
+    /// not skip it. `None` until the handshake completes, which is how the other
+    /// requests know whether it has.
+    negotiated: Option<ProtocolVersion>,
     /// This connection's high-water mark into the VM-wide style registry
     /// (RV-K1): `render_view` sends everything interned since this mark
     /// before the render that references it, so a fresh connection replays
@@ -1988,7 +1987,7 @@ impl Connection {
             last_render: HashMap::new(),
             places: HashMap::new(),
             user_scroll: None,
-            negotiated: ProtocolVersion::new(PROTOCOL_VERSION.major, 0),
+            negotiated: None,
             style_mark: 0,
         }
     }
@@ -2139,7 +2138,7 @@ fn handle_request(
         } => {
             // P4-20: a connection negotiates exactly once; a second `Hello`
             // would silently open another view, so reject it as a client bug.
-            if conn.own_view.is_some() {
+            if conn.negotiated.is_some() {
                 return transport.send(reject("already connected", id));
             }
             if !PROTOCOL_VERSION.is_compatible_with(version) {
@@ -2195,12 +2194,13 @@ fn handle_request(
             // which is all the lint sees.
             #[allow(clippy::unnecessary_min_or_max)]
             let minor = PROTOCOL_VERSION.minor.min(version.minor);
-            conn.negotiated = ProtocolVersion::new(PROTOCOL_VERSION.major, minor);
+            let version = ProtocolVersion::new(PROTOCOL_VERSION.major, minor);
+            conn.negotiated = Some(version);
             transport.send(FromServer::Response {
                 id,
                 result: Ok(ServerResponse::Hello(HelloResult {
                     server_name: "iota".to_owned(),
-                    version: conn.negotiated,
+                    version,
                 })),
             })?;
             transport.send(FromServer::Notification(ServerNotification::StyleTable(
@@ -2220,8 +2220,8 @@ fn handle_request(
         // message, deferred — so the request's `view` field is unused here.)
         ClientRequest::AttachView { .. } => {
             // P4-20: mirroring needs a negotiated connection; before `Hello`
-            // there is no `own_view` to fall back to and no version was agreed.
-            if conn.own_view.is_none() {
+            // no version was agreed.
+            if conn.negotiated.is_none() {
                 return transport.send(reject("hello required before attach", id));
             }
             let Some(core_view) = *primary_view else {
@@ -6512,6 +6512,43 @@ mod tests {
         assert_detach_stays(&mut stage);
     }
 
+    /// What a client may do depends on its handshake, not on whether the view
+    /// that opened is still there.
+    #[test]
+    fn a_client_without_an_own_view_can_mirror() {
+        let mut stage = Stage::new(&[10, 40]);
+        stage.send(1, execute_with("edit", &["/nonexistent/own.txt"]));
+        stage.background_until(|stage| stage.conn(1).own_view.is_none());
+        let left = stage.focused(1);
+        stage.wheel_to(0, 60);
+        stage.attach(1);
+        let mirror = stage.focused(1);
+        assert_ne!(mirror, left);
+        assert_eq!(
+            stage.conn(1).views[&mirror],
+            stage.conn(0).views[&WireViewId(0)]
+        );
+        assert_eq!(stage.models[1].layout().unwrap().focused, mirror);
+        assert_eq!(stage.seen[1].renders, 1);
+        assert_eq!(stage.models[1].view(mirror).unwrap().line_text(3), "line 3");
+
+        assert_detach_stays(&mut stage);
+        for _ in 0..3 {
+            stage.send(1, down_key());
+            assert_eq!(stage.seen[1].renders, 1);
+        }
+        assert_eq!((stage.seen[0].caret, stage.seen[1].caret), (4, 4));
+
+        // It is still connected, so it does not get another view by asking.
+        let views = stage.conn(1).views.len();
+        let hello = ClientRequest::Hello {
+            client_name: "again".to_owned(),
+            version: PROTOCOL_VERSION,
+        };
+        stage.request(1, hello);
+        assert_eq!(stage.conn(1).views.len(), views);
+    }
+
     /// One wire view shown twice has one place, and what is in sight in the
     /// smaller window is in sight in both.
     #[test]
@@ -6687,6 +6724,13 @@ mod tests {
                 let key = KeyEvent::new(code, modifiers);
                 self.send(0, FromClient::Notification(ClientNotification::Key(key)));
             }
+        }
+
+        /// Have a command of the first client replay `keys`, as a macro does.
+        fn inject(&mut self, keys: &str) {
+            let tokens: Vec<String> = keys.split(' ').map(|key| format!("{key:?}")).collect();
+            let keys = tokens.join(", ");
+            self.run(0, &format!("iota.keymap.inject(ctx.view, {{ {keys} }})"));
         }
 
         fn text(&self) -> String {
@@ -7103,13 +7147,44 @@ mod tests {
                 pressed.run(0, middle);
                 pressed.press(&keys);
                 replayed.run(0, middle);
-                let tokens: Vec<String> = keys.split(' ').map(|key| format!("{key:?}")).collect();
-                let inject = format!("iota.keymap.inject(ctx.view, {{ {} }})", tokens.join(", "));
-                replayed.run(0, &inject);
+                replayed.inject(&keys);
                 let name = format!("{package}, round {round}: {keys}");
                 let carets = (replayed.seen[0].caret, pressed.seen[0].caret);
                 assert_eq!(carets.0, carets.1, "{name}");
                 assert_eq!(replayed.text(), pressed.text(), "{name}");
+            }
+        }
+    }
+
+    /// `H`, `M` and `L` are about the window the keys before them lead to.
+    #[test]
+    fn replayed_window_motions_go_by_the_window_of_the_moment() {
+        let middle = "buf:delete(0, buf:len_bytes()) buf:insert(0, text) \
+                      local at = buf:line_to_byte(92) \
+                      ctx.view:set_selections({ { anchor = at, head = at } }, 1) \
+                      ctx.view:show_from(88)";
+        for wraps in [false, true] {
+            let mut stages = [Stage::new(&[10]), Stage::new(&[10])];
+            for stage in &mut stages {
+                stage.set_wrap(wraps);
+                stage.load("vim");
+            }
+            let pages = ["C-f", "C-b", "C-d", "C-u", "2 C-f", "3 0 j", "3 0 k"];
+            for page in pages
+                .into_iter()
+                .chain(["g g", "G", "G C-b", "1 8 0 G C-f"])
+            {
+                for motion in ["H", "M", "L", "3 H", "3 L", "d H", "d M", "d L"] {
+                    let keys = format!("{page} {motion}");
+                    let [pressed, replayed] = &mut stages;
+                    pressed.run(0, middle);
+                    pressed.press(&keys);
+                    replayed.run(0, middle);
+                    replayed.inject(&keys);
+                    let name = format!("wraps {wraps}: {keys}");
+                    assert_eq!(replayed.seen[0].caret, pressed.seen[0].caret, "{name}");
+                    assert_eq!(replayed.text(), pressed.text(), "{name}");
+                }
             }
         }
     }
@@ -9516,6 +9591,54 @@ mod tests {
             .send(FromClient::Notification(ClientNotification::Goodbye))
             .unwrap();
         handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn a_panel_click_acts_on_the_panels_view_and_leaves_the_focus() {
+        let mut stage = Stage::new(&[24]);
+        stage.serve.runtime.exec(CLICKABLE_PANEL).unwrap();
+        stage.send(0, execute("clickable"));
+        let clicked = stage.focused(0);
+        stage.send(0, execute("split"));
+        let focused = stage.focused(0);
+        assert_ne!(focused, clicked);
+        stage.send(0, down_key());
+
+        let panel = stage.models[0].panel(clicked).unwrap().clone();
+        assert!(stage.models[0].panel(focused).is_none());
+        let left = MouseKind::Press(MouseButton::Left);
+        stage.send(0, panel_click(&panel, 1, left, Modifiers::NONE));
+        assert!(stage.text().starts_with("<1:2>line 0\nline 1\n"));
+        assert_eq!(stage.focused(0), focused);
+        assert_eq!(stage.models[0].layout().unwrap().focused, focused);
+        stage.send(0, text_input("x"));
+        assert!(stage.text().starts_with("<1:2>line 0\nxline 1\n"));
+    }
+
+    #[test]
+    fn a_click_on_a_command_line_candidate_completes_the_line() {
+        let mut stage = Stage::new(&[24]);
+        stage.send(0, execute("command-line"));
+        stage.send(0, text_input("focus-"));
+        stage.press("C-n");
+        let text = stage.text();
+        let panel = stage.models[0].panel(stage.focused(0)).unwrap().clone();
+        assert_eq!(panel.anchor, iota_protocol::PanelAnchor::EchoArea);
+        let candidates = panel_row_text(&panel);
+        let row = candidates
+            .iter()
+            .position(|row| row.starts_with("focus-next "));
+        let row = row.unwrap_or_else(|| panic!("{candidates:?}"));
+        assert_ne!(row, 0);
+
+        let left = MouseKind::Press(MouseButton::Left);
+        stage.send(0, panel_click(&panel, row as u32, left, Modifiers::NONE));
+        assert_eq!(stage.models[0].status(), "M-x focus-next");
+        assert!(stage.models[0].panel(stage.focused(0)).is_none());
+        // The line is not run, and stays open for its arguments.
+        stage.send(0, text_input("!"));
+        assert_eq!(stage.models[0].status(), "M-x focus-next!");
+        assert_eq!(stage.text(), text);
     }
 
     #[test]

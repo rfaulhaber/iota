@@ -422,8 +422,10 @@ fn draw_layout(
             client.panel(window.view),
             display,
         );
+        // Several windows can show the focused view, and not all of them its
+        // caret.
         if focused {
-            focused_cursor = cursor;
+            focused_cursor = cursor.or(focused_cursor);
         }
     }
 

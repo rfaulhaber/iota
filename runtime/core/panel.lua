@@ -92,6 +92,10 @@ function iota.panel.show(view, spec)
   assert(type(spec) == "table", "panel.show: spec must be a table")
   assert(type(spec.producer) == "string" and spec.producer ~= "",
     "panel.show: spec.producer must be a non-empty string")
+  -- `panel-click` hands that producer's clicks to the popup, so they would
+  -- never reach this panel's `on_click`.
+  assert(spec.producer ~= "completion", 'panel.show: the producer name '
+    .. '"completion" is the completion popup\'s, which has a panel of its own')
   check_anchor(spec.anchor)
   check_rows(spec.rows)
   assert(spec.selected == nil

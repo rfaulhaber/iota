@@ -935,12 +935,13 @@ end
 -- over `ctx.view` like `page_motion`, since the target depends on the
 -- viewport, not just the buffer. A count on `H`/`L` is the Nth line from the
 -- top/bottom (clamped into the viewport); `M` ignores it. Linewise as
--- operator motions.
+-- operator motions. The viewport is the next one to be drawn: a page before
+-- them in a macro is not on screen yet.
 local function viewport_motion(view, which)
   return function(buf, _head, count)
     local vp = view:viewport()
     local last = iota.vim.last_line(buf)
-    local top = vp.top_line
+    local top = vp.next_top_line
     local bottom = math.min(top + vp.height - 1, last)
     local line
     if which == "H" then line = math.min(top + count - 1, bottom)

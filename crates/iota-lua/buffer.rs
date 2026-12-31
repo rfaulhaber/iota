@@ -653,20 +653,9 @@ impl UserData for BufferHandle {
             crate::view::commit_save(lua, token)
         });
 
-        // Close the buffer, discarding every view on it. Detaches from the
-        // LSP ledger first (didClose) when attached. Idempotent: closing a
+        // Close the buffer, discarding every view on it. Idempotent: closing a
         // dead handle is a no-op.
-        methods.add_method("close", |lua, this, ()| {
-            crate::lsp::buffer_closed(lua, this.id);
-            crate::syntax_jobs::forget(lua, this.id);
-            crate::decorations::remove(lua, this.id);
-            crate::display::forget(lua, this.id);
-            let mut editor = lua
-                .app_data_mut::<Editor>()
-                .ok_or_else(|| mlua::Error::external("editor not initialized"))?;
-            editor.close_buffer(this.id);
-            Ok(())
-        });
+        methods.add_method("close", |lua, this, ()| close(lua, this.id));
 
         // Every live view on the buffer, whichever client owns it, sorted by
         // id — the view set is a hash set, and a caller that walks it (a
@@ -1050,6 +1039,21 @@ impl UserData for BufferHandle {
             count.into_lua_multi(lua)
         });
     }
+}
+
+/// Close buffer `id` and drop what the engine keeps for it elsewhere. An
+/// attached one is detached from its language server first (`didClose`), which
+/// still reads it. No app data may be borrowed.
+pub(crate) fn close(lua: &mlua::Lua, id: BufferId) -> mlua::Result<()> {
+    crate::lsp::buffer_closed(lua, id);
+    crate::syntax_jobs::forget(lua, id);
+    crate::decorations::remove(lua, id);
+    crate::display::forget(lua, id);
+    let mut editor = lua
+        .app_data_mut::<Editor>()
+        .ok_or_else(|| mlua::Error::external("editor not initialized"))?;
+    editor.close_buffer(id);
+    Ok(())
 }
 
 /// Parse a search spec table (docs/search.org §2.1). A query-builder object

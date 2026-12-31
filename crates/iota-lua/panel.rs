@@ -1147,7 +1147,15 @@ mod tests {
         let (runtime, _, _view) = setup("ab\n");
         for (spec, needle) in [
             (r#"{ anchor = "echo", rows = { "r" } }"#, "producer"),
+            (
+                r#"{ producer = "completion", anchor = "echo", rows = { "r" } }"#,
+                "\"completion\" is the completion popup's",
+            ),
             (r#"{ producer = "x", rows = { "r" } }"#, "anchor"),
+            (
+                r#"{ producer = "x", anchor = { line = -1, col = 0 }, rows = { "r" } }"#,
+                "anchor",
+            ),
             (
                 r#"{ producer = "x", anchor = "nowhere", rows = { "r" } }"#,
                 "anchor",

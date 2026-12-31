@@ -1468,7 +1468,8 @@ mod tests {
         }
     }
 
-    /// Whatever the size, a wrapped window is painted and takes a click.
+    /// Whatever the size, a wrapped window is painted, and a click on its text
+    /// puts the caret on the row under the mouse.
     #[test]
     fn no_wrapped_window_is_too_small() {
         let lines = ["日本 a\tb\u{1b}", "", "   ", "e\u{301}\u{200b}x"];
@@ -1494,13 +1495,80 @@ mod tests {
                             assert!(shown.is_some(), "{at}: {line},{column}");
                         }
                     }
-                    for y in 0..rows {
-                        for x in 0..columns {
-                            painted.click(x, y);
+                    // First with the panel over some of the rows.
+                    for _ in 0..2 {
+                        for (x, y) in (0..rows).flat_map(|y| (0..columns).map(move |x| (x, y))) {
+                            let at = format!("{at}: a click on {x},{y}");
+                            assert_click_lands(&mut painted, (x, y), lines.len() as u64, &at);
                         }
+                        painted.apply(vec![ServerNotification::PanelClose { view }]);
+                        painted.repaint();
                     }
                 }
             }
+        }
+    }
+
+    /// Click on cell `(x, y)`, move the caret as the server would, and check
+    /// that this is the row it is on. The text has `lines` lines.
+    fn assert_click_lands(painted: &mut Painted, (x, y): (u16, u16), lines: u64, at: &str) {
+        let sent = painted.click(x, y);
+        let [ClientNotification::Mouse(click)] = &sent[..] else {
+            assert!(
+                matches!(sent[..], [ClientNotification::PanelClick { .. }]),
+                "{at}: {sent:?}"
+            );
+            let panel = painted.display.panel(gallery::VIEW).unwrap();
+            assert!(panel.rect.contains((x, y).into()), "{at}");
+            return;
+        };
+        let state = painted.client.view(gallery::VIEW).unwrap();
+        let mut delta = delta_of(caret_at((click.line, click.col.into())));
+        delta.place = Place {
+            following: false,
+            ..state.place
+        };
+        if click.line >= lines {
+            assert_eq!(click.col, 0, "{at}, past the end");
+            return;
+        }
+        painted.apply(vec![ServerNotification::ViewDelta(delta)]);
+        let row = caret_row(&painted.client, &painted.display);
+        assert_eq!(row, Some(y.into()), "{at}: {click:?}");
+    }
+
+    /// The one position a view has is laid out for the narrower window. In the
+    /// wider one its first row can be past the caret's, and which of the two is
+    /// painted last must not decide whether there is a caret.
+    #[test]
+    fn a_caret_that_one_of_two_windows_shows_is_shown() {
+        let view = gallery::VIEW;
+        let line = "word ".repeat(20);
+        let narrow = window(1, view, (0, 0), (11, 5));
+        let wide = window(2, view, (0, 5), (26, 5));
+        for windows in [vec![narrow, wide], vec![wide, narrow]] {
+            let hints = vec![ViewHint::Wrap, ViewHint::NoLineNumbers];
+            let messages = vec![
+                info(view, hints),
+                snapshot(view, &[&line]),
+                ServerNotification::LayoutUpdate(Layout {
+                    windows: windows.clone(),
+                    focused: view,
+                }),
+            ];
+            let mut painted = Painted::showing(messages, (26, 11));
+            // To the end of the line, and back up to the narrow window's first
+            // row.
+            for column in [99, 60] {
+                let mut delta = delta_of(caret_at((0, column)));
+                delta.place = Place {
+                    following: true,
+                    ..painted.client.view(view).unwrap().place
+                };
+                painted.apply(vec![ServerNotification::ViewDelta(delta)]);
+                painted.repaint();
+            }
+            assert_eq!(painted.caret(), (1, 0), "{windows:?}");
         }
     }
 

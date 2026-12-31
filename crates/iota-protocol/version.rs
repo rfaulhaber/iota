@@ -112,6 +112,17 @@ mod tests {
         assert!(!ProtocolVersion::new(0, 1).is_compatible_with(ProtocolVersion::new(1, 0)));
     }
 
+    #[test]
+    fn a_version_has_what_came_with_its_major_up_to_its_minor() {
+        let version = ProtocolVersion::new(3, 1);
+        assert!(version.at_least(3, 0));
+        assert!(version.at_least(3, 1));
+        assert!(!version.at_least(3, 2));
+        // Another major is another protocol, not a later stage of this one.
+        assert!(!version.at_least(2, 0));
+        assert!(!version.at_least(4, 0));
+    }
+
     /// The wire 1.0 ships. A bump is the deliberate act described above, and
     /// updates this test with it.
     #[test]

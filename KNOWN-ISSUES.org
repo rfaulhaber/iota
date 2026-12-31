@@ -128,6 +128,10 @@ The GUI shapes a line whole each time it changes, whether the line wraps or not 
 
 With =display.wrap= on, a page begins or ends with a line that was on the page before, so no text is passed over (=docs/display.org= DV-16). A paragraph that takes more rows than the window has is the exception: a page down shows its first rows, the next one begins with the line after it, and a page up shows its last rows. The rows between are reached with the wheel, or by moving the caret into them. The same goes for a page up while the selection grows upward in vim's visual-line state, where the caret stays at the start of its line. The fix is a page counted in rows, which only the client knows.
 
+* TODO One view in two windows of different widths wraps for the narrower one
+
+A view has one scroll position per client, a line and how many of that line's rows are scrolled off, and it is laid out for the narrower of the windows that show the view. In the wider window the same line breaks into fewer rows, so it can begin further down in the text than the narrower one, and the caret can be out of sight there. No ordinary command opens such a layout: =split= gives the second window a view of its own (=docs/display.org= DV-14). The fix is a position per window instead of per view, or one kept as a character of the line.
+
 * TODO A wrapped line can break inside an emoji in the GUI
 
 An emoji of several parts, such as a family joined by zero-width joiners, is one character to the editor. A font without a picture for the whole draws the parts next to each other, and where a row has no room for all of them the GUI breaks the line between two (=docs/display.org= DV-8 wants it whole). The caret and a click treat it as one character, on its first row. The breaks are the text library's (cosmic-text), which goes by glyphs when a word does not fit in a row and has no way to keep some together. The fix is there, or a font that has the picture.

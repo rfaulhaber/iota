@@ -74,10 +74,21 @@ function iota.project.__has_session(client)
   return sessions[client] ~= nil
 end
 
--- The buffer of `client`'s results window, or nil when it has none.
-function iota.project.__results_buffer(client)
-  local session = sessions[client]
-  return session and owns_buffer(session) and session.buffer or nil
+-- Whether the next fill goes into `session`'s window. It may be off the screen
+-- with its view still open, when that is the view the client began with.
+local function is_refillable(ctx, session)
+  if not owns_buffer(session) then return false end
+  for _, view in ipairs(iota.window.views(ctx)) do
+    if view:id() == session.view:id() then return true end
+  end
+  return false
+end
+
+-- The buffer that the client's next results will replace the text of, or nil
+-- when they will open a window of their own.
+function iota.project.__results_buffer(ctx)
+  local session = sessions[ctx.client]
+  return session and is_refillable(ctx, session) and session.buffer or nil
 end
 
 -- Pull the next batch off the walker, parking until the job's next push.
@@ -122,7 +133,8 @@ local function begin_session(ctx, opts)
   local name = opts and opts.name or "Results"
   local previous = sessions[ctx.client]
   if previous then
-    if owns_buffer(previous) and iota.window.focus_view(ctx, previous.view:id()) then
+    if is_refillable(ctx, previous) then
+      iota.window.focus_view(ctx, previous.view:id())
       previous.generation = previous.generation + 1
       if previous.handle then previous.handle:cancel() end
       local buf = previous.buffer

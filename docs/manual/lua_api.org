@@ -803,7 +803,8 @@ A panel is a transient box anchored to a text position or the echo
 line, drawn by the client: hover, signature help, picks and which-key
 go through it; completion has its own.
 - ~iota.panel.show(view, spec)~ :: Show ~spec.producer~'s panel on
-  ~view~, replacing its previous one. ~spec.anchor~ is
+  ~view~, replacing its previous one. The name "completion" is taken by
+  the completion popup and raises. ~spec.anchor~ is
   ~{ line, col }~, ~{ offset }~ or "echo"; ~spec.rows~ a list of
   strings or of ~{ text, group }~ span lists; ~selected~ the 0-based
   row to mark, which is filled across the panel's width in the group
@@ -815,7 +816,9 @@ go through it; completion has its own.
   ~on_click(ctx, row, col)~ runs as a command when a row is clicked with
   the left button, ~row~ being the 0-based index into ~rows~ and ~col~
   the 0-based character in the row's text, or the text's length for a
-  click past it. Returns true, or false when the view is gone.
+  click past it. All these numbers count from 0, and a negative one in
+  ~anchor~ or ~selected~ raises instead of counting from the end.
+  Returns true, or false when the view is gone.
 - ~iota.panel.close(view, producer)~ :: Close ~producer~'s panel.
   Returns whether there was one.
 - ~iota.panel.active(view)~ :: The producer whose panel ~view~ shows,

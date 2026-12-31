@@ -1150,7 +1150,7 @@ end, {
 -- for unsaved changes, name; `<cr>` shows that buffer in the window the list
 -- came from. The buffer that the list is about to fill has no row.
 iota.command.define("list-buffers", function(ctx)
-  local results = iota.project.__results_buffer(ctx.client)
+  local results = iota.project.__results_buffer(ctx)
   local lines = {}
   for _, e in ipairs(iota.buffer.list()) do
     if not (results and results:id() == e.buffer:id()) then
