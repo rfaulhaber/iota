@@ -224,14 +224,47 @@ local function place_rows(buf, rows)
   return selections, primary
 end
 
+-- view id -> `{ wanted, placed, version }` for a view whose text was too short
+-- for the rows it was given: those rows, the ones it got, and the buffer version
+-- they were placed at.
+local displaced = {}
+
+iota.hook.add("view-closed", function(ev)
+  if ev and ev.view then displaced[ev.view:id()] = nil end
+end, { id = "window.displaced.view-closed" })
+
+local function same_rows(a, b)
+  if #a ~= #b then return false end
+  for i, row in ipairs(a) do
+    if row.anchor ~= b[i].anchor or row.head ~= b[i].head then return false end
+  end
+  return true
+end
+
 -- Put `rows` on `view`, placed as above. Returns whether any row was usable.
 local function apply_cursors(view, rows)
-  local selections, primary = place_rows(view:buffer(), rows)
+  local buf = view:buffer()
+  local selections, primary = place_rows(buf, rows)
   if not selections then return false end
   view:set_selections(selections, primary)
+  displaced[view:id()] = not same_rows(selections, rows)
+      and { wanted = rows, placed = cursor_rows(view), version = buf:version() }
+    or nil
   return true
 end
 iota.window.__apply_cursors = apply_cursors
+
+-- The rows `view` was last given when the text could not hold them and neither
+-- it nor the cursors have changed since; otherwise the cursors as they are. A
+-- recovery puts back the longer text a session's positions were taken in, and
+-- the file on disk has only cut them short.
+function iota.window.__wanted_cursors(view)
+  local now, held = cursor_rows(view), displaced[view:id()]
+  if held and held.version == view:buffer():version() and same_rows(held.placed, now) then
+    return held.wanted
+  end
+  return now
+end
 
 -- buffer id -> the cursor set a window last left it with:
 -- `{ primary = <index>, cursors = { { anchor = <mark>, head = <mark>, kind } } }`.
