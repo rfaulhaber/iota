@@ -13,6 +13,7 @@ pub mod gallery;
 pub mod gutter;
 pub mod layout;
 pub mod panel;
+pub mod wrap;
 
 use std::borrow::Cow;
 use std::cell::Cell;
