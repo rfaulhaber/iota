@@ -80,11 +80,12 @@ iota.mode.define("markdown", {
 #+end_src
 
 ~activate~ is either a table of ~extensions~ and a ~shebang~ pattern
-or a function of ~{ path, first_line }~. The ~settings~ apply as the
-buffer-local layer while the mode is active; the ~keybindings~ sit
-between the state's map and base. ~iota.mode.active(buffer)~ lists
-what is on, and ~iota.mode.enter~ / ~iota.mode.exit~ switch one by
-hand.
+or a function of ~{ path, extension, first_line, buffer }~. While the
+mode is active, its ~settings~ rank below the buffer's own values and
+above the workspace's; the ~keybindings~ sit between the state's map
+and base. ~iota.mode.active(buffer)~ lists what is on.
+~iota.mode.enter~ and ~iota.mode.exit~ only run a mode's hook and
+event; they do not change what is on.
 
 * Hooks
 A hook is a typed event with handlers that run in order. The editor declares the events it fires, and the table in [[file:configuration.org][Configuration]] lists them with their payloads. An extension can declare its own:

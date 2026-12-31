@@ -24,7 +24,7 @@ After sending input it blocks until the server's render for that input arrives, 
 
 While idle it checks for server messages every 100 ms, which is how output from background work appears. Right after an input it waits only 2 ms, because renders of other windows arrive just behind the focused one.
 
-The screen is painted only when the client's state has changed, since a frame costs as much as its lines are long. Before painting, the client fits each window to its text and reports the position to the server (=docs/display.org=). It waits for at most four answers, so a busy server cannot hold up the screen.
+The screen is painted only when the client's state has changed or something else drew over it (a resize, a prompt, a clipboard write), since a frame costs as much as its lines are long. Before painting, the client fits each window to its text and reports the position to the server (=docs/display.org=). It waits for at most four answers per window, so a busy server cannot hold up the screen.
 
 * Keys
 The client passes keys on without interpreting them, and the server's keymaps decide what they mean. It sends presses and repeats and ignores releases.
@@ -40,7 +40,7 @@ A paste from the terminal arrives as one block. Line endings are turned into LF,
 
 * Mouse
 - A left click moves the caret to that position and focuses the window. A click in the gutter goes to the start of the row, a click past the end of a line goes to its end, and a click below the text goes to the start of the last line.
-- The wheel scrolls the window under the pointer by three rows. It moves neither the caret nor the focus.
+- The wheel scrolls the window under the pointer by three rows. It moves neither the caret nor the focus. Outside every window, as on the bottom row, it scrolls the focused one.
 - A panel covers the text under it. A plain left click on one of its rows is sent as =PanelClick=, and other mouse input over a panel is ignored.
 
 Clicks on a status row, other buttons, drags, releases and the horizontal wheel are ignored.
@@ -51,7 +51,7 @@ Each window in the server's layout shows the lines the client has cached for its
 The bottom row of the screen shows the message if there is one, and the status text otherwise. The client clears a message after five seconds. When there are two or more windows, each also has its own status row with the buffer's name, its file name, or =[scratch]=. The focused window's row is in reverse video.
 
 ** Gutter and text
-The gutter holds right-aligned line numbers and one cell for a sign. With numbers it is at least four cells wide and grows as they do. A view can turn numbers off, which leaves the sign cell. Rows past the end of the buffer show a dim =~= when line numbers are on. A window too narrow for the gutter and one cell of text has no gutter.
+The gutter holds right-aligned line numbers and one cell for a sign. With numbers it is at least four cells wide and grows as they do. A view can turn numbers off, which leaves the sign cell. Rows past the end of the buffer show a dim =~= when line numbers are on. A window too narrow for the gutter and one cell of text has no gutter, and neither has a view drawn as a cell grid.
 
 Tabs are expanded to the next tab stop. Control characters are written out (=^[=, =<9b>=), so text from a file can never act on the terminal. Widths are measured per grapheme cluster, and a style that starts inside a cluster is moved to its edge. The server gives columns in Unicode scalar values, and the client turns them into cells. A click maps back to the first column of the cluster.
 
@@ -111,7 +111,7 @@ Each client has its own tree. Lua sends the server one rectangle per window, as 
 - =iota.window.focus_next(ctx)= goes round the windows in tree order. =iota.window.focus_direction(ctx, dir)= goes to the nearest window =left=, =right=, =up= or =down=.
 - =iota.window.focus_view(ctx, view_id)=, =iota.window.focused(ctx)= and =iota.window.views(ctx)= find and select windows.
 
-The window code never closes a view itself. The server closes a view once no client shows it, except the primary view (=docs/protocol.org=), and runs the =view-closed= hook. The buffer stays open.
+The window code never closes a view itself. The server closes a view once no client shows it, except the primary view and the one a mirroring client returns to (=docs/protocol.org=), and runs the =view-closed= hook. The buffer stays open.
 
 ** Commands and keys
 | Command                        | vim                  | emacs   |
@@ -134,7 +134,7 @@ The window code never closes a view itself. The server closes a view once no cli
 ** Buffers in a window
 Changing the buffer a window shows gives the window a new view. The carets of the buffer left behind are remembered as marks, so the next window to show it starts there. Each window also remembers its previous buffer.
 
-The commands are =buffer [name or number]= (vim =:b=, emacs =C-x b=), =buffer-alternate= (vim =C-^=), =buffer-next=, =buffer-prev=, =kill-buffer [name] [!]= and =list-buffers= (vim =:ls=, emacs =C-x C-b=). When a buffer on screen is closed, the windows showing it are removed. A client's last window stays and moves to its previous buffer, the next buffer or a new scratch buffer.
+The commands are =buffer [name or number]= (vim =:b=, emacs =C-x b=), =buffer-alternate= (vim =C-^=, which arrives here as =C-6= and is bound as that too), =buffer-next=, =buffer-prev=, =kill-buffer [name] [!]= and =list-buffers= (vim =:ls=, emacs =C-x C-b=). =kill-buffer= refuses a modified buffer without =!=. It keeps every window: each one showing the buffer goes to its previous buffer, or else to the next open buffer or a new scratch buffer. When Lua closes a buffer with =buf:close()=, a split loses the windows showing it, and a client's last window stays and moves on in the same way.
 
 The jump list is described in =docs/keybinding_packages.org=.
 

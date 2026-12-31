@@ -43,7 +43,7 @@ Regex patterns use the syntax of the Rust =regex= crate, which has no look-aroun
 
 =by_line= treats the text as a list of lines, as sed and vim's =:s= do. Each line's content, without its line ending, is matched separately. So =\s+$= cannot run into the next line, and the empty text after a final newline is not a line. Whole lines are used as context whatever the range is, so a match must start inside the range but may end past it on the same line.
 
-A pattern that spells a newline (=\n=, or a literal newline character, outside a character class) is run over the text as a whole instead, beginning at the start of the range's first line. A match still has to start inside the range, and may end anywhere after it. In such a pattern =\n= matches any line ending, while =\s=, =\D=, =\W= and negated classes do not match newlines, so only a spelled newline crosses a line. Replacing a match never removes the newline that ends the buffer.
+A pattern that spells a newline (=\n=, or a literal newline character) is run over the text as a whole instead, beginning at the start of the range's first line. A match still has to start inside the range, and may end anywhere after it. In such a pattern =\n= matches any line ending (inside a character class only a LF), while =\s=, =\D=, =\W= and negated classes do not match newlines, so only a spelled newline crosses a line. Replacing a match never removes the newline that ends the buffer.
 
 ** First match per line
 
@@ -147,7 +147,7 @@ Canceling restores the cursors the search started with and removes the highlight
 
 ** Repeating a search
 
-=search-next= and =search-prev= repeat the last accepted search from the primary cursor. =search-next= goes in that search's direction and =search-prev= against it. They take a count, wrap around with =(wrapped)= in the status line, and search the buffer again each time, so edits are taken into account. With no earlier search they report =no previous search=.
+=search-next= and =search-prev= repeat the open search, or else the last accepted one, from the primary cursor. =search-next= goes in that search's direction and =search-prev= against it. They take a count, wrap around with =(wrapped)= in the status line, and search the buffer again each time, so edits are taken into account. With no earlier search they report =no previous search=.
 
 =iota.search.config.rest= is a function =rest(buf, pos)= for a package whose cursor cannot stay everywhere it is put (vim's cannot sit past a line's last character). When =select= is false, a forward search treats a match that would leave the cursor where it already is as the current one, so vim's =n= moves past a match of =$= instead of finding it again.
 
@@ -171,7 +171,7 @@ The scan runs on a snapshot of the buffer. Each view has at most one pending sca
 
 ** Replace all
 
-=buffer:replace_all= applies every replacement as one batch and one undo step of its own, even right after typing, with cursors and marks following through the edits. If there are more than 10,000 matches it changes nothing and returns =too_many_matches=.
+=buffer:replace_all= applies every replacement as one batch and one undo step of its own, even right after typing (inside an open undo group it joins the group), with cursors and marks following through the edits. If there are more than 10,000 matches it changes nothing and returns =too_many_matches=.
 
 For a buffer over =SEARCH_SYNC_MAX=, =iota.search.replace_all= builds the batch in the background. =buffer:stage_replace= compiles the query and takes a snapshot, the command yields while a worker builds the edits, and =buffer:commit_replace= applies them. =commit_replace= compares the buffer version with the one the edits were built from. If they differ it returns =stale= and the batch is built again, and after three such attempts the command reports that the buffer kept changing. If they match, the handle is brought up to date after the edits, so the command can go on using positions. =C-g= cancels a batch being built. A replacement limited by =in_range= is always done directly.
 
@@ -216,10 +216,10 @@ end
 
 ** What is searched
 
-- The walk uses the =ignore= crate with its default filters: hidden files are skipped, and =.gitignore=, =.ignore= and git's exclude files are respected. Symbolic links are not followed.
+- The walk uses the =ignore= crate with its default filters: hidden files are skipped, and =.gitignore=, =.ignore= and git's exclude files are respected. =.gitignore= and the exclude files count only inside a git repository. Symbolic links are not followed.
 - A file that is open in a buffer is searched as the buffer has it, including unsaved changes. A buffer whose file does not exist on disk is not searched.
 - A file on disk is matched to a buffer by canonical path. When the workspace root is reached through a symbolic link the paths do not match, and open files are read from disk.
-- A file with a NUL byte in its first 8 KiB is taken to be binary and skipped.
+- A file with a NUL byte in its first 64 KiB is taken to be binary and skipped.
 - Bytes that are not UTF-8 are read as U+FFFD.
 
 The walk is bounded as follows:
@@ -227,7 +227,7 @@ The walk is bounded as follows:
 - =PROJECT_ENTRY_CAP= :: 100,000 matching lines in all.
 - =MATCH_CAP= :: 10,000 matches in one file.
 - =PROJECT_FILE_BYTE_CAP= :: a text file over 32 MiB is skipped. Open buffers are searched whatever their size.
-- =ENTRY_TEXT_CAP= :: the preview of a line is cut at 1 KiB.
+- =ENTRY_TEXT_CAP= :: the preview of a line is cut at 1 KiB, and matches that end past the cut are left out of =ranges=.
 
 Reaching one of the first three marks the results as clipped, which the status line shows. The total size of all files read is not bounded. Files are read in 64 KiB chunks, with a cancellation check between chunks.
 
@@ -268,7 +268,7 @@ These are normal-state keys:
 
 vim sets =keep_highlight= and =smart_case=. =:noh= (or =:nohlsearch=) removes the highlights, and =M-r=, =M-c= and =M-w= switch regex, case and whole word inside the search prompt.
 
-=:[range]s/pattern/replacement/[flags]= takes a regex in the engine's syntax and matches line by line. The flags are =g= (every match on a line), =c= (ask at each match), =i= and =I= (ignore or keep case) and =n= (count only). An empty pattern reuses the last search pattern and its switches. A =:s= with a pattern is case-sensitive unless =i= is given, because smart case does not apply to it. The ranges and replacement escapes are listed in =docs/manual/keys_vim.org=.
+=:[range]s/pattern/replacement/[flags]= takes a regex in the engine's syntax and matches line by line. The flags are =g= (every match on a line), =c= (ask at each match), =i= and =I= (ignore or keep case) and =n= (count only). =&= is accepted and does nothing. An empty pattern reuses the last search pattern and the switches that were set for it. Smart case never applies to =:s=, so it is case-sensitive unless =i= is given or the reused search had its case switch on. The pattern becomes the last search, so =n= continues it. The ranges and replacement escapes are listed in =docs/manual/keys_vim.org=.
 
 ** cua
 

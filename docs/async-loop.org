@@ -21,7 +21,7 @@ A server with no listener stops when every client has left. A daemon keeps runni
 
 ** Stopping
 
-When the server stops, it flushes the crash-recovery journals and waits up to 5 s for file writes in flight, so that a save followed at once by a quit is not lost. It then reports any unsaved text no journal could keep, and shuts the language servers down last. Reads in flight are dropped. A single client leaving never waits.
+When the server stops, it writes the crash-recovery journals and waits for the file writes in flight, so that a save followed at once by a quit is not lost. It does this twice, waiting at most 5 s each time, because the second round removes journals that the first round's writes made unnecessary. It then reports any unsaved text no journal could keep, and shuts the language servers down last. Reads in flight are dropped. A single client leaving never waits.
 
 * Wake sources
 
@@ -54,7 +54,7 @@ The coroutine resumes with what the effect produced. A prompt or clipboard read 
 
 The buffer may have changed while a command was parked. Positions taken before the yield raise =E_STALE= when used, and marks remap across edits (=DESIGN.org= §4). A Lua error in a resumed command is reported to the command's owner and ends the command.
 
-=iota.command.spawn(fn)= queues a function that runs as a command at the end of the current segment. Code that cannot yield, such as a hook fired from Rust, uses it to start asynchronous work.
+=iota.command.spawn(fn)= queues a function that runs as a command at the end of the current segment. Code that cannot yield, such as a hook fired from Rust, uses it to start asynchronous work. An error the function raises before it first yields is only logged.
 
 * Segments
 
@@ -105,7 +105,7 @@ A reply to a prompt or clipboard request is accepted only from the connection th
 
 ** Disconnects
 
-When a connection goes, the =client-detach= hook fires, requests waiting on it resolve with =nil=, and its views are closed except the primary view and those another client uses. The hook handler runs as a command with no owner. It may park, but it cannot prompt, inject keys, cancel or shut the server down; those are dropped with a warning.
+When a connection goes, the =client-detach= hook fires, requests waiting on it resolve with =nil=, and its views are closed except the primary view and those another client uses. The hook handler runs as a command with no owner. It may park. A quit, shutdown or cancel it asks for is dropped with a warning. It must not prompt, use the clipboard or inject keys: those stay queued and go to the owner of the next segment.
 
 Commands the client had parked keep running, so that a save is not lost because a terminal closed. Their later status messages go nowhere. A client that stops reading its socket is evicted and handled the same way.
 
@@ -146,7 +146,7 @@ A finished tree replaces the old one, with the edits made meanwhile replayed ont
 
 * File reads and writes
 
-A command reads or writes a file in three steps. A synchronous primitive stages the operation and returns a token, the command yields, and on resumption another primitive applies the result. The bytes stay in Rust, so a large file never becomes a Lua string, and the buffer changes only on the loop thread. =iota.fs= is the exception: it hands whole files to Lua for the editor's own state, such as sessions and recovery journals.
+A command reads or writes a file in three steps. A synchronous primitive stages the operation and returns a token, the command yields, and on resumption another primitive applies the result. The bytes stay in Rust, so a large file never becomes a Lua string, and the buffer changes only on the loop thread. =iota.fs= is the exception: it hands whole files to Lua for the editor's own state, such as session files.
 
 ** Lua functions
 
@@ -161,16 +161,16 @@ iota.fs.remove(path)             -- true, or nil, { code, message }
 
 These park, so they raise when called where nothing can yield (the top level of =init.lua=, or a hook that Rust fires outside a command), before anything is staged. Relative paths resolve against the server's working directory. The staging primitives (=stage_save=, =commit_save=, =stage_read=, =apply_load=) are also methods on views and buffers; language server workspace edits use the buffer forms.
 
-| Function           | Error codes                                                                           |
-|--------------------+---------------------------------------------------------------------------------------|
-| =iota.io.save=     | =lossy_load=, =no_path=, =save_in_flight=, =io_write=, =changed_on_disk=, =read_only= |
-| =iota.io.edit=     | =io_read=, =io_apply=                                                                 |
-| =iota.io.list_dir= | =io_list=, =unavailable=                                                              |
-| =iota.fs.read=     | =not_found=, =fs_read=, =unavailable=                                                 |
-| =iota.fs.write=    | =write_in_flight=, =fs_write=, =unavailable=                                          |
-| =iota.fs.remove=   | =write_in_flight=, =fs_remove=, =unavailable=                                         |
+| Function           | Error codes                                                                                        |
+|--------------------+----------------------------------------------------------------------------------------------------|
+| =iota.io.save=     | =lossy_load=, =no_path=, =save_in_flight=, =io_write=, =changed_on_disk=, =read_only=, =no_buffer= |
+| =iota.io.edit=     | =io_read=, =io_apply=, =no_view=                                                                   |
+| =iota.io.list_dir= | =io_list=, =unavailable=                                                                           |
+| =iota.fs.read=     | =not_found=, =fs_read=, =unavailable=                                                              |
+| =iota.fs.write=    | =write_in_flight=, =fs_write=, =unavailable=                                                       |
+| =iota.fs.remove=   | =write_in_flight=, =fs_remove=, =unavailable=                                                      |
 
-=iota.fs.read= takes regular UTF-8 files of at most 4 MiB. =iota.fs.write= creates missing parent directories with mode =0o700= and writes the file =0o600=. With =opts.backup=, a file already there is first renamed to =<path>.bak= (or =.bak2= and so on).
+=no_buffer= and =no_view= mean that the buffer or view was closed while the job ran. =iota.fs.read= takes regular UTF-8 files of at most 4 MiB. =iota.fs.write= creates missing parent directories with mode =0o700= and writes the file =0o600=. With =opts.backup=, a file already there is first renamed to =<path>.bak= (or =.bak2= and so on).
 
 ** Saving
 
@@ -216,7 +216,7 @@ The file watcher and its reload policy are covered in =docs/workspaces_sessions.
 
 =C-g= runs an ordinary command, =cancel=. Nothing has to be interrupted, because a command that yielded has already left the keystroke path. =cancel= drops the view's half-typed operator, calls =iota.cancel_pending()= and shows =Quit=.
 
-=runtime/base= binds =C-g= to =cancel=, and no key is fixed in Rust. The command line, incremental search, the replace prompt, the completion menu, language server code actions and surround's read state bind =C-g= to their own local cancel instead. When a key sequence is half typed, the first =C-g= abandons it and the second runs =cancel=. While a client shows a prompt, the client handles keys: =Esc= or =C-g= declines it, and the command resumes with =nil=.
+=runtime/base= binds =C-g= to =cancel=, and no key is fixed in Rust. emacs binds it to =keyboard-quit=, which also clears the mark and a pending universal argument. The command line, incremental search, the replace prompt, the completion menu, language server code actions and surround's read state bind =C-g= to their own local cancel instead. When a key sequence is half typed, the first =C-g= abandons it and the second runs =cancel=. While a client shows a prompt, the client handles keys: =Esc= or =C-g= declines it, and the command resumes with =nil=.
 
 At the end of the segment that asked, the sweep does the following.
 
@@ -224,7 +224,7 @@ At the end of the segment that asked, the sweep does the following.
 2. Discards functions queued by =iota.command.spawn= and queued macro keys.
 3. Forgets command ownership and waiting prompts, so a late reply does nothing.
 4. Clears project search, replace and buffer-word jobs.
-5. Drops staged file reads and results. A write already running finishes. If it was a save to the buffer's own file, the new file's identity is recorded, so the watcher does not take it for another program's change, but the buffer stays modified. A canceled save-as leaves the buffer's path alone.
+5. Drops staged file reads and results. A write already running finishes. If it was a save to the buffer's own file, the watcher does not take it for another program's change, but the buffer stays modified and the next save may ask about overwriting the file. A canceled save-as leaves the buffer's path alone.
 6. Cancels unanswered language server requests and closes buffers a workspace edit had loaded.
 7. Closes completion sessions and panels.
 

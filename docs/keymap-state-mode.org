@@ -47,7 +47,7 @@ A state is a named input mode of a view, such as =insert= or vim's =normal=. The
 
 ** Transitions and hooks
 
-=view:set_state= calls no hook itself, because a hook run inside it could not yield and could recurse without bound. It records the change, if the name differs. When the command returns or yields, the router runs =on_exit= of the old state and then =on_enter= of the new one, each in its own coroutine, so a hook can yield or change the state again. The router sets the cursor shape between the two, which lets =on_enter= override it. =on_exit= already sees the new state in =ctx.state=. If =on_enter= of state B switches to C, a change from A to B runs exit A, enter B, exit B, enter C. After 32 rounds of hooks that change state again, the router logs a warning and drops the rest, so two states that switch into each other cannot hang the editor. A hook that raises is reported like any command error, and the remaining hooks of that change do not run.
+=view:set_state= calls no hook itself, because a hook run inside it could not yield and could recurse without bound. It records the change, if the name differs. When the command returns or yields, the router runs =on_exit= of the old state and then =on_enter= of the new one, each in its own coroutine, so a hook can yield or change the state again. The router sets the cursor shape between the two, which lets =on_enter= override it. =on_exit= already sees the new state in =ctx.state=. If =on_enter= of state B switches to C, a change from A to B runs exit A, enter B, exit B, enter C. After 32 rounds of hooks that change state again, the router logs a warning and drops the rest, so two states that switch into each other cannot hang the editor. A hook that raises is reported in place of any error of the command, and the hooks still due after that command, =settle= included, do not run.
 
 =settle(ctx)= runs after every dispatch that leaves the view in its state, once the transitions are done. It keeps a rule about the caret that holds whatever command ran: vim's normal state uses it to keep the caret on a line's last character instead of past it. For a command that yields, it runs after the first segment and not after later ones.
 
@@ -88,7 +88,7 @@ The walk searches these maps in order. They are not merged.
 2. The keymap of each mode active on the buffer, ordered by mode category (=ui=, =completion=, =service=, =language=) and by registration order within a category.
 3. =iota.keymap.base=.
 
-The first map with a complete binding whose =when= passes wins. A false predicate does not consume the key, so the search goes on to the next map. A longer binding in any of the maps, including a lower one, makes the router wait. An =exclusive= state searches only its own map.
+The first map with a complete binding whose =when= passes wins. A false predicate does not consume the key, so the search goes on to the next map. A longer binding in any of the maps, including a lower one, makes the router wait, even if that binding's =when= would turn out false. An =exclusive= state searches only its own map.
 
 * Resolving a key
 
@@ -134,7 +134,8 @@ The which-key panel lists the continuations of a pending sequence after =which_k
 
 A binding is called with a dispatch context, a table that =when= predicates receive too. Predicates must not edit or yield.
 
-- =client=, =view=, =buffer= :: handles for where the key came from.
+- =view=, =buffer= :: handles for where the key came from.
+- =client= :: the number of the client that sent it.
 - =workspace= :: the buffer's workspace.
 - =state= :: the state name.
 - =key=, =text= :: the last token and its text, when there are any.
@@ -168,6 +169,7 @@ A motion can be passed by name or as a function. A find-character motion capture
 - =iota.op.move(ctx, motion)= collapses each cursor to the target.
 - =iota.op.extend(ctx, motion)= moves only the heads, taking in the character an inclusive motion lands on.
 - =iota.op.apply_selection(ctx, name)= runs an operator on each selection, for a selection-first order. Selections are half-open: a package that wants the character under the head included, as vim's visual mode does, grows the head itself.
+- =iota.op.page_motion(ctx, down, opts)= returns the motion that turns a page in a view with wrapped lines, or =nil= when lines do not wrap (=docs/display.org=).
 - =iota.op.region_motion=, =region_textobject=, =region_linewise=, =region_lines= and =lines_of= build and read regions.
 
 ** Operator-pending
@@ -180,7 +182,7 @@ A motion can be passed by name or as a function. A find-character motion capture
 
 * The command line
 
-The prompt is an ordinary state named =command-line=, so line editing happens on the server like all other key handling. =iota.commandline.enter(ctx, prefix, opts)= opens it and shows the prefix, =:= by default. Printable keys and committed text are appended to a line kept for the view. =<cr>= submits, =<esc>= or =C-g= cancels, =<bs>= deletes the last grapheme and cancels on an empty line, =<tab>=, =C-n= and =C-p= work the completion list, and =<up>= and =<down>= walk the history. The state is exclusive.
+The prompt is an ordinary state named =command-line=, so line editing happens on the server like all other key handling. =iota.commandline.enter(ctx, prefix, opts)= opens it and shows the prefix, =:= by default. Printable keys and committed text are appended to a line kept for the view. =<cr>= submits, or accepts the selected row of an open completion list. =<esc>= or =C-g= closes the completion list if it is open and otherwise cancels. =<bs>= deletes the last grapheme and cancels on an empty line, =<tab>=, =C-n= and =C-p= work the completion list, and =<up>= and =<down>= walk the history. The state is exclusive.
 
 On submit, the default parser takes the first word as the command name and splits the rest into arguments. A package can pass its own parser in =opts.parse=. The view goes back to =normal= if a package defines that state, and otherwise to the state it came from, and then the command runs. An empty line cancels, and an unknown name is reported. =docs/commands.org= describes command parameters and the prompts that read them, and =docs/completion.org= the completion list. A question that the server puts to the client, through =iota.prompt=, is a different mechanism.
 
@@ -214,79 +216,12 @@ The Lua files are embedded in the binary with =include_str!=. =keymap::install= 
 | Repeat              | =.=                      | none                     | none                    | a package function                        |
 | Commands by name    | =:=                      | =M-x=                    | =M-x=                   | =iota.commandline=, =iota.command=        |
 
-* The vim package
+* The bundled packages
 
-** States and operators
-
-The states are =normal= (the default), =insert=, =visual=, =visual-line=, =visual-block=, =operator-pending=, =replace= and =vim-replace-char=. The operators are =d=, =c=, =y=, =>=, =<=, ===, =gu=, =gU= and =g~=. A doubled key takes lines, as in =dd= and =guu=. The case operators change ASCII letters only. =cw= also deletes the space after the word, where vim would keep it.
-
-A motion that fails at the primary cursor cancels the operator (=dfz= with no =z=, or =dj= on the last line), so =c= does not start inserting. A failure at any other cursor skips that cursor.
-
-=:= opens the command line with vim's ex grammar (=runtime/vim/ex.lua=): ranges, =:s= and the aliases =w=, =write=, =e=, =q=, =sp= and =vs=.
-
-** Repeating with a period
-
-=.= repeats the last change at the current cursors. Operators that change text, =x=, =X=, =~=, =r=, =J=, paste, and insert and replace sessions are changes. Yank is not. The record is a function that rebuilds the region at each cursor, not the keys typed. An extension records its own change with =iota.vim.repeatable(ctx, replay)=.
-
-A change operator and the text typed after it are one undo step. A change that goes on to insert records the text as it is typed, so motion during the session or an edit by another cursor cannot pull text that was already there into the record. Moving the caret or pressing =<del>= during the session drops the typed text, and only the change before it repeats. Arrow keys also start a new undo step. Accepting a completion updates the recorded text, or drops it when the completion reaches back before what was typed. A replay is one undo step.
-
-The register of a change is part of its record, and a register typed before =.= replaces it. A count typed before =.= has no effect.
-
-After a characterwise visual operator, =.= covers as many characters from the caret as the primary selection held. A selection within one line that does not fit on the current line does nothing. After a linewise or block operator it covers the same number of lines, or the same size of rectangle.
-
-** Registers
-
-=iota.register.set(name, slots, linewise)= and =get(name)= form a server-wide store. A register holds one string per cursor and a linewise flag. =docs/multiple-cursor-semantics.org= describes how the slots are used. Everything below is vim's use of the store.
-
-- ="= is the unnamed register. Every yank and delete writes it, except one into =_=.
-- =0= holds the last yank into the unnamed register.
-- =1= to =9= keep the last linewise or multiline deletes and changes. A delete within one line goes to =-= instead. Naming a register skips both.
-- =A= to =Z= append to =a= to =z=, slot by slot. If either part is linewise the result is linewise and joined with a newline.
-- =_= discards what is written to it, and reads nothing.
-- =+= and =*= are the client's clipboard and are not stored. The slots are joined with newlines. A client that cannot read the clipboard, such as the TUI, reports =clipboard unavailable= on paste.
-- =.= (last inserted text) and =%= (the buffer's file path) can only be pasted.
-
-A cut that takes nothing leaves the registers as they are.
-
-** Block editing
-
-=C-v= starts a block at the caret. A block is not a kind of selection: the package keeps the two corners as line and byte column, and rebuilds the cursors as one selection per row. Operators, registers, undo and drawing need no case for rectangles. The package remembers which registers hold a block; the store keeps only the linewise flag. =iota.cursors.block_selections(buf, a, b)= does this for any package. Columns are byte columns snapped down to a character boundary. A row that ends before the left edge gets an empty selection at its end, which keeps the rows in step with the register slots (vim skips such rows).
-
-- =h=, =j=, =k=, =l=, =0=, Space, =<bs>= and =<cr>= move the head corner, and the block includes the character under it. =$= extends every row to its own end until a column motion.
-- =d=, =x= and =<del>= delete, =c= and =s= change, =y= yanks, =:= opens the ex line with the block's lines as the range, and =<esc>= or =C-v= leave.
-- After =d= and =y= one caret is left at the top of the block. =c= keeps a caret on every row, so the text appears on all rows as it is typed, and =<esc>= leaves one caret at the top.
-- =I= inserts at the left edge of every row that reaches past it. If none does, the caret goes to the head corner.
-- =A= appends after the right edge of every row and pads short rows with spaces to reach it. After =$= it appends at the end of each row. The padding is part of the same undo step as the text.
-
-Pasting a block register with =p= or =P= puts slot /j/ on the /j/-th line from the caret, at the column after the caret or at it, or at the line's end if the line is shorter. Rows past the end of the buffer are added. With several cursors, each pastes the whole block.
-
-** Marks and jumps
-
-=m= and a character sets a mark at the caret, =`= jumps to it and ='= to the first non-blank of its line. A mark is a buffer mark, so it moves with edits. Each buffer has its own set, and setting a name again frees the old mark. =``= and =''= go back to where the last jump to a mark started. Each such jump records its origin first, so repeating it toggles. =<= and =>= name the ends of the last visual selection, which =gv= reselects. A jump to an unset mark does nothing.
-
-=C-o= and =C-i= (or =<tab>=) walk the jump list of the window (=iota.jumps=). =docs/keybinding_packages.org= describes what adds to it, and the =q= and =@= macros.
-
-** Finding a character
-
-=f=, =t=, =F= and =T= take the character as their argument and search the current line. =f= and =F= land on it, =t= and =T= one short of it. =f= and =t= include the character they land on, and =F= and =T= do not. =;= repeats the last find and =,= repeats it backward without changing what =;= does next. A repeated =t= skips a match that the caret is already against. A find that fails does not move, and cancels a pending operator, so =cfz= does not start inserting. In visual mode the search starts at the highlighted caret. =.= repeats with the same character. Each find is a motion function, so operators, visual mode and counts apply to it as to any motion.
-
-* The cua package
-
-cua is what runs when no configuration loads. It is modeless: it redefines the =insert= state and stays in it. All its bindings are in that state's keymap, so none reaches other packages through =iota.keymap.base=.
-
-- Shift with the arrows, =<home>= or =<end>= extends the selection, and =C-S-<left>= and =C-S-<right>= extend by a word. =C-<left>= and =C-<right>= move by a word, split at white space. Plain arrows and =<esc>= drop the selection. =C-<home>= and =C-<end>= go to the ends of the buffer. =C-a= selects all of it.
-- Typing and pasting replace a selection in one undo step. =<bs>= and =<del>= delete it.
-- =C-c= copies, =C-x= cuts and =C-v= pastes. With nothing selected, copy and cut take the whole line. Copy and cut write to both the system clipboard and the ="= register. =C-v= reads the clipboard and falls back to the register when the client returns nothing, so copy and paste work within a session whatever the client can do. The TUI writes the clipboard (OSC 52) but cannot read it.
-- =C-o= opens a file, =C-q= quits, =C-f= finds, =<f3>= and =S-<f3>= go to the next and previous match, =<f1>= opens help and =M-x= runs a command by name. =M-r=, =M-c= and =M-w= toggle regex, case and whole-word search. =C-s=, =C-z= and =C-y= come from base. =C-q= is an ordinary command run by the server, so a client has no quit key of its own.
-
-When it loads, the status line shows =C-s save · C-o open · C-f find · C-q quit · F1 help=.
+=docs/keybinding_packages.org= describes the vim, emacs and cua packages: their states, operators, registers, repeat, marks and limits.
 
 * Limits
 
-- =.= after a visual operator over several lines repeats the same number of characters, not the same shape.
-- Visual block has no =o= to swap corners, no count on =C-v= and no switching between =v= and =C-v=. Block paste does not pad short rows.
-- vim marks cannot be used as operator motions, and no mark reaches across buffers.
-- cua has no keys for adding cursors and no Shift selection by page.
 - The command line is edited at its end only.
 
 * Tests

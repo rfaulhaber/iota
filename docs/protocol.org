@@ -16,7 +16,7 @@ Three rules keep the two halves apart:
 =--mode= chooses which halves a process runs. The client is the terminal client, the GUI with =--gui=, or with =--debug= a line-oriented client for scripting the server and timing round trips.
 
 - =in-process= (the default) :: the server runs on its own thread and the client on the main thread, joined by channels. The server stops when its last client leaves.
-- =daemon= :: the server alone, listening on a socket. It keeps running with no clients, until a client runs =shutdown=. It ignores a file argument. It removes its socket file when it exits.
+- =daemon= :: the server alone, listening on a socket. It keeps running with no clients, until a client runs =shutdown=. It ignores a file argument. It removes its socket file after a =shutdown=.
 - =connect= :: a client alone, attached to a running daemon. With =--mirror= it shows the same view as another client instead of opening its own.
 
 After the handshake, the bundled binary asks the server to restore the session and open the file argument (=session-restore=). A mirroring client restores nothing and only opens the file, if one was given.
@@ -94,7 +94,7 @@ Only some mouse events have an effect. A left press in =Mouse= runs the =mouse-c
 * Server messages
 | Message          | Kind         | Meaning |
 |------------------+--------------+---------|
-| =ViewSnapshot=   | notification | All the lines of one window, with its scroll position and cursors. |
+| =ViewSnapshot=   | notification | The lines of one window, with its scroll position and cursors. A wrapping view also gets the lines just above and below. |
 | =ViewDelta=      | notification | The lines that changed, with the scroll position and cursors. |
 | =StyleTable=     | notification | New style definitions. |
 | =ViewInfo=       | notification | A view's file path, display name and drawing hints. |
@@ -118,12 +118,12 @@ The errors are =IncompatibleVersion= and =BadRequest= with a reason, for example
 
 * Coordinates
 - Sizes and window rectangles (=Resize=, =LayoutUpdate=) are in cells.
-- Text positions are a 0-based logical line and a column counted in Unicode scalar values from the start of the line. This applies to cursors, mouse events, panel anchors and panel clicks. A client converts them to cells or pixels itself.
+- Text positions are a 0-based logical line and a column counted in Unicode scalar values from the start of the line. This applies to cursors, mouse events and panel anchors. A client converts them to cells or pixels itself. A panel click names a row of the panel and a column in that row's text.
 
 * Rendering
 A =LineUpdate= replaces one logical line. It holds the text as spans, each with a style id, and optional drawing hints. Cursors travel in the same message as the text they refer to, so the two never disagree.
 
-The server sends a =ViewSnapshot= on the first render of a window, and again when the top line, height, wrapping or cell grid changes, or when highlighting, diagnostics, decorations, search overlays or the selection change. It also sends one when the buffer changed and another view has already collected the changed lines. Otherwise it sends a =ViewDelta= with the damaged lines in the window. The delta for one typed character is a few hundred bytes, and a test holds it there.
+The server sends a =ViewSnapshot= on the first render of a window, and again when the top line, height, wrapping or cell grid changes, or when diagnostics, decorations, search overlays or the selection change, or highlighting changes without an edit. It also sends one when the buffer changed and another view has already collected the changed lines. Otherwise it sends a =ViewDelta= with the damaged lines in the window. The delta for one typed character is a few hundred bytes, and a test holds it there.
 
 Unless it ends the session, every input notification is answered with a render of the sender's focused view, even if nothing changed. A client can work in lockstep by waiting for it. Renders of its other windows follow that one. A command that waits for something (a file, a language server, a prompt) sends more messages whenever it resumes.
 
@@ -144,7 +144,7 @@ The wire version is (3, 0), set as =PROTOCOL_VERSION= in =crates/iota-protocol/v
 ** Negotiation
 =Hello= carries the client's version. Versions are compatible when their major numbers are equal. The server replies with that major and the lower of the two minors, and both sides keep the result. Different majors get =IncompatibleVersion=.
 
-A peer cannot skip a message or variant it does not know. Decoding fails and the connection closes. So neither side may send something that was added after the agreed minor. The server stores the agreed version per connection and gates anything newer with =ProtocolVersion::at_least=. At (3, 0) there is nothing to hold back.
+A peer cannot skip a message or variant it does not know. Decoding fails and the connection closes. So neither side may send something that was added after the agreed minor. The server stores the agreed version per connection, and anything newer has to be gated with =ProtocolVersion::at_least=. At (3, 0) there is nothing to hold back, so nothing calls it.
 
 ** Compatible and breaking changes
 - Adding an enum variant (a new message, a new hint) is additive. Raise the minor, and do not send the variant to a connection that agreed on a lower one.
@@ -175,15 +175,15 @@ A session ends when one of these happens:
 - the =quit= command runs for it, in which case the server sends it =Shutdown= first
 - it is evicted as a slow client, or a send to it fails
 
-The =shutdown= command sends =Shutdown= to every client and stops the server.
+The =shutdown= command sends =Shutdown= to every client and stops the server, without the three steps below. =quit= and =shutdown= both run the =before-quit= hook first.
 
-When a session ends, the server:
+When a session ends in any other way, the server:
 
 1. Runs the =client-detach= hook while the client's views still exist. A handler may wait for a file write, but it cannot prompt, inject keys, cancel or ask for a shutdown.
 2. Resumes commands that were waiting for this client's answer with =nil=.
 3. Closes the client's views, except the primary view and views another client still shows. Buffers stay, including unsaved text.
 
-Before the server exits, it writes the recovery journals, waits up to 5 seconds for file writes in progress and shuts down language servers.
+Before the server exits, it writes the recovery journals, waits up to 10 seconds in all for file writes in progress and shuts down language servers.
 
 * Sessions, views and mirroring
 A daemon serves any number of clients. One thread runs the editor and all Lua. A thread per connection forwards its messages into a single channel, which the server loop reads along with new connections and wake-ups from background work. A failed accept (for example, when file descriptors run out) is retried.
@@ -192,9 +192,9 @@ Buffers and the Lua runtime are shared. Each connection has its own view ids, fo
 
 =Hello= gives each client its own view of the server's first buffer, an empty scratch buffer that is created again if it has been closed. Cursors and editing state belong to views, so two clients can work in the same buffer independently, and each sees the other's edits.
 
-The first view opened is the /primary/ view. =AttachView= gives a client a second id for it and focuses it, so both clients see the same carets, selections and state. Attaching leaves any split the client had, and attaching again replaces the earlier mirror. Each client keeps its own scroll position, but a wheel scroll in one takes the others showing that view to the same line. If the primary view has been closed, the focused view of the longest-connected client takes its place.
+The first view opened is the /primary/ view. =AttachView= gives a client a new id for it and focuses it, so both clients see the same carets, selections and state. Attaching leaves any split the client had, and attaching again replaces the earlier mirror. Each client keeps its own scroll position, but a wheel scroll in one takes the others showing that view to the same line. If the primary view closes with its buffer, the view that the client showing it goes on to takes its place. If no window showed it, that is the focused view of the longest-connected client.
 
-=DetachView= returns a client to the view its =Hello= opened and drops its other view ids. There is no reply. The server sends the layout again and renders.
+=DetachView= returns a client to the view its =Hello= opened and drops its other view ids. There is no reply. The server sends the layout again and renders. If the view it opened has been closed, the client stays where it is.
 
 After one client's input, the server updates every other client's visible windows whose buffer, highlighting, decorations, panel or scroll position changed, and windows that mirror the view that was used.
 
@@ -241,6 +241,7 @@ What a client owes the server about scrolling and =ViewportMoved= is in =docs/di
 - Only the debug client can attach and detach while running (=:mirror= and =:detach=). The terminal and GUI clients mirror only if started with =--mirror=.
 - One Lua thread serves all clients, so a long command that never yields delays every client.
 - Queues of incoming messages are not bounded.
+- The daemon does not catch signals. One that is killed skips the last journal and file writes and leaves its socket file, which the next daemon removes.
 - There is no authentication beyond the permissions of the socket, and no transport over a network.
 - On Windows the socket path is turned into a pipe name by replacing =\=, =/= and =:= with =-=, so two different paths can name the same pipe. The directory and file permission checks are Unix only.
 

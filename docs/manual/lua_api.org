@@ -421,15 +421,16 @@ A mode is a buffer-scoped bundle of a keymap, settings and hooks, activated by f
 - ~iota.mode.define(name, spec)~ :: Register the mode ~name~. ~spec~:
   ~category~ (default "language"); ~activate~, either
   ~{ extensions = { … }, shebang = "<pattern>" }~ or a function of the
-  buffer's ~{ path, first_line }~ returning true; ~keybindings~, a
-  keymap trie contributed while the mode is active; ~hooks~, with
-  ~enter(payload)~ and ~exit(payload)~; and ~settings~, buffer-local
-  values that apply while active. Fires =mode-defined=.
-- ~iota.mode.detect(info)~ :: Every registered mode whose ~activate~ matches ~info~ (~{ path, first_line }~), unordered.
-- ~iota.mode.enter(view, buffer, name)~ :: Activate ~name~ on
-  ~buffer~: its ~enter~ hook, then the =mode-enter= event.
-- ~iota.mode.exit(view, buffer, name)~ :: Deactivate it: the ~exit~
-  hook, then =mode-exit=.
+  buffer's ~{ path, extension, first_line, buffer }~ returning true;
+  ~keybindings~, a keymap trie contributed while the mode is active;
+  ~hooks~, with ~enter(payload)~ and ~exit(payload)~; and ~settings~,
+  values that apply while active, below the buffer's own and above the
+  workspace's. Fires =mode-defined=.
+- ~iota.mode.detect(info)~ :: Every registered mode whose ~activate~ matches ~info~ (~{ path, extension, first_line, buffer }~), unordered.
+- ~iota.mode.enter(view, buffer, name)~ :: Run ~name~'s ~enter~ hook,
+  then the =mode-enter= event. The active set does not change.
+- ~iota.mode.exit(view, buffer, name)~ :: The same with the ~exit~ hook
+  and =mode-exit=.
 - ~iota.mode.active(buffer)~ :: The active mode names for ~buffer~, in
   candidate order.
 - ~iota.mode.candidate_keymaps(buffer)~ :: The keymap tries the
@@ -665,7 +666,7 @@ A panel is a transient box anchored to a text position or the echo line, drawn b
   the 0-based character in the row's text, or the text's length for a
   click past it. All these positions count from 0. A negative or
   fractional number in the spec raises.
-  Returns true, or false when the view is gone.
+  Returns true. Raises when ~view~ is closed.
 - ~iota.panel.close(view, producer)~ :: Close ~producer~'s panel.
   Returns whether there was one.
 - ~iota.panel.active(view)~ :: The producer whose panel ~view~ shows,

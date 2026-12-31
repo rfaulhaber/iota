@@ -1,7 +1,7 @@
 #+TITLE: Hooks, modes, settings and configuration
 #+STARTUP: overview
 
-This document describes the hook bus, the mode framework, the settings hierarchy and configuration loading. The mechanisms are in =runtime/core/hook.lua=, =mode.lua= and =settings.lua=, the bundled modes in =runtime/base/modes.lua=, and configuration loading in =crates/iota-server/lib.rs= and =main.rs=; =docs/manual/configuration.org= and =docs/manual/extending.org= explain how to use them.
+This document describes the hook bus, the mode framework, the settings hierarchy and configuration loading. The mechanisms are in =runtime/core/hook.lua=, =mode.lua= and =settings.lua=, the bundled modes in =runtime/base/modes.lua=, and configuration loading in =crates/iota-server/lib.rs= and in =main.rs= at the root of the repository; =docs/manual/configuration.org= and =docs/manual/extending.org= explain how to use them.
 
 * Hooks
 

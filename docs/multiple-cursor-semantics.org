@@ -11,14 +11,11 @@ A cursor is an anchor, a head and a kind. When anchor and head are equal it is a
 
 The kind is =char=, =line= or =block=. No operation treats them differently, and the bundled packages make only =char= cursors.
 
-** Invariants
+** Order and merging
 
-Between commands:
+A view has at least one cursor, and removing the last one is an error. The primary is always one of them.
 
-- A view has at least one cursor. Removing the last one is an error.
-- Cursors are sorted by head offset.
-- No two cursors have the same anchor and head. =View::normalize= sorts the set, merges such pairs and frees their marks.
-- The primary is one of the cursors. After sorting, it is the first cursor at or after the old primary's caret.
+=View::normalize= sorts the cursors by head offset, merges those with the same anchor and head, and frees the marks of the merged ones. The primary becomes the first cursor at or after the old primary's caret, or the last cursor if there is none. =view:insert=, =delete_backward=, =delete_forward=, =apply_operator= and the calls that change the cursor set all run it. =view:move= and =view:delete_line= do not, and neither does an edit made on the buffer or through another view, so after one of those two cursors can be in the same place or out of order until the next call that does.
 
 Selections that overlap without being identical stay separate.
 
@@ -38,7 +35,7 @@ A command computes all its edits against the text as it was before any of them, 
 
 - It checks every edit first. If one is out of bounds, inverted or inside a character, nothing is applied.
 - It applies edits from the highest start offset down, so the lower offsets stay valid. Edits with the same start are taken in the order given.
-- An edit that reaches past the start of one already applied is dropped, with a warning in the log. So of two overlapping edits, the one that begins lower in the buffer is lost. Edits that only touch do not overlap. An insert inside a range being deleted therefore drops the delete.
+- An edit that reaches past the start of one already applied is dropped, with a warning in the log. So of two overlapping edits, the one that begins lower in the buffer is lost. Edits that only touch do not overlap. An insert inside a range being deleted therefore drops the delete. To replace text, list the delete before the insert at the same start: with the insert first, the delete is dropped.
 - The whole batch is one version of the buffer and one undo step.
 
 ** What the operator step adds
@@ -57,7 +54,7 @@ A command that builds its own edits gets only the drop rule, so it should avoid 
 - =iota.op.run= puts each cursor at the start of its region, or of its first line for whole lines. An operator that wants another place returns it from its =rest= function.
 - Cursors that land on the same spot are merged, so a command can reduce the number of cursors.
 
-A cursor of another view that sits inside a deleted range moves to the start of it. An operator over an empty region changes nothing at that cursor.
+A cursor of another view that sits inside a deleted range moves to the start of it. =iota.op.run= calls =apply= for an empty region too. vim's operators change nothing there.
 
 * Lua interface
 
@@ -118,7 +115,7 @@ Reindenting, including the reindent after =<cr>=, works on every cursor's line, 
 
 - =view:move= moves only the primary cursor. The arrow keys, =<home>= and =<end>= use it in base, cua and vim, so they leave the other cursors behind. vim's =h=, =j=, =k= and =l= and emacs's motions move every cursor.
 - Deleting or typing over overlapping selections in cua drops the delete of the one that begins earlier.
-- emacs =M-y= is written for one cursor. With several, it does not remove the earlier yank at every cursor.
+- emacs =M-y= is written for one cursor. With several, it removes only the primary's earlier yank, and inserts the next entry at every cursor. If the primary is not the first cursor, the range it removes starts too early, so it also takes text before the yank.
 - There is no cap on the number of edits a command makes and no confirmation for a large one.
 
 * Tests

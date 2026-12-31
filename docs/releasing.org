@@ -16,7 +16,7 @@ The key, settings and hook tables are generated from the running registries. Eac
 IOTA_UPDATE_MANUAL=1 cargo test -p iota-lua manual
 #+end_src
 
-The block names are =keys:<package>:state:<state>=, =keys:mode:<mode>= (all mode tables are in =keys_default.org=, since a mode's keymap is the same under every package), =settings= and =hooks= (both in =configuration.org=, read with =cua= loaded). A state or mode with no block, or a block with no state or mode, fails with or without the variable; the failure names them and prints the marker lines to add. The generator never adds a table on its own.
+The block names are =keys:<package>:state:<state>=, =keys:mode:<mode>= (all mode tables are in =keys_default.org=, since a mode's keymap is the same under every package), =settings= and =hooks= (both in =configuration.org=, read with =cua= loaded). A state, or a mode that has keys, with no block, or a block with neither, fails with or without the variable; the failure names them and prints the marker lines to add. The generator never adds a table on its own.
 
 A state's key table is its keymap laid over the base keymap (an =exclusive= state shows only its own), with the first binding for each key sequence winning, as dispatch does. =when= predicates are not evaluated: a conditional binding is taken as holding and marked =(conditional)=, because the generator's scratch buffer is not a user's context. A test checks this merge against =iota.keymap.continuations= at the first key, wherever no predicate is involved. A binding that takes the next key shows ={char}= after its keys, the space key shows as =<space>=, and a binding to a Lua function has an empty command cell.
 
@@ -31,7 +31,7 @@ Further tests read the manual and the documents at the repository root (=README.
 * The surround package
 =require("surround")= loads =runtime/surround/init.lua=, which adds, changes and deletes the pair around text. It is the worked example of =docs/manual/extending.org=, so the tests hold it to what an extension author can do: it uses only functions that have an entry in the API reference, and it binds no keys.
 
-It provides the commands =surround-add=, =surround-change= and =surround-delete=, the functions behind them in =iota.surround=, and text objects =i<key>= and =a<key>= for each registered pair where nothing else has defined that object. The built-in pairs are the four kinds of bracket (=()=, =[]=, ={}=, =<>=), the three quotes (="=, ='= and =`=) and =t= for tags, whose name is read with =iota.prompt=. =iota.surround.register= adds a pair. Adding works on each cursor's selection, or the word at a collapsed cursor. Changing and deleting find the innermost pair around each cursor, and a quote is matched on the current line only. All cursors edit as one undo step, and a missing pair is reported without changing anything.
+It provides the commands =surround-add=, =surround-change= and =surround-delete=, the functions behind them in =iota.surround=, and text objects =i<key>= and =a<key>= for each registered pair where nothing else has defined that object. The built-in pairs are the four kinds of bracket (=()=, =[]=, ={}=, =<>=), the three quotes (="=, ='= and =`=) and =t= for tags; adding one asks for its name with =iota.prompt=. =iota.surround.register= adds a pair. Adding works on each cursor's selection, or the word at a collapsed cursor. Changing and deleting find the innermost pair around each cursor. A pair whose two halves are the same, such as a quote, is matched on the current line only, and when the cursor is in none, the next one on the line is taken. All cursors edit as one undo step. A cursor with no pair changes nothing and is reported.
 
 The guide gives key recipes for =vim=, =emacs= and =cua= as named source blocks. =crates/iota-lua/surround.rs= loads those blocks from the page and drives them, and another test compiles every Lua block in the guide.
 
@@ -56,7 +56,7 @@ cargo test -p iota-server --release measure_startup -- --ignored --nocapture
 Keystroke latency is measured from the debug client (=iota --debug=): =:bench <n> [key]= sends the key =n= times, waits for each render and reports the percentiles.
 
 ** Budgets
-A release has to stay inside these, measured with a release build and a warm cache. Each is at least four times the reference figure below, so that machine noise does not trip it.
+A release has to stay inside these, measured with a release build and a warm cache. Each is two to nine times the reference figure below, so that machine noise does not trip it.
 
 | Measure                                                         | Budget |
 |-----------------------------------------------------------------+--------|
@@ -71,7 +71,7 @@ From a desktop Linux machine, release build, warm cache.
 
 - Startup phases with no config: =tokio= 1.0 ms, =lua runtime= 0.2 ms, =engine= 0.5 ms, =core lua= 7.3 ms, =default package= 0.3 ms, =workspace= 0.1 ms. =connect= 9.5 ms, =restore= 0.2 ms.
 - First render: 9.6 to 10.0 ms at 12.1 to 12.5 MiB. With =require("vim")= in the config (3.0 ms), 12.3 to 13.2 ms at 12.6 to 12.8 MiB.
-- With a 332 KB Rust file (=crates/iota-server/lib.rs=) in a 120 by 40 terminal: first render 10.0 ms, and 17.8 to 24.6 MiB after three idle seconds with the file highlighted.
+- With a 332 KB Rust file in a 120 by 40 terminal: first render 10.0 ms, and 17.8 to 24.6 MiB after three idle seconds with the file highlighted.
 - =measure_startup=, 10 rounds: =Server::new= median 8.2 ms (7.6 to 9.2). Loading =cua= takes 0.22 ms, =vim= 2.64 ms, =emacs= 0.71 ms and =surround= 0.33 ms, detecting the workspace root 0.07 ms. Resident set 12.1 MiB.
 - Keystrokes (=:bench 500 x= in vim's insert state on a copy of that file, grammar loaded, journal and file watcher active), one cursor: p50 22 to 23 µs, p90 28 to 29 µs, p99 63 to 152 µs, maximum 1.1 ms.
 - The same with fifty cursors (made with =0=, =C-v=, =49j=, =c=): p50 154 to 167 µs, p90 168 to 193 µs, p99 270 to 308 µs, maximum 2.7 to 17.5 ms, the worst cases being ticks that included a background parse or a journal write.

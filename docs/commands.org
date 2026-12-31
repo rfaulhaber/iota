@@ -32,7 +32,7 @@ The body receives =ctx= and then one value per parameter, in the order declared.
 | =iota.command.signature(name)=         | Returns a line such as =save [path]= or =edit <path>=                       |
 | =iota.command.spawn(fn)=               | Queues =fn= to run as its own command after the current one                 |
 
-=source= names what defined the command: a runtime file, a package or a config file. =list-commands= and =describe-command= show an alias as an alias of its target. =spawn= lets code that cannot yield start work that does; =C-g= drops whatever has not started.
+=source= names what defined the command: a runtime file, a package or a config file. =list-commands= and =describe-command= show an alias as an alias of its target. =spawn= lets code that cannot yield start work that does; =C-g= drops whatever has not started. An error a spawned function raises before it first yields is only logged.
 
 Each command runs in a new coroutine. A body that never yields finishes within the keystroke that ran it, and one that yields moves to the background (=DESIGN.org= §4). An error raised by a command is reported and the editor carries on. =run= reports an unknown name as a message without raising.
 
@@ -59,7 +59,7 @@ The wrapper goes through =params= in order:
 2. A missing parameter that is optional becomes =nil=. Any other missing parameter is asked for.
 3. If nothing has to be asked for, the body runs immediately, as part of the call. Otherwise the command line opens and the call returns before the body has run.
 
-Code that calls a command with parameters can therefore rely on its effect or return value only when every argument it passes is valid and no required one is missing. Arguments beyond the declared parameters stay in =ctx.args=, and so do named keys. An optional parameter is never prompted for when it is missing, but an invalid value given for it is asked for again.
+Code that calls a command with parameters can therefore rely on its effect or return value only when every argument it passes is valid and no required one is missing. Named keys stay in =ctx.args=. Arguments beyond the declared parameters stay there too, unless something had to be asked for, in which case they are dropped. An optional parameter is never prompted for when it is missing, but an invalid value given for it is asked for again.
 
 * Parameters
 Each entry of =params= is a table. Its first element is the name, and every other field is optional.
@@ -130,7 +130,7 @@ The base keymap on its own binds no key to it. The emacs package registers its e
 |------------------+-----------------------------------------------------------|
 | =<cr>=           | Accept the selected completion, or else submit the line   |
 | =<tab>=          | Open completion, or select the next candidate             |
-| =C-n=, =C-p=     | Select the next or previous candidate                     |
+| =C-n=, =C-p=     | Open completion, or select the next or previous candidate |
 | =<up>=, =<down>= | Walk the history                                          |
 | =<bs>=           | Delete the last character, or cancel if the line is empty |
 | =<esc>=, =C-g=   | Close the completion panel, or else cancel                |

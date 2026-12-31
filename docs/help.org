@@ -93,6 +93,8 @@ Limits: a count alone shows nothing. Neither does a key that changes state inste
 * The panel
 A panel belongs to a view, so every client attached to the view shows it, and a client shows at most one panel per view. Several producers may want it, and the one with the highest priority shows. Completion keeps its own sessions and outranks the rest. Then come the code-action pick (80), signature help (60), hover (40) and which-key (20). Any other producer has priority 50 unless it passes one (0 to 255). Of two with equal priority, the producer whose name sorts later shows.
 
+A client is sent the panel again when =panel::epoch= for the view changes. It is the sum of completion's counter and the panel store's, and both only grow, so any change on either side changes it, including one that only changes which producer shows. Code that changes a panel must raise its counter.
+
 ** Lua API
 #+begin_src lua
 iota.panel.show(view, {
@@ -106,7 +108,7 @@ iota.panel.close(view, "my-tool")    -- true if there was a panel
 iota.panel.active(view)              -- "completion", a producer name, or nil
 #+end_src
 
-=show= replaces the producer's previous panel on the view and returns true, or false if the view is gone, so a result that arrives after its window closed is not an error. A malformed spec raises. The producer name ="completion"= is reserved.
+=show= replaces the producer's previous panel on the view and returns true. A malformed spec raises, and so does a view that has been closed, which a producer can meet when it shows its result after a yield. The producer name ="completion"= is reserved.
 
 - =anchor= :: a 0-based line and character column, a byte offset, or ="echo"=. The client places a text-anchored panel near that position and an echo panel next to the echo area (=docs/display.org=).
 - =rows= :: a non-empty list. A row is a string, drawn in =panel.text=, or a list of ={ text, group }= spans.
@@ -119,19 +121,19 @@ iota.panel.active(view)              -- "completion", a producer name, or nil
 Rows are cut at =max_width= characters and do not wrap. With more rows than =max_height=, the panel shows the page that holds =selected=, or the first page, so a producer scrolls by moving the selection. A theme that lacks =panel.text=, =panel.selected=, =panel.detail= or =panel.key= gets =completion.label=, =completion.selected=, =completion.detail= or =completion.kind=.
 
 ** Closing
-A text-anchored panel closes by itself when the primary caret leaves the anchor line, the view shows another buffer, or the buffer's version differs from =version= (by default, the version at the time of =show=). The check runs after each input or resumed command and before rendering, so a stale panel is never painted. A producer that computes its rows across a yield should pass the version it started from. An ="echo"= or =sticky= panel closes only through =close=. =C-g= clears every panel, and closing a view drops its panels.
+A text-anchored panel closes by itself when the primary caret leaves the anchor line, the view shows another buffer, or the buffer's version differs from =version= (by default, the version at the time of =show=). The check runs after each input or resumed command and before rendering, so a stale panel is never painted. A producer that computes its rows across a yield should pass the version it started from. An ="echo"= or =sticky= panel closes only through =close=. The =cancel= command (=C-g=) clears every panel on every view, and closing a view drops its panels.
 
 ** Clicks and keys
-A left press with no modifier on a panel row reaches the server as a =PanelClick=, which runs the command =panel-click= on that view, focused or not. A click aimed at a panel that has been replaced since it was painted is dropped. A click on the completion popup selects the candidate. A producer without =on_click= ignores clicks.
+A left press with no modifier on a panel row reaches the server as a =PanelClick=, which runs the command =panel-click= on that view, focused or not. A click aimed at a panel that has been replaced since it was painted is dropped. A click on a row of the completion popup accepts that candidate. A producer without =on_click= ignores clicks.
 
 A panel takes no keys. A producer that needs keys enters a state of its own, as the code-action pick does.
 
 ** Shipped producers
 - =hover= :: =lsp-hover= shows up to =panel.max_height= lines at the caret. When there are more, the last row reads =(N more — lsp-hover-doc)=, and =lsp-hover-doc= puts the full text in the results window.
 - =signature= :: =lsp-signature= shows the active signature with the active parameter in =panel.selected=, and the first line of its documentation.
-- =pick= :: =lsp-code-action= lists the action titles and enters the exclusive state =pick=. =C-n= or =<down>= and =C-p= or =<up>= move and wrap, =<cr>= applies, =1= to =9= apply by number (a number past the list is refused and the pick stays), =<esc>= and =C-g= cancel, and a click applies that row. The view then returns to the state it came from. It is a state and not a mode because every package's state keymaps outrank modes and bind these keys. Asking again from inside the pick replaces it. If another client's =C-g= cancels the actions while the pick is open, the next =<cr>= reports that and applies nothing.
-- =which-key= :: above.
-- completion :: =docs/completion.org=.
+- =pick= :: =lsp-code-action= lists the action titles and enters the exclusive state =pick=. =C-n= or =<down>= and =C-p= or =<up>= move and wrap, =<cr>= applies, =1= to =9= apply by number (a number past the list is refused and the pick stays), =<esc>= and =C-g= cancel, and a click applies that row. Other keys and pasted text do nothing. The view then returns to the state it came from. It is a state and not a mode because every package's state keymaps outrank modes and bind these keys. Asking again from inside the pick replaces it. If another client's =C-g= cancels the actions while the pick is open, the next =<cr>= reports that and applies nothing.
+- =which-key= :: see above.
+- =completion= :: see =docs/completion.org=.
 
 Confirmations, such as the one before a rename edits several files, use =iota.prompt= and not a panel.
 
