@@ -2,8 +2,8 @@
 //!
 //! `--mode` picks which halves of the editor this process runs:
 //! - `in-process` (the default): server and client in one process over the
-//!   in-process transport — the walking skeleton (decision #17), and the one
-//!   place allowed to see both worlds.
+//!   in-process transport. This is the walking skeleton (decision #17), and
+//!   the one place allowed to use both the server side and the client side.
 //! - `daemon`: bind the socket and serve every client that connects, with no
 //!   client of its own; it idles on zero clients until `shutdown`.
 //! - `connect`: a client against a daemon's socket. `--mirror` attaches it to
@@ -18,9 +18,9 @@
 //! tab.
 //!
 //! `-c/--config <file>` loads that Lua file as the config, overriding the
-//! `IOTA_CONFIG`/XDG directory resolution — the quick way to test an init
-//! file without arranging a config directory (in-process and daemon; the
-//! server owns config, so `connect` has nothing to load).
+//! `IOTA_CONFIG`/XDG directory resolution. It is the quick way to test an
+//! init file without arranging a config directory. It applies to in-process
+//! and daemon; the server owns config, so `connect` has nothing to load.
 
 use std::io;
 use std::process::ExitCode;
@@ -43,7 +43,7 @@ enum Ui {
 }
 
 /// `--tab-width` outside 1..=16 is clamped with a warning rather than
-/// refused (DP-15): a typo in a shell alias should not keep the editor from
+/// rejected (DP-15): a typo in a shell alias should not keep the editor from
 /// opening.
 fn clamp_tab_width(requested: u16) -> u16 {
     let clamped = requested.clamp(1, 16);
@@ -107,8 +107,8 @@ fn main() -> ExitCode {
 }
 
 /// `RUST_LOG` as usual, except that `IOTA_STATS=1` alone must show the
-/// statistics: that target is raised to `info` so the lines come out
-/// without a `RUST_LOG` the user did not ask for.
+/// statistics: that target is raised to `info` so the lines are printed
+/// without the user also setting `RUST_LOG`.
 fn init_logger() {
     let mut builder = env_logger::Builder::from_default_env();
     if iota_server::stats::enabled() {
@@ -214,8 +214,8 @@ fn run_connect(ui: Ui, mirror: bool, file: Option<Utf8PathBuf>) -> bool {
 /// Build the server and apply the config policy (E-4): load the config file
 /// named by `--config` if given (overriding the environment resolution
 /// entirely), else the resolved directory's init.lua if present, else fall
-/// back to the cua package — the neutral release default (keymap design §14,
-/// decision #33); vim is one `require("vim")` away in init.lua. `None` if the
+/// back to the cua package, the neutral release default (keymap design §14,
+/// decision #33). To get vim, add `require("vim")` to init.lua. `None` if the
 /// runtime failed to initialize. A config that fails to load logs and boots
 /// the cua fallback rather than aborting, for the flag and directory alike.
 fn build_server(config_file: Option<Utf8PathBuf>) -> Option<Server> {
@@ -239,7 +239,7 @@ fn build_server(config_file: Option<Utf8PathBuf>) -> Option<Server> {
             std::env::var("HOME").ok().as_deref(),
         ),
     };
-    // The state directory (sessions, journals — docs/workspaces_sessions.org
+    // The state directory (sessions and journals; docs/workspaces_sessions.org
     // WS-14) is handed to Lua before the config runs, so init.lua can read it.
     let state_dir = iota_server::resolve_state_dir(
         std::env::var("IOTA_STATE").ok().as_deref(),
@@ -290,9 +290,9 @@ fn build_server(config_file: Option<Utf8PathBuf>) -> Option<Server> {
 }
 
 /// Tell the first client its config did not load (DP-11): one line in the
-/// message area, queued now and carried by the first render. The log holds
-/// the full error; the editor opens on the default keymap rather than not at
-/// all, and says so.
+/// message area, queued now and sent with the first render. The log holds the
+/// full error. The editor still opens, on the default keymap, and the message
+/// says so.
 fn report_config_failure(server: &Server, err: &iota_server::ServerError) {
     if let Err(queue_err) = server.queue_message(&format!(
         "init.lua: {} (falling back to the default keymap)",

@@ -268,7 +268,7 @@ async fn a_caret_past_the_new_end_is_clamped() {
 }
 
 /// A caret the new text would leave inside a multi-byte character moves back
-/// to the character's start, which the engine insists on.
+/// to the character's start, as the engine requires.
 #[tokio::test]
 async fn a_caret_inside_a_new_multibyte_character_snaps_back() {
     let (rt, mut d, mut r, v, _dir, path, _id) = fixture().await;
@@ -299,7 +299,7 @@ async fn one_undo_restores_the_text_from_before_the_reload() {
     assert_eq!(view_text(&rt, v), OLD);
 }
 
-/// A buffer with unsaved changes keeps its text and says why.
+/// A buffer with unsaved changes keeps its text and reports why.
 #[tokio::test]
 async fn a_modified_buffer_keeps_its_text() {
     let (rt, mut d, mut r, v, _dir, path, id) = fixture().await;
@@ -315,8 +315,8 @@ async fn a_modified_buffer_keeps_its_text() {
     assert_eq!(said(&rt), vec![modified_message(&path, &id)]);
 }
 
-/// A removed file is a message; the text stays whether or not the buffer is
-/// modified.
+/// A removed file produces a message; the text stays whether or not the buffer
+/// is modified.
 #[tokio::test]
 async fn a_removed_file_is_a_message() {
     let (rt, mut d, mut r, v, _dir, path, id) = fixture().await;
@@ -426,7 +426,7 @@ async fn a_swept_reload_does_not_block_the_buffer() {
 }
 
 /// A buffer closed while its reload reads is left alone: nothing is applied,
-/// nothing is said.
+/// nothing is reported.
 #[tokio::test]
 async fn a_buffer_closed_during_the_read_is_left_alone() {
     let (rt, mut d, _r, _v, _dir, path, _id) = fixture().await;
@@ -457,7 +457,7 @@ async fn a_change_to_a_closed_buffer_is_ignored() {
 }
 
 /// A file that cannot be read any more (here: a directory now stands at the
-/// path) leaves the buffer as it was and says so.
+/// path) leaves the buffer as it was and reports it.
 #[tokio::test]
 async fn an_unreadable_file_is_reported_and_leaves_the_buffer() {
     let (rt, mut d, _r, v, _dir, path, id) = fixture().await;
@@ -550,8 +550,8 @@ async fn a_dismissed_reload_prompt_cancels() {
     assert_eq!(said(&rt), vec!["message: reload: cancelled".to_owned()]);
 }
 
-/// Nothing to discard, nothing to ask: `reload` of an unmodified buffer, and
-/// `reload!` / vim's `:e!` of a modified one, load straight away.
+/// `reload` of an unmodified buffer has nothing to discard, so like `reload!`
+/// / vim's `:e!` of a modified one it loads straight away, without a prompt.
 #[tokio::test]
 async fn reload_asks_only_when_there_is_something_to_discard() {
     let (rt, mut d, mut r, v, _dir, path, _id) = fixture().await;
@@ -579,7 +579,7 @@ async fn reload_asks_only_when_there_is_something_to_discard() {
 }
 
 /// A buffer with no file has nothing to reload, so even with unsaved changes
-/// nothing is asked before saying so.
+/// it reports that without asking first.
 #[tokio::test]
 async fn reload_of_a_pathless_buffer_reports_it() {
     let (rt, mut d, mut r, v) = setup();
@@ -620,8 +620,8 @@ async fn reload_with_a_path_adopts_it_even_when_new() {
     assert_eq!(adopted, fresh);
 }
 
-/// `reload` of the buffer's own file, once the file is gone, refuses instead
-/// of emptying the buffer.
+/// `reload` of the buffer's own file, once the file is gone, fails instead of
+/// emptying the buffer.
 #[tokio::test]
 async fn reload_of_a_deleted_file_leaves_the_buffer() {
     let (rt, mut d, mut r, v, _dir, path, _id) = fixture().await;

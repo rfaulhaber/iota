@@ -8,9 +8,9 @@
 //!
 //! For Phase 1 the supported set is UTF-8 with optional BOM. Other encodings
 //! are reserved as future variants on [`Encoding`]; the `lossy_load`
-//! mechanism on [`Buffer`](crate::buffer::Buffer) is what guards correctness
-//! while the encoding set grows — files with invalid bytes are flagged and
-//! cannot be saved silently.
+//! mechanism on [`Buffer`](crate::buffer::Buffer) guards correctness while
+//! the encoding set grows: files with invalid bytes are flagged and cannot be
+//! saved silently.
 
 /// UTF-8 BOM bytes (EF BB BF).
 pub const UTF8_BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
@@ -18,8 +18,8 @@ pub const UTF8_BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
 /// The encoding a buffer was loaded with (and will be saved with by default).
 ///
 /// New variants will be added as the supported codec set grows. The variant
-/// list is non-exhaustive on purpose — callers should use `set_encoding`
-/// rather than match on it for "save as".
+/// list is non-exhaustive; for "save as", callers should use `set_encoding`
+/// rather than match on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum Encoding {
@@ -41,7 +41,7 @@ impl Encoding {
         }
     }
 
-    /// The encoding [`name`](Self::name) spells as `name`; `None` for a name
+    /// The encoding whose [`name`](Self::name) is `name`; `None` for a name
     /// this build does not know.
     pub fn from_name(name: &str) -> Option<Self> {
         match name {
@@ -55,7 +55,7 @@ impl Encoding {
 /// Detect the encoding of a byte slice from its prefix.
 ///
 /// Only BOM-based detection is implemented; the fallback is [`Encoding::Utf8`].
-/// The returned encoding describes the *file*, not the slice contents — for
+/// The returned encoding describes the *file*, not the slice contents: for
 /// `Utf8Bom`, the BOM is part of the file but not part of the decoded text.
 pub fn detect(bytes: &[u8]) -> Encoding {
     if bytes.starts_with(&UTF8_BOM) {
@@ -122,7 +122,8 @@ mod tests {
 
     #[test]
     fn detect_partial_bom_is_utf8() {
-        // Only the first two BOM bytes present — not enough to be a BOM.
+        // Only the first two BOM bytes are present, which is not enough to be
+        // a BOM.
         assert_eq!(detect(&[0xEF, 0xBB]), Encoding::Utf8);
     }
 

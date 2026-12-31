@@ -40,9 +40,9 @@ impl PromptLine {
         &self.text
     }
 
-    /// Feed one key event. Only `Press`/`Repeat` kinds are handled —
-    /// `Release` is ignored, mirroring `key.rs`'s `to_protocol`, which some
-    /// platforms report and would otherwise double every keystroke.
+    /// Feed one key event. Only `Press`/`Repeat` kinds are handled. `Release`
+    /// is ignored, as in `key.rs`'s `to_protocol`: some platforms report it,
+    /// and it would otherwise double every keystroke.
     fn apply(&mut self, key: KeyEvent) -> PromptOutcome {
         if key.kind == KeyEventKind::Release {
             return PromptOutcome::Pending;
@@ -55,7 +55,7 @@ impl PromptLine {
                 return PromptOutcome::Cancel;
             }
             // Only plain/shifted chars self-insert; any other chorded char
-            // (C-a, M-x, …) is an unbound prompt command, not text — without
+            // (C-a, M-x, …) is an unbound prompt command, not text. Without
             // this guard, pressing one would type its letter.
             KeyCode::Char(c)
                 if !key
@@ -74,8 +74,8 @@ impl PromptLine {
         PromptOutcome::Pending
     }
 
-    /// Insert pasted text: newlines stripped — a prompt line is one line,
-    /// however many the terminal's bracketed paste (G4-1) delivered.
+    /// Insert pasted text with newlines stripped, since a prompt line is one
+    /// line however many the terminal's bracketed paste (G4-1) delivered.
     fn paste(&mut self, text: &str) {
         self.text
             .extend(text.chars().filter(|&c| c != '\n' && c != '\r'));
@@ -87,14 +87,14 @@ impl PromptLine {
 /// `Ok(Some(_))`) or cancels (`Esc`/`Ctrl-g`, `Ok(None)`). A termination
 /// signal cancels too, handing control back to the event loop to leave.
 ///
-/// Writes straight to `io::stdout()` with direct crossterm commands — the
-/// same bypass-ratatui's-frame-buffer pattern as the OSC 52 clipboard write
-/// (`osc52.rs`) — since the prompt borrows the terminal's last row without
-/// going through a `ratatui::Frame`. Terminal size is read fresh on every
-/// draw, so a resize mid-prompt just works. Blocking the UI loop is the
-/// point: this *is* modal, and server pushes simply queue in the transport
-/// meanwhile. An `Err` here is a genuine I/O failure; the caller (`lib.rs`)
-/// maps that to a cancelled prompt.
+/// Writes straight to `io::stdout()` with direct crossterm commands, since the
+/// prompt draws on the terminal's last row without going through a
+/// `ratatui::Frame`. The OSC 52 clipboard write (`osc52.rs`) bypasses
+/// ratatui's frame buffer in the same way. Terminal size is read fresh on every
+/// draw, so a resize mid-prompt needs no extra handling. The prompt is modal,
+/// so it blocks the UI loop on purpose, and server pushes queue in the
+/// transport meanwhile. An `Err` here is an I/O failure; the caller (`lib.rs`)
+/// maps that to a canceled prompt.
 pub(crate) fn modal_prompt(
     message: &str,
     default: Option<&str>,
@@ -149,9 +149,9 @@ fn prompt_row(message: &str, input: &str, width: u16, tab_width: u16) -> String 
 
 /// Keep the tail of `text` that fits in `width` cells: once `message` +
 /// input overflow the terminal's width, the end of what's being typed
-/// matters more than the start of the prompt text. Char-count rather than
-/// display-width (G4-2's `unicode-width` conversion) — prompt text is short
-/// and ASCII-heavy in v1 (paths, commands).
+/// matters more than the start of the prompt text. This counts chars rather
+/// than display width (G4-2's `unicode-width` conversion), because prompt text
+/// is short and ASCII-heavy in v1 (paths, commands).
 fn tail(text: &str, width: u16) -> String {
     let width = usize::from(width);
     let overflow = text.chars().count().saturating_sub(width);

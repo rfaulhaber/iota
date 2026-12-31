@@ -1,9 +1,9 @@
 //! The modal prompt overlay (GC-3, GU-12): deferred answers to
 //! `ServerRequest::Prompt`. The GUI cannot block inside the `on_prompt`
-//! callback the way the TUI does — the keys that would answer arrive as
-//! winit events on the loop the callback would block — so intercepted
-//! requests live here as overlay state and are answered via
-//! `Client::respond` when the user accepts or cancels.
+//! callback the way the TUI does, because the keys that would answer arrive as
+//! winit events on the loop the callback would block. Intercepted requests are
+//! therefore kept here as overlay state and are answered via `Client::respond`
+//! when the user accepts or cancels.
 //!
 //! [`PromptInput`] is the pure line-editing state machine, fed protocol
 //! [`KeyEvent`]s (the output of `key::to_protocol`) so it is unit-testable
@@ -35,7 +35,7 @@ impl PromptOverlay {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PromptOutcome {
     Pending,
-    /// `Enter`: the answer as typed — an empty line is a valid `Some("")`,
+    /// `Enter`: the answer as typed. An empty line is a valid `Some("")`,
     /// distinct from cancel (TUI parity).
     Accept(String),
     /// `Esc` / `C-g`.
@@ -69,9 +69,8 @@ impl PromptInput {
         self.cursor
     }
 
-    /// Insert at the caret with newlines stripped — a prompt line is one
-    /// line, however many an IME commit or paste delivered (TUI paste
-    /// parity).
+    /// Insert at the caret with newlines stripped, since a prompt line is one
+    /// line however many an IME commit or paste delivered (TUI paste parity).
     pub fn insert(&mut self, s: &str) {
         for c in s.chars().filter(|&c| c != '\n' && c != '\r') {
             self.text.insert(self.cursor, c);

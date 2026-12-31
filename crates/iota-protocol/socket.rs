@@ -1,33 +1,34 @@
 //! Socket transport: framed MessagePack over `interprocess` local sockets
-//! (docs/protocol.org §F-1). The out-of-process counterpart to the in-process
-//! channel transport — same [`ServerTransport`]/[`ClientTransport`] surface, so
-//! the server loop and client are unchanged (Protocol Discipline Rule 3: the
-//! socket is a transport, not a new architecture).
+//! (docs/protocol.org §F-1). This is the out-of-process counterpart to the
+//! in-process channel transport. It has the same
+//! [`ServerTransport`]/[`ClientTransport`] surface, so the server loop and
+//! client are unchanged (Protocol Discipline Rule 3).
 //!
 //! Each message is a `u32` big-endian length prefix then that many MessagePack
 //! bytes (the [`codec`](crate::codec)). A dedicated **reader thread** decodes
 //! inbound frames into a crossbeam channel, so `recv`/`recv_deadline`/`try_recv`
-//! reduce to channel operations — identical to the in-process transport, and the
-//! keymap ambiguity timeout (`recv_deadline`) works over sockets for free
+//! reduce to channel operations, as in the in-process transport, and the keymap
+//! ambiguity timeout (`recv_deadline`) works over sockets with no extra code
 //! (P4-2).
 //!
 //! Sends are symmetric and equally non-blocking (F-6): a **writer thread** owns
 //! the send half, and `send` encodes the frame on the caller's thread and hands
 //! it to a *bounded* queue. A peer that stops draining therefore cannot stall
-//! the caller — for the server that caller is the single Lua thread, so one
+//! the caller. For the server that caller is the single Lua thread, so one
 //! suspended client would otherwise freeze every other session. Overflowing the
-//! queue **evicts** the connection (`Disconnected`); no individual message is
-//! ever dropped, because the stream carries ordering obligations a gap would
-//! corrupt (P4-30/31, `docs/protocol.org` Slice F-6).
+//! queue **evicts** the connection (`Disconnected`). No individual message is
+//! ever dropped, because the stream has ordering requirements that a gap would
+//! break (P4-30/31, `docs/protocol.org` Slice F-6).
 //!
 //! Dropping a [`SocketEnd`] tears down both threads instead of leaking them
 //! (P4-18, P4-32): `Drop` closes the outbound queue, waits a bounded window for
-//! a healthy peer to receive what is still queued, then on Unix `shutdown(2)`s
-//! the connection — which unblocks the reader's `read(2)` with EOF and any
-//! parked write *and* signals the peer, whose own reader sees EOF and reports
-//! `Disconnected` to its consumers — and joins both now-bounded threads.
-//! Non-Unix targets keep the pre-P4-18 status quo: neither thread can be
-//! interrupted, so both are detached rather than joined.
+//! a healthy peer to receive what is still queued, then on Unix calls
+//! `shutdown(2)` on the connection and joins both threads. The `shutdown(2)`
+//! unblocks the reader's `read(2)` with EOF and any blocked write, which bounds
+//! both joins, *and* signals the peer, whose own reader sees EOF and reports
+//! `Disconnected` to its consumers. On non-Unix targets neither thread can be
+//! interrupted (the behavior from before P4-18), so both are detached rather
+//! than joined.
 
 use std::io::{self, Read, Write};
 use std::sync::Arc;
@@ -47,43 +48,44 @@ use crate::codec::{decode, encode};
 use crate::message::{FromClient, FromServer};
 use crate::transport::{ClientTransport, Disconnected, ServerTransport};
 
-/// Reject a length prefix larger than this rather than allocating for it — a
+/// Reject a length prefix larger than this rather than allocating for it, so a
 /// corrupt or hostile peer cannot make us reserve gigabytes (P4-3).
 const MAX_FRAME: u32 = 64 * 1024 * 1024;
 
 /// Outbound queue depth in frames (P4-30). Together with [`QUEUE_BYTES`] this
-/// is the slack a peer may fall behind by before it is evicted; the frame count
-/// additionally caps a flood of tiny messages the byte budget would never
-/// notice. 1024 is far past anything a peer that is reading can accumulate: a
+/// is how far a peer may fall behind before it is evicted. The frame count also
+/// caps a flood of tiny messages that the byte budget would never catch. 1024
+/// is far past anything a peer that is reading can accumulate: a
 /// render tick emits a handful of frames per view, and the peer's reader thread
 /// drains the socket continuously into its own channel, so a thousand frames
 /// still outstanding here means it has stopped reading — not that it is
 /// momentarily behind.
 pub const QUEUE_FRAMES: usize = 1024;
 
-/// Outbound queue depth in bytes (P4-30) — memory this end will hold for a peer
-/// that is not keeping up. Derived from what the kernel already buffers: a Unix
-/// stream socket absorbs ~176 KiB before the writer blocks (measured on Linux —
-/// 180 224 bytes, `SO_SNDBUF` 208 KiB), so 8 MiB is ~47× that: far more than a
-/// resize storm or a syntax-install repaint bursts, and small enough that a peer
-/// which has stopped reading is evicted within a second of ordinary editing
-/// instead of growing this process without bound.
+/// Outbound queue depth in bytes (P4-30): the memory this end will hold for a
+/// peer that is not keeping up. It is derived from what the kernel already
+/// buffers. A Unix stream socket absorbs ~176 KiB before the writer blocks
+/// (measured on Linux: 180 224 bytes, `SO_SNDBUF` 208 KiB), so 8 MiB is ~47×
+/// that. This is far more than a resize storm or a syntax-install repaint sends
+/// in a burst, and small enough that a peer which has stopped reading is
+/// evicted within a second of ordinary editing instead of growing this process
+/// without bound.
 pub const QUEUE_BYTES: usize = 8 * 1024 * 1024;
 
 /// How many frames *larger* than the whole byte budget may be queued at once
 /// (P4-30). Such a frame — a snapshot of a pathological long line — cannot be
 /// charged against [`QUEUE_BYTES`] without refusing every ordinary frame behind
 /// it for as long as it takes to drain through the kernel's ~176 KiB buffer,
-/// which would evict a peer that is reading perfectly well. It takes one of
-/// these slots and no bytes instead, so what this end will hold for a peer is
-/// bounded by `QUEUE_BYTES + OVERSIZED_SLOTS * MAX_FRAME`. Two, so a second
-/// long line queued behind the first is still deliverable while the count stays
-/// a cap rather than a licence.
+/// which would evict a peer that is reading normally. It takes one of these
+/// slots and no bytes instead, so what this end will hold for a peer is bounded
+/// by `QUEUE_BYTES + OVERSIZED_SLOTS * MAX_FRAME`. The value is two so that a
+/// second long line queued behind the first is still deliverable, and the count
+/// still limits how much can be queued.
 pub const OVERSIZED_SLOTS: usize = 2;
 
-/// How long `Drop` waits for the writer to drain a *healthy* peer before the
-/// `shutdown(2)` that would truncate it (P4-32). Bounded, because a peer that
-/// stopped reading must not be able to delay teardown.
+/// How long `Drop` waits for the writer to drain the queue to a *healthy* peer
+/// before the `shutdown(2)` that would truncate it (P4-32). Bounded, because a
+/// peer that stopped reading must not be able to delay teardown.
 const FLUSH_GRACE: Duration = Duration::from_millis(500);
 
 /// A frame on its way to the writer thread, tagged with which of the two
@@ -112,8 +114,8 @@ struct WriterState {
     evicted: AtomicBool,
     /// `shutdown(2)` is the only way to interrupt a blocked `read(2)` or
     /// `write(2)` on the socket. Holding the stream here keeps its descriptor
-    /// open for as long as anyone can ask for that, even after both threads
-    /// have exited, so the call cannot reach an fd the OS has since recycled.
+    /// open for as long as the call can still be made, even after both threads
+    /// have exited, so it cannot reach an fd the OS has since recycled.
     #[cfg(unix)]
     stream: Arc<Stream>,
 }
@@ -132,8 +134,8 @@ impl WriterState {
             };
             // SAFETY: `fd` borrows from the stream this state owns a share of,
             // so it is open for the duration of the call. The return value is
-            // ignored: it only fails if the socket is already unconnected,
-            // which just means there is nothing left to unblock.
+            // ignored because the call only fails if the socket is already
+            // unconnected, and then there is nothing left to unblock.
             unsafe { libc::shutdown(fd.as_raw_fd(), libc::SHUT_RDWR) };
         }
     }
@@ -152,16 +154,16 @@ impl WriterState {
 
 /// One end of a framed socket connection: a bounded outbound queue feeding a
 /// writer thread, and a reader-thread-fed channel of decoded `In` messages.
-/// Neither direction blocks the caller (F-6) — a peer that stops draining fills
-/// the queue and is evicted, which its consumer sees as an ordinary
+/// Neither direction blocks the caller (F-6). A peer that stops draining fills
+/// the queue and is evicted, and its consumer sees that as an ordinary
 /// `Disconnected`. Both `JoinHandle`s are held so `Drop` can reap them (P4-18)
 /// instead of leaking them.
 pub struct SocketEnd<In> {
     /// Frames awaiting the writer thread. `None` only from `Drop`, which drops
     /// the sender to make the writer drain the queue and exit.
     frames: Option<Sender<Queued>>,
-    /// Signalled once by the writer after it drains a closed queue with no
-    /// error — the bounded flush window `Drop` waits on (P4-32).
+    /// Signaled once by the writer after it drains a closed queue with no
+    /// error. `Drop` waits on it for its bounded flush window (P4-32).
     drained: Receiver<()>,
     state: Arc<WriterState>,
     writer: Option<JoinHandle<()>>,
@@ -213,14 +215,14 @@ impl<In: DeserializeOwned + Send + 'static> SocketEnd<In> {
             return Err(Disconnected);
         }
         // Encoding stays on the caller's thread: encode failures surface
-        // synchronously, and the finished frame is what the queue budget is
-        // accounted in. Prefix and payload are concatenated here so the writer
-        // emits each frame with a single `write_all` — framing stays atomic
-        // without a lock now that one thread owns the send half.
+        // synchronously, and the queue budget is counted in bytes of the
+        // finished frame. Prefix and payload are concatenated here so the
+        // writer emits each frame with a single `write_all`. One thread owns
+        // the send half, so framing stays atomic without a lock.
         let bytes = encode(msg).map_err(|_| Disconnected)?;
         let len = u32::try_from(bytes.len()).map_err(|_| Disconnected)?;
-        // A frame the peer's reader would refuse to allocate for is already
-        // undeliverable, and admitting it would blow the queue's memory bound.
+        // A frame the peer's reader would not allocate for is already
+        // undeliverable, and admitting it would break the queue's memory bound.
         if len > MAX_FRAME {
             return Err(Disconnected);
         }
@@ -264,14 +266,15 @@ impl<In: DeserializeOwned + Send + 'static> SocketEnd<In> {
             counted,
         }) {
             Ok(()) => Ok(()),
-            // The frame count is the other half of the same backpressure: a
-            // full channel is a peer that is not draining.
+            // The frame count applies the same backpressure: a full channel
+            // means a peer that is not draining.
             Err(TrySendError::Full(frame)) => {
                 self.state.release(&frame);
                 Err(self.evict())
             }
             // The writer has already exited after a write error, so the peer
-            // hung up on us — an ordinary disconnect, not this end's doing.
+            // hung up on us. That is an ordinary disconnect, not this end's
+            // doing.
             Err(TrySendError::Disconnected(frame)) => {
                 self.state.release(&frame);
                 Err(Disconnected)
@@ -340,11 +343,11 @@ impl<In> Drop for SocketEnd<In> {
     /// `Shutdown` notification or last render — before the `shutdown(2)` that
     /// would truncate it. A connection already declared dead skips that wait,
     /// so tearing an evicted peer down stays prompt. On Unix `shutdown(2)`
-    /// unblocks the reader's in-flight `read(2)` with EOF and any parked write
-    /// with an error — so both joins below are bounded — and simultaneously
-    /// signals the peer, whose own reader sees EOF and reports `Disconnected`
-    /// to its consumers. Non-Unix has no equivalent way to interrupt a blocked
-    /// call, so both threads are left detached (the pre-P4-18 status quo,
+    /// unblocks the reader's in-flight `read(2)` with EOF and any blocked write
+    /// with an error, so both joins below are bounded. It also signals the
+    /// peer, whose own reader sees EOF and reports `Disconnected` to its
+    /// consumers. Non-Unix has no equivalent way to interrupt a blocked call,
+    /// so both threads are left detached (the behavior from before P4-18,
     /// documented in the module doc).
     fn drop(&mut self) {
         self.frames = None;
@@ -366,7 +369,7 @@ impl<In> Drop for SocketEnd<In> {
 
 /// Read length-prefixed frames off `recv`, decode each to `In`, and forward it
 /// to `tx`. Returns (ending the thread) on EOF, a decode error (protocol
-/// desync), an over-long frame, or a dropped receiver — each of which becomes a
+/// desync), an over-long frame, or a dropped receiver. Each of these becomes a
 /// `Disconnected` for the consumer when the channel closes.
 fn read_loop<In: DeserializeOwned, R: Read>(mut recv: R, tx: &Sender<In>) {
     loop {
@@ -394,8 +397,8 @@ fn read_loop<In: DeserializeOwned, R: Read>(mut recv: R, tx: &Sender<In>) {
 }
 
 /// Write queued frames to `send` until the queue closes or the socket breaks.
-/// Being the only thread that writes to the socket is what
-/// lets [`SocketEnd::write_frame`] be a channel push instead of a blocking
+/// This is the only thread that writes to the socket, so
+/// [`SocketEnd::write_frame`] can be a channel push instead of a blocking
 /// write (P4-29). A frame's budget is released only once it has actually
 /// reached the socket, so the budgets measure memory this end is still holding
 /// for the peer. A write error kills the connection: the reader then sees EOF
@@ -481,12 +484,12 @@ impl Drop for SocketListener {
 /// The name actually bound or connected for socket `path`. Unix local
 /// sockets are filesystem objects, so the path *is* the name. Windows named
 /// pipes live in a flat `\\.\pipe\` namespace with no directories, so the
-/// path is flattened into a pipe name instead — separators and the drive
+/// path is flattened into a pipe name instead, with separators and the drive
 /// colon replaced, keeping distinct paths distinct. `cfg!` rather than an
 /// attribute so both branches compile on every host. The Windows security
-/// model differs too (pipe ACLs, not directory modes — P4-7's hardening is
+/// model differs too (pipe ACLs, not directory modes; P4-7's hardening is
 /// Unix-only) and `resolve_socket_path`'s uid-0 fallback makes the mapped
-/// name machine-global there; both are recorded open items for any real
+/// name machine-global there. Both are recorded open items for any real
 /// Windows release, not test blockers (tests bind under unique tempdirs).
 fn platform_socket_name(path: &str) -> std::borrow::Cow<'_, str> {
     if cfg!(windows) {
@@ -500,7 +503,7 @@ fn platform_socket_name(path: &str) -> std::borrow::Cow<'_, str> {
 }
 
 /// Bind a listener at `path`. Secures the containing directory (per-user,
-/// `0o700`, owner-verified — P4-7), removes any stale socket file left by a
+/// `0o700`, owner-verified, P4-7), removes any stale socket file left by a
 /// crashed daemon, binds, and restricts the socket file to `0o600`.
 ///
 /// Fails with `AddrInUse` when a daemon already answers at `path`: unlinking
@@ -521,7 +524,7 @@ pub fn listen(path: &str) -> io::Result<SocketListener> {
 
 /// Remove the socket file at `path` if nothing answers on it. A file that is
 /// not a socket is someone's data named by mistake in `$IOTA_SOCKET`, so it is
-/// refused rather than removed.
+/// left in place and an error is returned.
 #[cfg(unix)]
 fn clear_stale_socket(path: &str) -> io::Result<()> {
     use std::os::unix::fs::FileTypeExt;
@@ -562,7 +565,8 @@ pub fn connect(path: &str) -> io::Result<ClientTransport> {
     #[cfg(unix)]
     if let Some(dir) = socket_dir(path) {
         match verify_socket_dir(dir, current_uid()) {
-            // No directory is no daemon: the connect below says it better.
+            // A missing directory means no daemon, and the connect below
+            // reports that better.
             Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
             _ => {}
         }
@@ -576,11 +580,11 @@ pub fn connect(path: &str) -> io::Result<ClientTransport> {
 /// Resolve the socket path both ends agree on (P4-4), from the relevant env
 /// values: `$IOTA_SOCKET` (an explicit path) wins, else
 /// `$XDG_RUNTIME_DIR/iota/default.sock` (per-user, tmpfs, the normal Linux case),
-/// else `/tmp/iota-<uid>/default.sock` — tagged by the real numeric uid (never a
-/// spoofable `$USER`), so a shared `/tmp` cannot collide (P4-7). Kept short
-/// because a Unix socket path over ~108 bytes fails to bind
-/// (`sockaddr_un.sun_path`). Pure over its arguments, so both the daemon and the
-/// connecting client compute the same path.
+/// else `/tmp/iota-<uid>/default.sock`. The last is tagged by the real numeric
+/// uid (never a spoofable `$USER`), so a shared `/tmp` cannot collide (P4-7).
+/// Kept short because a Unix socket path over ~108 bytes fails to bind
+/// (`sockaddr_un.sun_path`). Pure over its arguments, so both the daemon and
+/// the connecting client compute the same path.
 pub fn resolve_socket_path(
     iota_socket: Option<&str>,
     xdg_runtime_dir: Option<&str>,
@@ -595,12 +599,12 @@ pub fn resolve_socket_path(
     format!("/tmp/iota-{uid}/default.sock")
 }
 
-/// The current user's real uid — the per-user tag and the ownership the socket
-/// directory must have (P4-7). `getuid` cannot fail. Non-Unix targets (Windows
-/// named pipes have a separate ACL model) report 0.
+/// The current user's real uid, used as the per-user tag and as the ownership
+/// the socket directory must have (P4-7). `getuid` cannot fail. Non-Unix
+/// targets (Windows named pipes have a separate ACL model) report 0.
 #[cfg(unix)]
 pub fn current_uid() -> u32 {
-    // SAFETY: `getuid` is always safe — it reads the caller's real uid and
+    // SAFETY: `getuid` is always safe: it reads the caller's real uid and
     // cannot fail or touch memory.
     unsafe { libc::getuid() }
 }
@@ -614,9 +618,9 @@ pub fn current_uid() -> u32 {
 /// it (P4-7): the containing directory must be a real directory, owned by
 /// `uid`, with mode `0o700`. We create it that way if absent; if it already
 /// exists we *verify* those properties (using `symlink_metadata`, which does not
-/// follow a symlink) and refuse to bind otherwise — a local attacker who
+/// follow a symlink) and refuse to bind otherwise. A local attacker who
 /// pre-creates a predictable path (e.g. under `/tmp`) as a symlink or a
-/// world-accessible directory cannot then intercept the socket.
+/// world-accessible directory then cannot intercept the socket.
 #[cfg(unix)]
 pub fn secure_socket_dir(socket_path: &str, uid: u32) -> io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
@@ -635,7 +639,7 @@ pub fn secure_socket_dir(socket_path: &str, uid: u32) -> io::Result<()> {
     }
 
     // `create` (non-recursive) fails with `AlreadyExists` rather than adopting a
-    // pre-existing directory — so we only trust a directory we just made 0o700.
+    // pre-existing directory, so we only trust a directory we just made 0o700.
     match std::fs::DirBuilder::new().mode(0o700).create(dir) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => verify_socket_dir(dir, uid),
@@ -690,8 +694,8 @@ pub fn secure_socket_dir(socket_path: &str, _uid: u32) -> io::Result<()> {
     Ok(())
 }
 
-/// Restrict the bound socket file to owner-only (`0o600`) — defense in depth
-/// beneath the `0o700` directory, which is what actually blocks other users.
+/// Restrict the bound socket file to owner-only (`0o600`). This is defense in
+/// depth under the `0o700` directory, which is what blocks other users.
 #[cfg(unix)]
 fn restrict_socket_file(path: &str) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
@@ -777,7 +781,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = format!("{}/run/s.sock", dir.path().display());
         secure_socket_dir(&path, current_uid()).unwrap();
-        // std's listener does not unlink on drop: the file a crash leaves.
+        // std's listener does not unlink on drop, so this leaves the file a
+        // crash would leave.
         drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
         assert!(listen(&path).is_ok());
     }
@@ -846,8 +851,8 @@ mod tests {
     fn peer_close_disconnects_the_transport() {
         // A peer fully closing (a client *process* exiting closes both fds) makes
         // the reader thread see EOF and close the channel, so `recv` reports
-        // `Disconnected`. Modeled with a bare, unsplit `Stream` the test drops
-        // outright — the F-1 disconnect path is always peer-initiated this way
+        // `Disconnected`. Modeled with a bare, unsplit `Stream` that the test
+        // drops. The F-1 disconnect path is always peer-initiated this way
         // (a `SocketEnd` dropped in-process leaves its reader thread blocked until
         // process exit; clean local teardown is an F-4 lifecycle concern).
         let dir = tempfile::tempdir().unwrap();
@@ -866,19 +871,19 @@ mod tests {
         assert_eq!(server.recv(), Err(Disconnected));
     }
 
-    // Unix-only, matching the mechanism it pins: drop-side teardown rides the
+    // Unix-only, matching the mechanism it pins: drop-side teardown uses the
     // shared-fd `shutdown(2)` in `SocketEnd::drop`, and named pipes have no
-    // half-close equivalent — on Windows the dropped end's reader keeps the
+    // half-close equivalent. On Windows the dropped end's reader keeps the
     // handle open and the peer's blocking `recv` here would hang the suite.
-    // The `Drop` doc records that as the documented non-Unix gap; closing it
-    // is part of the open Windows-transport item (peers that *exit* still
-    // propagate EOF, which is the path real disconnects take).
+    // The `Drop` doc records that non-Unix gap. Closing it is part of the open
+    // Windows-transport item. (Peers that *exit* still propagate EOF, and that
+    // is the path real disconnects take.)
     #[cfg(unix)]
     #[test]
     fn dropping_a_split_end_disconnects_the_peer() {
         // Unlike `peer_close_disconnects_the_transport`, both ends here are
-        // real split `SocketEnd`s (server via `accept`, client via `connect`)
-        // — the case F-1 could not cover locally and P4-18 exists for.
+        // real split `SocketEnd`s (server via `accept`, client via `connect`).
+        // F-1 could not cover this case locally, and P4-18 exists for it.
         let dir = tempfile::tempdir().unwrap();
         let path = format!("{}/run/s.sock", dir.path().display());
         let listener = listen(&path).unwrap();
@@ -904,7 +909,7 @@ mod tests {
     // ── Slice F-6: non-blocking sends ─────────────────────────────────────
 
     /// A bound listener, the server-side [`SocketEnd`] its `accept` produced,
-    /// and a connected peer that *never reads* — so the peer's receive buffer
+    /// and a connected peer that *never reads*, so the peer's receive buffer
     /// and the sender's socket buffer fill and stay full. The peer is a bare
     /// `Stream` built the same way `peer_close_disconnects_the_transport`
     /// builds one, because a `SocketEnd` peer would spawn a reader thread that
@@ -941,7 +946,7 @@ mod tests {
     /// Run `work` on a *detached* thread and return its value, failing the test
     /// if it does not finish in time. Detached rather than scoped because the
     /// regression these tests guard is an unbounded block: joining would hang
-    /// the suite where failing it is the whole point.
+    /// the suite, and the test has to fail instead.
     #[cfg(unix)]
     fn off_thread<T: Send + 'static>(what: &str, work: impl FnOnce() -> T + Send + 'static) -> T {
         let (report, done) = bounded::<T>(1);
@@ -986,8 +991,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn queued_bytes_stay_bounded_under_a_flood() {
-        // What a stalled peer costs this process is exactly the queue (P4-30):
-        // flooding it with many times the budget must never accumulate past it.
+        // A stalled peer costs this process only the queue (P4-30): flooding it
+        // with many times the budget must never accumulate past the budget.
         let (_dir, _listener, server, peer) = stalled_pair();
         let (accepted, peak, evicted) = off_thread("the flood", move || {
             let text = "x".repeat(64 * 1024);
@@ -1045,9 +1050,9 @@ mod tests {
     fn dropping_an_end_flushes_queued_frames() {
         // P4-32: `Drop`'s `shutdown(2)` would truncate whatever the writer has
         // not pushed yet, so it first gives a healthy peer a bounded window to
-        // receive it — this is what carries a final `Shutdown` or last render
-        // across teardown. 800 KiB queued in a tight loop is well past what
-        // the kernel takes, so frames really are in flight at the drop.
+        // receive it. That window is how a final `Shutdown` or last render gets
+        // through teardown. 800 KiB queued in a tight loop is well past what
+        // the kernel takes, so frames are still in flight at the drop.
         let dir = tempfile::tempdir().unwrap();
         let path = format!("{}/run/s.sock", dir.path().display());
         let listener = listen(&path).unwrap();
@@ -1096,7 +1101,7 @@ mod tests {
     }
 
     /// A bound listener and a *healthy* peer: a real [`SocketEnd`] whose
-    /// reader thread drains the socket continuously — the counterpart to
+    /// reader thread drains the socket continuously. The counterpart to
     /// [`stalled_pair`].
     fn healthy_pair() -> (
         tempfile::TempDir,
@@ -1126,7 +1131,7 @@ mod tests {
         // ordinary frames queued behind it — while it is still draining
         // through the ~176 KiB the kernel buffers — are admitted against an
         // empty budget. Charging it would refuse all of them and evict a peer
-        // that is reading perfectly well (P4-30).
+        // that is reading normally (P4-30).
         let (_dir, _listener, server, client) = healthy_pair();
 
         let long_line = oversized("h");
@@ -1191,9 +1196,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_third_oversized_frame_evicts_a_stalled_peer() {
-        // The allowance is a fixed slot count, not licence to queue without
-        // bound: a peer that never drains parks the writer on the first frame,
-        // so the third finds both slots still taken (P4-30).
+        // The allowance is a fixed slot count, so it does not permit unbounded
+        // queuing: a peer that never drains parks the writer on the first
+        // frame, and the third finds both slots still taken (P4-30).
         let (_dir, _listener, server, peer) = stalled_pair();
         let (results, evicted) = off_thread("three oversized sends", move || {
             let long_line = oversized("h");
@@ -1215,10 +1220,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn dropping_an_end_whose_peer_vanished_returns_promptly() {
-        // The flush window exists for a peer that is still reading; when the
-        // peer has gone the writer's own error is the answer, and it releases
-        // the window on its way out rather than leaving teardown — on the
-        // server, the single Lua thread — to sit out the whole grace (P4-32).
+        // The flush window exists for a peer that is still reading. When the
+        // peer has gone, the writer gets a write error and releases the window
+        // as it exits, rather than leaving teardown (on the server, the single
+        // Lua thread) to wait out the whole grace period (P4-32).
         let (_dir, _listener, server, peer) = stalled_pair();
         drop(peer);
         let elapsed = off_thread("teardown against a vanished peer", move || {
@@ -1239,9 +1244,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_peer_hangup_is_not_an_eviction() {
-        // `evicted()` is the server's cue to log a slow client, so it has to
-        // mean exactly that: a peer that hung up on us is an ordinary
-        // disconnect, whichever way the failing send discovers it (P4-31).
+        // `evicted()` is the server's cue to log a slow client, so it must be
+        // true only for one: a peer that hung up on us is an ordinary
+        // disconnect, however the failing send discovers it (P4-31).
         let (_dir, _listener, server, peer) = stalled_pair();
         drop(peer);
         assert_eq!(
@@ -1252,11 +1257,11 @@ mod tests {
 
         // The reader seeing EOF says nothing about the writer, which is
         // blocked on an empty queue until a frame gives it something to fail
-        // on — so queue exactly one (on a fresh pair it is always admitted,
+        // on. So queue exactly one (on a fresh pair it is always admitted,
         // so its own result proves nothing yet) and wait for the writer's
-        // report instead of spinning. That report is the only event that
-        // makes the *next* send observe the death; a fixed retry count just
-        // races the scheduler, which is what flaked under CI load.
+        // report instead of spinning. The *next* send observes the death only
+        // after that report. A fixed retry count just races the scheduler, and
+        // that was flaky under CI load.
         let _ = server.send(status("after the hangup"));
         assert_eq!(
             server.drained.recv_timeout(Duration::from_secs(5)),

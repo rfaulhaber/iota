@@ -4,29 +4,28 @@
 //! `workspace:search_async(spec)` compiles the query on the main thread,
 //! snapshots every open file-backed buffer (so results reflect what the user
 //! sees, not what disk holds), and spawns one scheduler job that walks the
-//! workspace root serially — gitignore-aware via the `ignore` crate — scanning
+//! workspace root serially (gitignore-aware via the `ignore` crate), scanning
 //! each file and pushing display-ready entries into a shared accumulator. The
 //! consuming Lua command drains the accumulator through the returned handle's
 //! `take()`, parking on the `search_wait` effect whenever it runs dry; the
 //! job fires the parked command's waiter directly after each push, the same
 //! job-side resumption the `sleep`/`io` effects use (a completed background
-//! job needs no server relay — only wire-answered effects do).
+//! job needs no server relay; only wire-answered effects do).
 //!
-//! Entries carry `(path, line, col, line_text, ranges)` — snapshots by
-//! design, deliberately *not* live positions: a jump re-resolves at jump time
-//! and tolerates drift (grep-buffer semantics, S-10). There is nothing to go
-//! stale, so `E_STALE` does not apply and the handle is version-less.
+//! Entries carry `(path, line, col, line_text, ranges)`. They are snapshots,
+//! *not* live positions: a jump re-resolves at jump time and tolerates drift
+//! (grep-buffer semantics, S-10). Nothing can go stale, so `E_STALE` does not
+//! apply and the handle is version-less.
 //!
-//! Contract: the open-buffer overlay's identity is the canonical path — a
-//! disk entry and an open buffer only match when both resolve to the same
-//! form, which requires the root `search_async` is called with to already be
-//! canonical (nothing here re-canonicalizes it). What the walk bounds, and
-//! at what granularity: entries across the whole walk ([`PROJECT_ENTRY_CAP`]),
-//! matches within one file (`MATCH_CAP`), bytes materialized for one file
-//! ([`PROJECT_FILE_BYTE_CAP`]), text materialized per entry
-//! ([`ENTRY_TEXT_CAP`]), and cancellation latency — checked between
+//! Contract: the open-buffer overlay is keyed by canonical path. A disk entry
+//! and an open buffer only match when both resolve to the same form, so the
+//! root `search_async` is called with must already be canonical (nothing here
+//! re-canonicalizes it). The walk bounds entries across the whole walk
+//! ([`PROJECT_ENTRY_CAP`]), matches within one file (`MATCH_CAP`), bytes
+//! materialized for one file ([`PROJECT_FILE_BYTE_CAP`]), text materialized
+//! per entry ([`ENTRY_TEXT_CAP`]), and cancellation latency (checked between
 //! files, between chunks of one file's read, and between matches within one
-//! file. What it does not bound: total bytes read across the whole walk.
+//! file). It does not bound the total bytes read across the whole walk.
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -42,10 +41,11 @@ use parking_lot::Mutex;
 
 use crate::scheduler::{JobId, Scheduler};
 
-/// Total entry (matching-line) cap across the whole walk, kin to the engine's
-/// per-buffer [`MATCH_CAP`]: bounded enumeration over a degenerate query (a
-/// single letter over a monorepo) rather than an unbounded results buffer.
-/// A capped walk stops early and reports `clipped` — never a silent prefix.
+/// Total entry (matching-line) cap across the whole walk, like the engine's
+/// per-buffer [`MATCH_CAP`]. It bounds the enumeration for a degenerate query
+/// (a single letter over a monorepo), so the results buffer cannot grow
+/// without limit. A capped walk stops early and reports `clipped`, so a
+/// partial result is never silent.
 pub const PROJECT_ENTRY_CAP: usize = 100_000;
 
 /// A file whose first bytes contain a NUL is binary and skipped.
@@ -58,20 +58,20 @@ const READ_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Per-file cap on what one search materializes in memory. The walk runs
 /// entirely off the interactive thread (`spawn_blocking`), so this bounds
-/// the *worker's* memory — a searched file becomes one `String` — never the
-/// interactive thread, which never sees the file at all. A file whose
+/// the *worker's* memory (a searched file becomes one `String`). The
+/// interactive thread never sees the file. A file whose
 /// metadata length exceeds the cap, or whose read crosses it (a file growing
-/// under the walk), is skipped and the search is marked `clipped` — the same
+/// under the walk), is skipped and the search is marked `clipped`, the same
 /// incomplete-results signal as the entry and match caps. The open-buffer
 /// overlay is exempt: it is already resident, not memory the walk adds.
 pub const PROJECT_FILE_BYTE_CAP: u64 = 32 * 1024 * 1024;
 
-/// Bound on how much of a matching line one [`Entry`] carries into `text` —
+/// Bound on how much of a matching line one [`Entry`] carries into `text`:
 /// a single minified-JS line with one match must not hand multiple
 /// megabytes to Lua for one result. Clipped at a char boundary; a match
 /// entirely past the clip point is dropped from `ranges` rather than kept
-/// with no text to point at. This is a preview truncation, never the
-/// walk's `clipped` signal — nothing was missed, only shortened.
+/// with no text to point at. This truncates the preview only and does not set
+/// the walk's `clipped` signal: nothing was missed, only shortened.
 const ENTRY_TEXT_CAP: usize = 1024;
 
 /// Walk-tunable limits, split out of the constants above so tests exercise a
@@ -92,8 +92,8 @@ impl Default for Limits {
 
 impl Limits {
     /// The one non-default construction path (tests exercising a smaller
-    /// byte cap or chunk size), so a `read_chunk_bytes` of 0 — which would
-    /// read every file as empty — cannot slip in.
+    /// byte cap or chunk size), so a `read_chunk_bytes` of 0, which would read
+    /// every file as empty, cannot get through.
     #[cfg(test)]
     fn new(file_byte_cap: u64, read_chunk_bytes: usize) -> Self {
         Self {
@@ -113,12 +113,12 @@ enum FileRead {
     /// The text to search — from the open-buffer overlay or the file's own
     /// bytes.
     Text(String),
-    /// Not eligible for search (binary, unreadable, vanished mid-walk) — an
+    /// Not eligible for search (binary, unreadable, vanished mid-walk): an
     /// ordinary skip, not a signal of incomplete results.
     Skip,
-    /// Over [`Limits::file_byte_cap`], up front or discovered mid-read —
-    /// skipped, and unlike `Skip`, this narrows the results: the walk
-    /// reports `clipped`.
+    /// Over [`Limits::file_byte_cap`], up front or discovered mid-read. It is
+    /// skipped and, unlike `Skip`, this narrows the results: the walk reports
+    /// `clipped`.
     OverCap,
 }
 
@@ -143,15 +143,15 @@ type Waiter = Box<dyn FnOnce() + Send>;
 
 /// One live project search, keyed by token.
 struct Search {
-    /// The walker job, cancelled by [`cancel`] / [`clear`] / a parked
+    /// The walker job, canceled by [`cancel`] / [`clear`] / a parked
     /// command's own cancellation (the effect arm hands this id to the
     /// dispatcher as the parked command's job).
     job: Option<JobId>,
     entries: Vec<Entry>,
     done: bool,
-    /// Set once any of the walk's three caps trip — [`PROJECT_ENTRY_CAP`],
+    /// Set once any of the walk's three caps trip ([`PROJECT_ENTRY_CAP`],
     /// the per-file `MATCH_CAP`, or a file skipped over
-    /// [`PROJECT_FILE_BYTE_CAP`] — meaning the results may be incomplete.
+    /// [`PROJECT_FILE_BYTE_CAP`]), meaning the results may be incomplete.
     /// Never cleared once set.
     clipped: bool,
     waiter: Option<Waiter>,
@@ -185,8 +185,8 @@ fn not_installed() -> mlua::Error {
 }
 
 /// Spawn the walker for `spec` under `root`. Compilation runs here, on the
-/// main thread — µs-scale validation, so a typo'd pattern reports as the
-/// ordinary `Err` (the SR-5 rule) — and open file-backed buffers are
+/// main thread (µs-scale validation, so a typo'd pattern reports as the
+/// ordinary `Err`, the SR-5 rule), and open file-backed buffers are
 /// snapshotted here so the walk searches what the user sees. Returns the
 /// handle token; raises when the machinery is not installed.
 pub(crate) fn spawn(
@@ -197,7 +197,7 @@ pub(crate) fn spawn(
     spawn_with_limits(lua, root, spec, Limits::default())
 }
 
-/// [`spawn`] with explicit [`Limits`] — tests use a tiny byte cap instead of
+/// [`spawn`] with explicit [`Limits`]: tests use a tiny byte cap instead of
 /// multi-megabyte fixtures.
 fn spawn_with_limits(
     lua: &Lua,
@@ -240,7 +240,7 @@ fn spawn_with_limits(
             let walk_inner = Arc::clone(&inner);
             let walked = tokio::task::spawn_blocking(move || {
                 // Canonicalizing is a filesystem call; it runs here, beside
-                // the walk itself, so the calling thread never pays for it.
+                // the walk itself, and not on the calling thread.
                 let overlay = canonicalize_overlay(overlay);
                 walk_project(&root, &query, overlay, &walk_inner, token, &limits, || {
                     cancel.is_cancelled()
@@ -260,7 +260,7 @@ fn spawn_with_limits(
     Ok(Ok(token))
 }
 
-/// Snapshot every open buffer with a file path, under the `Editor` borrow —
+/// Snapshot every open buffer with a file path, under the `Editor` borrow, with
 /// paths as recorded on the buffers, not yet canonical. Canonicalizing is a
 /// filesystem call, deferred to [`canonicalize_overlay`] inside the walker's
 /// `spawn_blocking` closure so it never runs on the calling thread.
@@ -283,8 +283,8 @@ fn snapshot_open_buffers(lua: &Lua) -> mlua::Result<Vec<(Utf8PathBuf, Box<dyn Te
 
 /// Key the overlay by canonical path so walker paths (canonical root +
 /// relative components) find it. A buffer whose path does not resolve
-/// (deleted or never-saved file) drops out — the walker would not visit it
-/// either. Runs inside `spawn_blocking`, beside the walk.
+/// (deleted or never-saved file) drops out, since the walker would not visit
+/// it either. Runs inside `spawn_blocking`, beside the walk.
 fn canonicalize_overlay(
     snapshot: Vec<(Utf8PathBuf, Box<dyn TextStore>)>,
 ) -> HashMap<Utf8PathBuf, Box<dyn TextStore>> {
@@ -323,7 +323,7 @@ fn walk_project(
         let Some(path) = Utf8Path::from_path(dirent.path()) else {
             continue;
         };
-        // The walker's own dirent metadata, not a second stat — `None` when
+        // The walker's own dirent metadata, not a second stat; `None` when
         // unavailable defers the cap entirely to the read's own growth check.
         let len = dirent.metadata().map(|m| m.len()).ok();
         let text = match read_searchable(&mut overlay, path, len, limits, &mut cancelled) {
@@ -344,9 +344,9 @@ fn walk_project(
         clipped |= matches.clipped;
         let display = path.strip_prefix(root).unwrap_or(path);
         // One canonical `/` on the wire regardless of host separator: the
-        // entry path is Lua-visible surface (results rendering, the jump's
+        // entry path is visible to Lua (results rendering, the jump's
         // `root .. "/" .. rel` join), so Windows' native backslashes would
-        // leak platform variance into every consumer. Components are parsed
+        // expose platform differences to every consumer. Components are parsed
         // under the platform's own rules, so a Unix filename containing a
         // literal backslash passes through untouched.
         let display: String = display
@@ -369,17 +369,17 @@ fn walk_project(
 }
 
 /// The text to scan for `path`: an open buffer's snapshot when one exists
-/// (consumed — the walk visits each path once, and this path is exempt from
-/// `limits.file_byte_cap` — it is already resident), otherwise the file's
-/// bytes, read in `limits.read_chunk_bytes` chunks with `cancelled` checked
-/// between each. The head is read and sniffed for a NUL *before* the byte
-/// cap is ever consulted — a checked-in binary well over the cap is an
-/// ordinary skip, not a `clipped` walk, no matter its size. Only once the
-/// sniff is clean does `len` (the walker's own dirent metadata, `None` when
-/// unavailable) get to rule the file `OverCap` up front; the read's own
-/// growth past the cap is still caught as it goes, for a file that grows
-/// under the walk or whose length was unknown. Decoded lossily like the
-/// load pipeline otherwise (search sees what an open would).
+/// (consumed, since the walk visits each path once; this path is exempt from
+/// `limits.file_byte_cap` because it is already resident), otherwise the
+/// file's bytes, read in `limits.read_chunk_bytes` chunks with `cancelled`
+/// checked between each. The head is read and sniffed for a NUL *before* the
+/// byte cap is consulted, so a checked-in binary well over the cap is an
+/// ordinary skip, not a `clipped` walk, whatever its size. Once the sniff is
+/// clean, `len` (the walker's own dirent metadata, `None` when unavailable)
+/// can mark the file `OverCap` up front. A read that grows past the cap is
+/// also caught as it goes, for a file that grows during the walk or whose
+/// length was unknown. Otherwise the bytes are decoded lossily, as the load
+/// pipeline does (search sees what an open would).
 fn read_searchable(
     overlay: &mut HashMap<Utf8PathBuf, Box<dyn TextStore>>,
     path: &Utf8Path,
@@ -506,7 +506,7 @@ fn group_by_line(path: &str, text: &str, ranges: &[std::ops::Range<usize>]) -> V
 }
 
 /// Job side: append a batch and wake any parked consumer. The waiter fires
-/// outside the lock — it sends on the dispatcher's resume channel and rings
+/// outside the lock: it sends on the dispatcher's resume channel and rings
 /// the doorbell, neither of which may run under the accumulator lock.
 fn push(inner: &Arc<Mutex<Inner>>, token: u64, batch: Vec<Entry>) {
     let waiter = {
@@ -522,7 +522,7 @@ fn push(inner: &Arc<Mutex<Inner>>, token: u64, batch: Vec<Entry>) {
     }
 }
 
-/// Job side: mark the search complete (walk finished, capped, or cancelled
+/// Job side: mark the search complete (walk finished, capped, or canceled
 /// mid-scan) and wake any parked consumer for its final take.
 fn finish(inner: &Arc<Mutex<Inner>>, token: u64, clipped: bool) {
     let waiter = {
@@ -542,9 +542,10 @@ fn finish(inner: &Arc<Mutex<Inner>>, token: u64, clipped: bool) {
 /// Drain the accumulator: `(entries, done, clipped)` with `entries` `None`
 /// when nothing is queued. A finished search retires its slot on the take
 /// that drains it; an unknown token reports done so no consumer can hang on
-/// a retired (or never-spawned) search. `clipped` covers all three caps —
-/// entries, per-file matches, and the per-file byte cap
-/// ([`PROJECT_FILE_BYTE_CAP`]) — so it means only "incomplete", never which.
+/// a retired (or never-spawned) search. `clipped` covers all three caps
+/// (entries, per-file matches, and the per-file byte cap,
+/// [`PROJECT_FILE_BYTE_CAP`]), so it says only that the results are
+/// incomplete, never which cap tripped.
 pub(crate) fn take(lua: &Lua, token: u64) -> (Option<Vec<Entry>>, bool, bool) {
     let Some(jobs) = lua.app_data_ref::<ProjectSearches>() else {
         return (None, true, false);
@@ -565,12 +566,12 @@ pub(crate) fn take(lua: &Lua, token: u64) -> (Option<Vec<Entry>>, bool, bool) {
 }
 
 /// Park `waiter` until the search has something to take. When data or
-/// completion is already there — or the token is unknown — the waiter fires
+/// completion is already there, or the token is unknown, the waiter fires
 /// immediately (outside the lock) so the just-yielded command resumes on the
 /// next pump instead of hanging. Returns the walker's job id so the parked
 /// command's cancellation also cancels the walk (S-12's "plus the job
 /// token"). Raises when the machinery is not installed: a `search_wait`
-/// yield can only come from a handle this module minted.
+/// yield can only come from a handle this module created.
 pub(crate) fn register_waiter(
     lua: &Lua,
     token: u64,
@@ -585,7 +586,7 @@ pub(crate) fn register_waiter(
             None => (Some(waiter), None),
             Some(search) if !search.entries.is_empty() || search.done => (Some(waiter), search.job),
             Some(search) => {
-                // A displaced waiter belongs to a cancelled command; firing it
+                // A displaced waiter belongs to a canceled command; firing it
                 // is harmless (the pump drops stale resumptions) and never
                 // strands a live one.
                 let displaced = search.waiter.replace(waiter);
@@ -601,7 +602,8 @@ pub(crate) fn register_waiter(
 
 /// Stop a search: cancel the walker, drop the accumulator, and wake any
 /// parked consumer (whose next take reports done on the now-unknown token).
-/// Undrained entries drop with the slot — cancel means stop, not flush.
+/// Undrained entries are dropped with the slot: cancel stops the search and
+/// does not flush it.
 pub(crate) fn cancel(lua: &Lua, token: u64) {
     let Some(jobs) = lua.app_data_ref::<ProjectSearches>() else {
         return;
@@ -621,7 +623,7 @@ pub(crate) fn cancel(lua: &Lua, token: u64) {
     }
 }
 
-/// Drop every live search — the C-g sweep's project-search leg, mirroring
+/// Drop every live search: the C-g sweep's project-search leg, mirroring
 /// `io_effects::clear`. Waiters are dropped unfired: the sweep runs after
 /// `cancel_all` has already dropped the parked commands, so there is nothing
 /// left to resume. Unused until global C-g wiring lands (the AL-1 gap).
@@ -702,9 +704,10 @@ mod tests {
     use super::*;
     use crate::runtime::LuaRuntime;
 
-    /// A runtime with the machinery installed, plus the scheduler backing it
-    /// — tests that must observe job lifecycle (cancellation leaving no
-    /// orphaned job) need the handle `install` would otherwise swallow.
+    /// A runtime with the machinery installed, plus the scheduler backing it.
+    /// Tests that must observe job lifecycle (cancellation leaving no
+    /// orphaned job) need their own handle to it, since `install` takes the
+    /// one it is given.
     fn setup() -> (LuaRuntime, Arc<Scheduler>) {
         let runtime = LuaRuntime::new(Editor::new()).unwrap();
         let scheduler = Arc::new(Scheduler::new(Handle::current()));
@@ -881,8 +884,8 @@ mod tests {
         assert!(done, "an unknown (cancelled) token reads as done");
         assert!(!clipped);
 
-        // The walker observes cancellation and its job slot clears — no hang
-        // on a command that will never be resumed.
+        // The walker observes cancellation and its job slot clears, with no
+        // hang on a command that will never be resumed.
         let deadline = Instant::now() + Duration::from_secs(5);
         while scheduler.active_job_count() > 0 {
             assert!(
@@ -985,7 +988,7 @@ mod tests {
         assert!(done);
         assert!(!clipped);
 
-        // `clear` runs after commands are already cancelled elsewhere; there
+        // `clear` runs after commands are already canceled elsewhere; there
         // is nothing left to resume, so the waiter is dropped, not fired.
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(
@@ -1196,8 +1199,8 @@ mod tests {
     }
 
     /// The inverse control for the test above: the identical fixture, run
-    /// to completion, must actually produce a match in both files — proof
-    /// that the cancelled run above found nothing *because* of the
+    /// to completion, must actually produce a match in both files, as proof
+    /// that the canceled run above found nothing *because* of the
     /// cancellation, not because the fixture never matches.
     #[test]
     fn an_uncancelled_walk_of_the_same_fixture_matches_both_files() {

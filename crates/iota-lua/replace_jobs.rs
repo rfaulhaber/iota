@@ -3,12 +3,12 @@
 //!
 //! A `replace_all` on a buffer over `SEARCH_SYNC_MAX` must not materialize
 //! and scan the whole rope on the interactive path. Instead the command
-//! *stages* the gather here — compiled query, O(1) store snapshot, version —
+//! *stages* the gather here (compiled query, O(1) store snapshot, version)
 //! and yields a `replace_gather` effect; the dispatcher moves the payload
 //! into a scheduler job that builds the op batch off-thread and stashes it
 //! back under the same token; `buffer:commit_replace` consumes it on the
 //! resumed segment and applies under a version guard. Lua only ever sees the
-//! opaque token (the `io_effects` shape, AL2-1) — ops and snapshots never
+//! opaque token, as with `io_effects` (AL2-1), so ops and snapshots never
 //! cross the boundary.
 
 use std::collections::HashMap;
@@ -57,8 +57,8 @@ pub(crate) struct ReplaceStaging {
     inner: Arc<Mutex<Inner>>,
 }
 
-/// Install the staging map. Called by `search_jobs::install_with_threshold`
-/// — staging exists exactly when `iota.search.__sync_max` does, so the Lua
+/// Install the staging map. Called by `search_jobs::install_with_threshold`:
+/// staging exists exactly when `iota.search.__sync_max` does, so the Lua
 /// tier can never route a replace here without the machinery behind it.
 pub(crate) fn install(lua: &Lua) {
     lua.set_app_data(ReplaceStaging::default());
@@ -109,7 +109,7 @@ pub(crate) fn stage(
 }
 
 /// Take the job payload for a yielded `replace_gather` token. `None` when the
-/// token names no pending payload (stale, or spawned twice) — the caller
+/// token names no pending payload (stale, or spawned twice). The caller
 /// resumes the command so it cannot hang, and `commit_replace` reports the
 /// missing result.
 pub(crate) fn begin_job(lua: &Lua, token: u64) -> Option<GatherPayload> {
@@ -132,7 +132,7 @@ pub(crate) fn stash_result(
     }
 }
 
-/// Job side: drop a token's entry (a cancelled gather stashes nothing).
+/// Job side: drop a token's entry (a canceled gather stashes nothing).
 pub(crate) fn drop_entry(staging: &ReplaceStaging, token: u64) {
     staging.inner.lock().entries.remove(&token);
 }
@@ -140,8 +140,8 @@ pub(crate) fn drop_entry(staging: &ReplaceStaging, token: u64) {
 /// A landed gather, consumed by `commit_replace` on the resumed segment.
 pub(crate) struct GatherOutcome {
     pub buffer: BufferId,
-    /// The version guard: the ops are valid only while the live buffer still
-    /// sits at this version.
+    /// The version guard: the ops are valid only while the live buffer is
+    /// still at this version.
     pub version: u64,
     pub result: Result<(Vec<EditOp>, usize), CoreError>,
 }
@@ -163,17 +163,18 @@ pub(crate) fn take_result(lua: &Lua, token: u64) -> Option<GatherOutcome> {
     }
 }
 
-/// Drop every staged gather — the C-g sweep hook (the `io_effects::clear` /
-/// `project_search::clear` asymmetry): a command cancelled while parked
-/// leaks its entry until this runs. Gathers are pure reads, so everything is
-/// droppable. Unused until global cancellation is wired (the AL-1 gap).
+/// Drop every staged gather. This is the C-g sweep hook (the
+/// `io_effects::clear` / `project_search::clear` asymmetry): a command
+/// canceled while parked leaks its entry until this runs. Gathers are pure
+/// reads, so everything is droppable. Unused until global cancellation is
+/// wired (the AL-1 gap).
 pub fn clear(lua: &Lua) {
     if let Some(staging) = lua.app_data_ref::<ReplaceStaging>() {
         staging.inner.lock().entries.clear();
     }
 }
 
-/// Number of staged entries — test observability only.
+/// Number of staged entries, for test observability only.
 #[cfg(test)]
 pub(crate) fn staged_count(lua: &Lua) -> usize {
     lua.app_data_ref::<ReplaceStaging>()
@@ -242,7 +243,7 @@ mod tests {
         let staging = handle(&lua).unwrap();
         clear(&lua);
         assert_eq!(staged_count(&lua), 0);
-        // The job outran the sweep: its stash must not resurrect the entry.
+        // The job outran the sweep: its stash must not recreate the entry.
         stash_result(&staging, token, Ok((Vec::new(), 1)));
         assert!(take_result(&lua, token).is_none());
         assert_eq!(staged_count(&lua), 0);

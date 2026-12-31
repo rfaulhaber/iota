@@ -3,8 +3,8 @@
 //! The scheduler owns a [`tokio::runtime::Handle`] (the runtime itself is
 //! owned by the binary, e.g. `iota-server`) and a map of live jobs. Each
 //! job is a tokio task; when it runs Lua, mlua's async integration handles
-//! coroutine resumption. The scheduler's role is ownership, cancellation,
-//! and error routing — not resumption logic.
+//! coroutine resumption. The scheduler handles job ownership, cancellation
+//! and error routing; it has no resumption logic.
 //!
 //! # Boundary contract
 //!
@@ -61,7 +61,7 @@ pub struct Scheduler {
 
 impl Scheduler {
     /// Create a scheduler bound to an existing tokio runtime handle, with
-    /// errors silently dropped on the floor.
+    /// errors discarded.
     pub fn new(handle: Handle) -> Self {
         Self {
             handle,
@@ -101,7 +101,7 @@ impl Scheduler {
     /// completes *or is aborted*; errors are routed to the configured error
     /// sink.
     ///
-    /// The `jobs` lock is released across the spawn — it has to be, since
+    /// The `jobs` lock is released across the spawn. It has to be, since
     /// tokio drops the future inline on the calling thread when the runtime
     /// has already shut down, re-entering `finish_job`. Two contract points
     /// follow:
@@ -112,7 +112,7 @@ impl Scheduler {
     ///   it had run and completed.
     /// - An [`abort`](Self::abort) that lands while `spawn` is between
     ///   registering the slot and installing the [`AbortHandle`] is recorded
-    ///   on the slot and honoured as soon as the handle is stored.
+    ///   on the slot and applied as soon as the handle is stored.
     pub fn spawn<F, Fut>(self: &Arc<Self>, f: F) -> JobId
     where
         F: FnOnce(JobCancel) -> Fut + Send + 'static,
@@ -166,7 +166,7 @@ impl Scheduler {
 
     /// Signal cooperative cancellation for a single job.
     ///
-    /// Returns `true` if the job was found and signalled. The job is not
+    /// Returns `true` if the job was found and signaled. The job is not
     /// forcibly stopped; it must observe its `JobCancel` to exit. Use
     /// [`abort`](Self::abort) for forced termination.
     pub fn cancel(&self, id: JobId) -> bool {
@@ -220,9 +220,8 @@ impl Scheduler {
     ///
     /// Invoked from `JobGuard::drop`, so it runs whether the task completed
     /// normally, returned an error, or was aborted mid-`.await`. It may also
-    /// run on the spawning thread, from inside `spawn` itself, which is why
-    /// that function releases the `jobs` lock before spawning: this lock is
-    /// not reentrant.
+    /// run on the spawning thread, from inside `spawn` itself, so that function
+    /// releases the `jobs` lock before spawning: this lock is not reentrant.
     fn finish_job(&self, id: JobId, error: Option<JobError>) {
         self.jobs.lock().remove(id);
         if let Some(e) = error
@@ -238,9 +237,9 @@ impl Scheduler {
 /// RAII slot cleanup, alive for the duration of a spawned job.
 ///
 /// Constructed in [`Scheduler::spawn`] before the job's future is built, then
-/// moved into it — so it is part of the future's captured state rather than
-/// a value the future would create after starting. That is what makes
-/// `Drop` reach `finish_job` in every case: normal completion, an error
+/// moved into it, so it is part of the future's captured state rather than
+/// a value the future would create after starting. Because of that, `Drop`
+/// reaches `finish_job` in every case: normal completion, an error
 /// return, an abort mid-`.await`, and any drop of the future before its first
 /// poll (an early abort, or a spawn onto a shut-down runtime). Without that
 /// ordering those last cases would leak the slot.
@@ -366,7 +365,7 @@ mod tests {
         let scheduler = Arc::new(Scheduler::new(Handle::current()));
         let id = scheduler.spawn(|_cancel| async { Ok(()) });
         await_drain(&scheduler).await;
-        // After completion the slot is gone; cancelling is a no-op.
+        // After completion the slot is gone; canceling is a no-op.
         assert!(!scheduler.cancel(id));
     }
 
@@ -413,7 +412,7 @@ mod tests {
     }
 
     /// A single-threaded runtime lets us abort a job before tokio has ever
-    /// polled its future, which is exactly the window where `JobGuard`
+    /// polled its future, which is the window where `JobGuard`
     /// must already be live for the slot to be freed.
     #[tokio::test]
     async fn abort_before_first_poll_frees_the_slot() {

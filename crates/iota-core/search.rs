@@ -1,17 +1,18 @@
 //! Search over buffer text (`docs/search.org`, DESIGN §14).
 //!
-//! Query compilation and execution are Rust; Lua supplies specs and consumes
-//! match ranges in bulk. Execution materializes the searched range via
+//! Query compilation and execution are done in Rust; Lua supplies specs and
+//! consumes match ranges in bulk. Execution materializes the searched range via
 //! [`TextStore::slice`] and runs the `regex` engine over the copy (decision
 //! S-1): the copy is bounded by the same size threshold that bounds scan
 //! time, and the named contingencies (a version-keyed text cache,
-//! `regex-cursor`) stay unbuilt until the `measure_search` harness says
-//! otherwise.
+//! `regex-cursor`) stay unbuilt until the `measure_search` harness shows
+//! they are needed.
 //!
 //! All positions are absolute byte offsets into the buffer; a query executed
 //! over a sub-range reports matches in buffer coordinates. Searching a
 //! sub-range treats its edges as text boundaries (`\b`, `^`, `$` anchor at
-//! the slice edge) — acceptable v1 semantics, noted in `docs/search.org` §3.
+//! the slice edge). These are acceptable v1 semantics, noted in
+//! `docs/search.org` §3.
 //! A [`by_line`](SearchSpec::by_line) query is the exception: its context is
 //! always whole lines, and the sub-range only says where a match may start.
 
@@ -22,24 +23,25 @@ use regex::{Regex, RegexBuilder};
 use crate::edit::{ByteRange, EditOp};
 use crate::error::{Error, Result};
 
-/// Cap on enumerated matches (kin to MC-6's edit-count threshold): a clipped
-/// set still counts, navigates, and highlights, but refuses replace-all —
-/// silently replacing a knowingly-incomplete match set would be a lie (S-6).
+/// Cap on enumerated matches (related to MC-6's edit-count threshold). A
+/// clipped set still counts, navigates, and highlights, but replace-all
+/// returns an error for it, because silently replacing a match set known to
+/// be incomplete would mislead the user (S-6).
 pub const MATCH_CAP: usize = 10_000;
 
-/// A search query — the boundary type between Lua and the engine
+/// A search query: the boundary type between Lua and the engine
 /// (`docs/search.org` §2.1). Plain data; compile with [`SearchQuery::compile`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SearchSpec {
     pub pattern: String,
-    /// `false` → the pattern is literal text (escaped before compilation).
+    /// When `false`, the pattern is literal text (escaped before compilation).
     pub regex: bool,
     pub case_insensitive: bool,
     /// Match only at word boundaries (the compiled pattern is wrapped as
     /// `\b(?:pattern)\b`; the regex crate's `\b` is Unicode-aware).
     pub whole_word: bool,
-    /// Keep only the first match on each line — vim's `:s` without the `g`
-    /// flag (docs/keybinding_packages.org §4.2). A line ends where the
+    /// Keep only the first match on each line, as vim's `:s` does without the
+    /// `g` flag (docs/keybinding_packages.org §4.2). A line ends where the
     /// buffer's do: at LF, CRLF or a lone CR. A match that itself spans lines
     /// counts for the line it starts on.
     pub first_per_line: bool,
@@ -57,8 +59,8 @@ pub struct SearchSpec {
 /// The result of enumerating matches: absolute, non-overlapping byte ranges
 /// in ascending order. `find_iter` semantics guarantee an empty match
 /// advances one character, so ranges never coincide; adjacency
-/// (`end == start`) is legal and — deliberately — exactly what
-/// [`Buffer::apply`](crate::buffer::Buffer::apply)'s overlap rule permits.
+/// (`end == start`) is legal, and
+/// [`Buffer::apply`](crate::buffer::Buffer::apply)'s overlap rule permits it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Matches {
     pub ranges: Vec<ByteRange>,
@@ -90,7 +92,7 @@ pub struct SearchQuery {
 }
 
 /// One match: `range` within `hay`, the string it was found in, which
-/// starts at `hay_at` in the searched text. The haystack rides along so a
+/// starts at `hay_at` in the searched text. It keeps the haystack so that a
 /// replacement can read the captures in the context the match was made in.
 struct Found<'t> {
     hay: &'t str,
@@ -129,7 +131,7 @@ fn strip_line_ending(line: &str) -> &str {
 /// is left alone: a class matches one character.
 ///
 /// Only a spelled newline crosses a line, so the constructs that would match
-/// one in passing are narrowed: `\s`, `\D`, `\W` and negated classes. Without
+/// one incidentally are narrowed: `\s`, `\D`, `\W` and negated classes. Without
 /// that `b\s*\n` would run through every empty line below its own.
 fn widen_newlines(pattern: &str) -> Option<String> {
     const NEWLINE: &str = r"(?:\r\n?|\n)";
@@ -226,8 +228,9 @@ impl SearchQuery {
     }
 
     /// The slice of a `len`-byte text this query must see to search `range`
-    /// of it: the range itself, or for a by-line query the whole lines it
-    /// touches, on to the end of the text when a match may run across lines.
+    /// of it: the range itself or, for a by-line query, the whole lines it
+    /// touches, extended to the end of the text when a match may run across
+    /// lines.
     /// `line_start(at)` and `line_end(at)` bound the line holding `at`, the
     /// latter past its newline.
     pub(crate) fn context(
@@ -265,7 +268,7 @@ impl SearchQuery {
             Walk::Lines => {
                 let mut at = 0;
                 loop {
-                    // An empty range still names one line: the one it is on.
+                    // An empty range still covers one line: the one it is on.
                     if at >= within.end && at > within.start {
                         return;
                     }
@@ -348,8 +351,8 @@ impl SearchQuery {
             last_end = Some(m.end());
             if self.first_per_line {
                 at = at.max(next_line_start(hay, m.start())?);
-                // The first match on a line stands even where the match
-                // before it ended.
+                // The first match on a line is kept even if it starts where
+                // the previous match ended.
                 last_end = None;
             }
         }
@@ -385,9 +388,9 @@ impl SearchQuery {
 
     /// [`find_all`](Self::find_all) with a cancellation probe checked between
     /// matches (S-12): a background scan superseded by further typing stops
-    /// burning its worker instead of enumerating to the end. Returns `None`
-    /// when cancelled. A matchless scan has no between-match check points, so
-    /// its worst-case cancel latency is the full scan — the accepted gap
+    /// using its worker instead of enumerating to the end. Returns `None`
+    /// when canceled. A matchless scan has no between-match check points, so
+    /// its worst-case cancel latency is the full scan, an accepted gap that
     /// `docs/search.org` §7 documents (windowed scanning is the contingency).
     pub fn find_all_cancellable(
         &self,
@@ -446,7 +449,7 @@ impl SearchQuery {
     /// Build the replace-all batch: one delete + insert pair per match, in
     /// ascending order, with the replacement expanded per the spec's mode.
     /// Returns the ops and the match count. More than `cap` matches is an
-    /// error — see [`MATCH_CAP`].
+    /// error (see [`MATCH_CAP`]).
     ///
     /// The pairs are pushed delete-before-insert at the same offset;
     /// `Buffer::apply`'s stable reverse-positional sort preserves that tie
@@ -478,8 +481,8 @@ impl SearchQuery {
 
     /// [`replace_ops`](Self::replace_ops) with a cancellation probe checked
     /// between matches (S-12), for the background gather (docs/search.org
-    /// §8.1): a gather whose command was cancelled stops burning its worker.
-    /// Returns `None` when cancelled; matchless-scan cancel latency is the
+    /// §8.1): a gather whose command was canceled stops using its worker.
+    /// Returns `None` when canceled; matchless-scan cancel latency is the
     /// same accepted gap as [`find_all_cancellable`](Self::find_all_cancellable).
     pub fn replace_ops_cancellable(
         &self,
@@ -639,8 +642,8 @@ mod tests {
     fn empty_matches_advance_and_never_overlap() {
         let ranges = find(&regex_spec("a*"), "ba");
         // Empty at 0, then "a" at 1..2. The engine suppresses the empty
-        // match at a preceding match's end entirely, so empty and non-empty
-        // matches are never even adjacent.
+        // match at a preceding match's end, so empty and non-empty matches
+        // are never adjacent.
         assert_eq!(ranges, vec![0..0, 1..2]);
         for pair in ranges.windows(2) {
             assert!(pair[0].end <= pair[1].start);
@@ -774,7 +777,8 @@ mod tests {
     }
 
     /// With `by_line` a line is its text without its ending, the empty tail
-    /// after a final newline is no line, and only a spelled newline crosses.
+    /// after a final newline is no line, and only a spelled newline crosses
+    /// lines.
     #[test]
     fn by_line_keeps_to_the_text_of_each_line() {
         let by_line = |pattern: &str| SearchSpec {
@@ -799,7 +803,7 @@ mod tests {
                 "{pattern:?} on {text:?}"
             );
         }
-        // Without it a class that includes the newline takes it.
+        // Without it a class that includes the newline matches it.
         assert_eq!(replaced(&regex_spec(r"\s+$"), "a \n\nb", ""), "a\nb");
     }
 
@@ -878,10 +882,10 @@ mod tests {
     }
 
     /// The S-1/S-2 measurement harness: per-size cost of the materializing
-    /// copy (`TextStore::slice`) versus the regex scan over it, to place
-    /// `SEARCH_SYNC_MAX` on evidence rather than intuition (the TS-7 lesson).
-    /// Permanent, like `measure_highlight_phases`; re-run when SR-5 lands or
-    /// the engine strategy changes. Results live in `docs/search.org` §7.
+    /// copy (`TextStore::slice`) versus the regex scan over it, to set
+    /// `SEARCH_SYNC_MAX` from measurements (the TS-7 lesson). Permanent, like
+    /// `measure_highlight_phases`; re-run when SR-5 lands or the engine
+    /// strategy changes. Results are recorded in `docs/search.org` §7.
     ///
     /// `cargo test -p iota-core --release measure_search -- --ignored --nocapture`
     #[test]
@@ -891,7 +895,7 @@ mod tests {
         use crate::textstore::{RopeyStore, TextStore};
 
         // Sparse matches (one hit line in 40): the harness measures scan
-        // cost, not MATCH_CAP clipping — a hit-per-line corpus saturates the
+        // cost, not MATCH_CAP clipping. A hit-per-line corpus saturates the
         // cap at large sizes and understates the scan.
         let filler = "The widget registry applies each damage plan entry in \
                       order and returns one span table per painted line.\n";

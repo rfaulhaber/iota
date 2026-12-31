@@ -1,8 +1,8 @@
 //! The navigation contract (plan item 79): a window switches the buffer it
 //! shows without touching the buffer it showed before. `edit` opens a file
-//! into its own buffer (or switches to it when already open), the buffer
-//! left behind stays reachable through the switcher, `reload` is the old
-//! in-place load, and killing a buffer re-homes every window that showed it.
+//! into its own buffer (or switches to it when already open), and the buffer
+//! left behind stays reachable through the switcher. `reload` loads in place,
+//! and killing a buffer gives every window that showed it another buffer.
 
 use iota_core::editor::Editor;
 use iota_core::view::ViewId;
@@ -214,7 +214,7 @@ async fn reload_replaces_the_buffer_in_place() {
 }
 
 /// `buffer <n>` / `<name>` / `buffer-next` / `buffer-prev` walk the open
-/// buffers; an ambiguous name is refused.
+/// buffers; an ambiguous name only reports that more than one buffer matches.
 #[tokio::test]
 async fn buffer_commands_select_by_index_name_and_neighbour() {
     let (rt, mut d, mut r, v) = setup();
@@ -267,9 +267,9 @@ async fn buffer_commands_select_by_index_name_and_neighbour() {
     );
 }
 
-/// `kill-buffer` closes the buffer; a window showing it switches to its
-/// alternate, the last buffer's window to a fresh scratch; a modified buffer
-/// is refused without `!`.
+/// `kill-buffer` closes the buffer. A window showing it switches to its
+/// alternate, or to a fresh scratch for the last buffer. Without `!`, killing
+/// a modified buffer is refused.
 #[tokio::test]
 async fn kill_buffer_rehomes_windows_and_refuses_unsaved_changes() {
     let (rt, mut d, mut r, v) = setup();
@@ -336,7 +336,8 @@ async fn ex_bd_bang_closes_the_buffer_it_names() {
 }
 
 /// `edit` in one of two windows on the same buffer switches only that window
-/// (the other keeps showing the old buffer) — the item-72 flip is gone.
+/// (the other keeps showing the old buffer). This guards against the item-72
+/// flip.
 #[tokio::test]
 async fn edit_in_a_split_switches_only_that_window() {
     let (rt, mut d, mut r, v) = setup();
@@ -525,7 +526,7 @@ async fn jump_list_records_searches_skips_closed_buffers_and_caps() {
     )
     .unwrap();
     cmd(&mut r, &rt, &mut d, vb, "probe", &[&a]);
-    // a.txt was not shown anywhere, so the kill rehomes nothing.
+    // a.txt was not shown anywhere, so the kill switches no window.
     assert_eq!(
         view_text(&rt, vb),
         "beta",

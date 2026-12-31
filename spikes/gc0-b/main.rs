@@ -1,6 +1,6 @@
 //! GC-0 spike B: winit + vello + parley painting a live iota daemon's
-//! `ViewState`. Throwaway measurement code — the sibling of gc0-a with the
-//! rendering stack swapped; harness, benches, and output format match.
+//! `ViewState`. Throwaway measurement code: the sibling of gc0-a with the
+//! rendering stack swapped. The harness, benches, and output format match.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -83,8 +83,8 @@ fn percentile(sorted: &[u128], p: f64) -> u128 {
 struct Stats {
     roundtrip_us: Vec<u128>,
     /// Everything before surface acquire: layout building, scene building,
-    /// and vello's render_to_texture (its compute+raster submission) — the
-    /// same boundary gc0-a draws before its acquire.
+    /// and vello's render_to_texture (its compute+raster submission). This is
+    /// the same boundary gc0-a draws before its acquire.
     paint_us: Vec<u128>,
     presented: u32,
 }
@@ -145,8 +145,8 @@ struct App {
 }
 
 /// Shape one logical line: concatenate span texts, then color/weight/style
-/// each span's byte range. Whole-line shaping (GU-7) falls out of parley's
-/// ranged builder directly.
+/// each span's byte range. Whole-line shaping (GU-7) comes directly from
+/// parley's ranged builder.
 fn shape_line(
     font_cx: &mut FontContext,
     layout_cx: &mut LayoutContext<Brush>,

@@ -1,7 +1,6 @@
-//! Translate winit key events into protocol key events — the `key.rs` twin of
-//! the TUI's crossterm translation. The GUI interprets nothing: it forwards raw
-//! input and the server's keymap layer gives it meaning (clients send input;
-//! semantics live on the server).
+//! Translate winit key events into protocol key events, as the TUI's `key.rs`
+//! does for crossterm. The GUI interprets nothing: it forwards raw input, and
+//! the server's keymap layer decides what it means.
 
 use iota_protocol::{KeyCode, KeyEvent, Modifiers};
 use winit::keyboard::{Key, NamedKey};
@@ -60,8 +59,8 @@ pub(crate) fn to_protocol(key: &Key, modifiers: Modifiers) -> Option<KeyEvent> {
         }
         _ => return None,
     };
-    // A shifted printable already carries its case (`X`) or symbol (`!`), so
-    // `shift` is redundant there — mirroring the server's `key_token`, which
+    // A shifted printable already has its case (`X`) or symbol (`!`), so
+    // `shift` is redundant there. This mirrors the server's `key_token`, which
     // never emits `S-` for a `Char`. Named keys keep shift (e.g. shift-tab).
     let shift = !matches!(code, KeyCode::Char(_)) && modifiers.shift;
     Some(KeyEvent::new(code, Modifiers { shift, ..modifiers }))

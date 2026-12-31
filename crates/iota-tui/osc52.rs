@@ -1,12 +1,12 @@
 //! OSC 52 clipboard-write escape sequences (P4-23).
 //!
-//! The terminal itself owns the system clipboard over OSC 52, so a clipboard
-//! write means emitting an escape sequence on the TUI's own stdout, not
-//! calling an OS clipboard API — no new dependency, and it works over SSH.
-//! Read is deliberately left unregistered by the caller (`lib.rs`): terminals
-//! widely disable OSC 52 *read* by default (a remote program could otherwise
-//! silently exfiltrate the clipboard), so the client-side `Client` decline
-//! default stands for reads.
+//! Over OSC 52 the terminal itself handles the system clipboard, so a clipboard
+//! write means emitting an escape sequence on the TUI's own stdout, not calling
+//! an OS clipboard API. This needs no new dependency, and it works over SSH.
+//! The caller (`lib.rs`) leaves the read handler unregistered: terminals widely
+//! disable OSC 52 *read* by default (a remote program could otherwise silently
+//! exfiltrate the clipboard), so reads get the client-side `Client` default,
+//! which declines.
 
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 

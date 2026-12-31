@@ -1,5 +1,5 @@
 //! GC-0 spike A: winit + wgpu + glyphon (cosmic-text) painting a live iota
-//! daemon's `ViewState`. Throwaway measurement code — not `iota-gui`.
+//! daemon's `ViewState`. Throwaway measurement code, not `iota-gui`.
 //!
 //! Run against a daemon (`iota --daemon`), e.g.:
 //!   gc0-a --font-dir <ttf dir> --file <path> [--bench typing:200|scroll:300]
@@ -89,7 +89,7 @@ fn percentile(sorted: &[u128], p: f64) -> u128 {
 struct Stats {
     roundtrip_us: Vec<u128>,
     /// Scene prep: shaping + span colors + glyph atlas prepare + quad upload.
-    /// Presentation is excluded — under Fifo the compositor throttles it, and
+    /// Presentation is excluded: under Fifo the compositor throttles it, and
     /// that pacing belongs to GC-2, not the stack comparison.
     paint_us: Vec<u128>,
     presented: u32,
@@ -350,7 +350,8 @@ impl App {
         Some(KeyEvent::new(code, self.modifiers))
     }
 
-    /// Input → server → render applied. Returns the round-trip duration.
+    /// Send an input and wait for the server's render to be applied. Returns
+    /// the round-trip duration.
     fn roundtrip(&mut self, send: impl FnOnce(&Client) -> Result<(), iota_client::ClientError>) {
         // Drain queued pushes (background-parse deltas) first, so the tick
         // below waits for *our* render rather than consuming a stale one.
@@ -370,7 +371,7 @@ impl App {
         let t0 = Instant::now();
 
         // Borrow, never clone: `view.lines` holds every line the server ever
-        // sent, so a per-frame clone would bill O(file) copying to "paint".
+        // sent, so a per-frame clone would add O(file) copying to "paint".
         let Some((_, view)) = self.client.primary_view() else {
             return;
         };
@@ -450,7 +451,7 @@ impl App {
             areas.push((line_no, y));
         }
 
-        // Carets: block rects under the glyphs, cell-metric positioned.
+        // Carets: block rects under the glyphs, positioned by cell metrics.
         for cursor in &view.cursors {
             if cursor.line < view.top_line || cursor.line >= view.top_line + rows {
                 continue;

@@ -1,9 +1,10 @@
-//! `iota.text`'s Rust half: the string-side grapheme split that prompt lines,
-//! vim's insert record and replace-mode type-over step with (docs/text-units.org
-//! TU-5) — the same unit `buffer:next_boundary` steps in the buffer, so what a
-//! prompt's `<bs>` drops is what the buffer's would — and the Unicode case
-//! mappings, which Lua's byte-wise `string.upper`/`lower` lack. The scanner
-//! policy layered on top lives in `runtime/core/text.lua`.
+//! `iota.text`'s Rust half. It splits strings into graphemes, which prompt
+//! lines, vim's insert record and replace-mode type-over step with
+//! (docs/text-units.org TU-5). The unit is the one `buffer:next_boundary`
+//! steps in the buffer, so a prompt's `<bs>` drops what the buffer's would.
+//! It also provides the Unicode case mappings, which Lua's byte-wise
+//! `string.upper`/`lower` lack. The scanner policy layered on top is in
+//! `runtime/core/text.lua`.
 
 use mlua::{Lua, Table};
 
@@ -48,7 +49,7 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
 }
 
 /// `word` with its first letter or digit titlecased and the rest lowercased;
-/// what leads it, a quote or a dash, stays.
+/// anything before it, such as a quote or a dash, stays.
 fn capitalize(word: &str) -> String {
     // Lowercased whole, so that the one context-sensitive mapping (final
     // sigma) sees the word.

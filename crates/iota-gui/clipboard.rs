@@ -1,11 +1,11 @@
 //! System clipboard (GU-10, GC-3): arboard behind the client's P4-23 handler
-//! hooks. The GUI answers `ClipboardRead` for real — the capability the TUI
-//! had to decline (OSC 52 read is widely disabled by terminals) — so vim's
-//! `"+p` is fully functional here.
+//! hooks. The GUI answers `ClipboardRead` with the clipboard's contents, so
+//! vim's `"+p` is fully functional here. The TUI has to decline that request,
+//! because OSC 52 read is widely disabled by terminals.
 //!
 //! The handlers run synchronously on the event-loop thread inside
-//! `Client::apply_message`, which is also winit's main thread — exactly where
-//! macOS requires clipboard calls. Both directions are user-initiated (a
+//! `Client::apply_message`, which is also winit's main thread, and macOS
+//! requires clipboard calls there. Both directions are user-initiated (a
 //! yank, a paste), so a milliseconds-scale read blocking the loop is
 //! acceptable.
 
@@ -24,12 +24,12 @@ fn is_primary(register: Option<&str>) -> bool {
 
 /// Register both clipboard handlers over one arboard context. `Err` when the
 /// platform clipboard is unavailable (headless session, missing portal); the
-/// caller logs it and the P4-23 decline defaults stand, exactly as if no
-/// handler existed.
+/// caller logs it and the P4-23 decline defaults apply, as if no handler
+/// existed.
 ///
-/// The context lives for the app's lifetime inside the handlers. Recorded
-/// quirk: on Linux without a clipboard manager, written contents die with
-/// the process — arboard serves them only while the context lives.
+/// The handlers keep the context for the app's lifetime. Recorded quirk: on
+/// Linux without a clipboard manager, written contents are lost when the
+/// process exits, because arboard serves them only while the context lives.
 pub(crate) fn install(client: &mut Client) -> Result<(), arboard::Error> {
     let clipboard = Rc::new(RefCell::new(arboard::Clipboard::new()?));
     let reader = Rc::clone(&clipboard);
@@ -46,8 +46,8 @@ pub(crate) fn install(client: &mut Client) -> Result<(), arboard::Error> {
     });
     client.on_clipboard_write(move |register, text| {
         if let Err(err) = set_text(&mut clipboard.borrow_mut(), is_primary(register), text) {
-            // The wire Acks regardless (P4-22 made the ack vestigial), so a
-            // failed write can only be logged.
+            // The request is acked regardless (P4-22 made the ack vestigial),
+            // so a failed write can only be logged.
             log::warn!("clipboard write failed: {err}");
         }
     });

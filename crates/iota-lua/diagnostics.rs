@@ -3,17 +3,18 @@
 //!
 //! One [`DiagnosticStore`] app-data map beside the syntax store: each
 //! buffer's current diagnostic set, every range a before/after-bias mark
-//! pair minted in the buffer's own [`MarkStore`](iota_core::mark::MarkStore)
-//! — so ranges remap across edits for free and squiggles never go stale
-//! between publishes. A publish replaces the buffer's set wholesale (LSP
-//! semantics: each publish is the complete set): free the old marks, mint
-//! new ones, resolve severity styles through Lua once, bump the epoch.
+//! pair minted in the buffer's own [`MarkStore`](iota_core::mark::MarkStore),
+//! so ranges remap across edits with no extra work and squiggles never go
+//! stale between publishes. A publish replaces the buffer's whole set (LSP
+//! semantics: each publish is the complete set): it frees the old marks, mints
+//! new ones, resolves severity styles through Lua once and bumps the epoch.
 //!
-//! The render path reads back through [`merge_spans`] — diagnostics paint
-//! after syntax/injections and before view overlays, so search highlights
-//! win over squiggles (HL-6 later-paint-wins, by call order) — and through
-//! [`epoch`], the repaint trigger for windows whose buffer took a publish
-//! without any text damage (the overlay-epoch shape, buffer-scoped).
+//! The render path reads back through [`merge_spans`] and [`epoch`].
+//! Diagnostics paint after syntax/injections and before view overlays, so
+//! search highlights win over squiggles (HL-6 later-paint-wins, by call
+//! order). The epoch is the repaint trigger for windows whose buffer took a
+//! publish without any text damage (like the overlay epoch, but scoped to a
+//! buffer).
 
 use std::collections::{HashMap, HashSet};
 
@@ -26,8 +27,8 @@ use serde_json::Value;
 use crate::highlight::{self, LineSpan};
 use crate::lsp::position_to_offset;
 
-/// Per-buffer diagnostic cap (`MATCH_CAP` lineage): beyond it,
-/// highest-severity-first wins and the counts surface says clipped.
+/// Per-buffer diagnostic cap (following `MATCH_CAP`): beyond it, the highest
+/// severities are kept and the counts report says clipped.
 pub const DIAGNOSTIC_CAP: usize = 5000;
 
 /// LSP severity, ordered most severe first so the cap's stable sort keeps
@@ -41,7 +42,8 @@ pub(crate) enum Severity {
 }
 
 impl Severity {
-    /// Unknown or absent severities read as errors — the conservative paint.
+    /// Unknown or absent severities are treated as errors, to paint
+    /// conservatively.
     fn from_lsp(n: Option<i64>) -> Self {
         match n {
             Some(2) => Severity::Warning,
@@ -78,16 +80,17 @@ struct BufferDiagnostics {
     entries: Vec<Entry>,
     clipped: bool,
     /// Bumped on every install and clear; [`RenderState`]s compare it to
-    /// notice a repaint that produced no buffer damage (the overlay-epoch
-    /// shape, buffer-scoped so every window and mirror notices on its own).
+    /// notice a repaint that produced no buffer damage (like the overlay
+    /// epoch, but scoped to a buffer so that every window and mirror notices
+    /// on its own).
     epoch: u64,
 }
 
 #[derive(Default)]
 struct DiagnosticStore {
     map: HashMap<BufferId, BufferDiagnostics>,
-    /// Buffers whose diagnostics changed since the last drain — the server
-    /// renders their windows (the `syntax_jobs::install_ready` shape).
+    /// Buffers whose diagnostics changed since the last drain. The server
+    /// renders their windows, as with `syntax_jobs::install_ready`.
     repaint: HashSet<BufferId>,
 }
 
@@ -253,7 +256,7 @@ pub fn publish(lua: &Lua, id: BufferId, diagnostics: &Value, utf16: bool) -> boo
     true
 }
 
-/// Drop `id`'s diagnostics and free their marks — server exit, detach, or
+/// Drop `id`'s diagnostics and free their marks, on server exit, detach, or
 /// `:lsp-restart` (L-10: a server-less buffer shows no squiggles). Returns
 /// whether anything was cleared; a clear bumps the epoch and queues the
 /// repaint. The editor is passed in because every caller already holds it.
@@ -351,7 +354,7 @@ pub(crate) fn rows(
 }
 
 /// Per-severity totals for `buffer:diagnostic_counts()` plus the clipped
-/// flag (§6: past the cap, the counts surface says so).
+/// flag (§6: past the cap, the counts report says so).
 pub(crate) fn counts(lua: &Lua, id: BufferId) -> ([usize; 4], bool) {
     with_store(lua, |store| {
         let Some(record) = store.map.get(&id) else {
@@ -384,9 +387,9 @@ pub(crate) fn buffers(lua: &Lua) -> Vec<BufferId> {
 /// source between syntax/injections and view overlays (§6): the render
 /// path calls this after `highlight::line_spans` and before its overlay
 /// merge, so overlays win over squiggles by later-paint order. Ranges
-/// resolve mark→offset here, at paint time — the marks are current by
-/// definition. `None` in and no diagnostics out preserves the caller's
-/// "no highlighter" default rendering.
+/// resolve mark→offset here, at paint time, from marks that are always
+/// current. With no diagnostics `spans` comes back unchanged, so a `None`
+/// keeps the caller's "no highlighter" default rendering.
 pub fn merge_spans(
     lua: &Lua,
     buffer: &Buffer,
@@ -589,7 +592,7 @@ mod tests {
             &json!([diag((0, 3, 0, 7), 2, "two"), diag((0, 8, 0, 9), 3, "three"),]),
             true,
         );
-        // Two entries now — and exactly four marks: the old pair was freed.
+        // Two entries now, and exactly four marks: the old pair was freed.
         assert_eq!(mark_count(&runtime, id), baseline + 4);
         runtime
             .exec(
@@ -621,7 +624,7 @@ mod tests {
         // the new text out of the squiggle...
         runtime.exec(r#"buf:insert(5, "_")"#).unwrap();
         assert_eq!(row_offsets(&runtime, id), vec![(6, 10)]);
-        // ...and at the end edge, left gravity refuses to extend it.
+        // ...and at the end edge, left gravity does not extend it.
         runtime.exec(r#"buf:insert(10, "_")"#).unwrap();
         assert_eq!(row_offsets(&runtime, id), vec![(6, 10)]);
     }
@@ -733,13 +736,13 @@ mod tests {
 
     // ── RR-5: the measure_marks D4 corner is reachable today ────────────
 
-    /// The `measure_marks` (buffer.rs) worst corner — MATCH_CAP changes
-    /// against a mark set near DIAGNOSTIC_CAP — is not a hypothetical: a
-    /// `:replace` command and a full LSP diagnostic set land on the same
-    /// buffer through this file's own `publish` (two marks per diagnostic,
+    /// The worst corner of `measure_marks` (buffer.rs), MATCH_CAP changes
+    /// against a mark set near DIAGNOSTIC_CAP, is reachable: a `:replace`
+    /// command and a full LSP diagnostic set can meet on one buffer, through
+    /// this file's own `publish` (two marks per diagnostic,
     /// DIAGNOSTIC_CAP-truncated) and `Buffer::replace_all`, with nothing
-    /// gating the two apart. This pins that the compound cost is real,
-    /// against the same DESIGN §4.3 evidence base. Run:
+    /// keeping the two apart. This measures the combined cost, against the
+    /// same DESIGN §4.3 evidence base. Run:
     /// `cargo test -p iota-lua --release measure_replace_all_with_diagnostics -- --ignored --nocapture`
     #[tokio::test]
     #[ignore]
@@ -757,9 +760,8 @@ mod tests {
             .unwrap();
         let control = t.elapsed();
 
-        // The reachable compound case: a full diagnostic set (two marks per
-        // diagnostic, this file's `publish`) on the same buffer, then the
-        // same user-facing replace.
+        // The compound case: a full diagnostic set (two marks per diagnostic,
+        // this file's `publish`) on the same buffer, then the same replace.
         let (runtime2, id2) = setup(&text);
         let list: Vec<Value> = (0..LINES)
             .map(|i| diag((i as u64, 0, i as u64, 1), 1, "e"))

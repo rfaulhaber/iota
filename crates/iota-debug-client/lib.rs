@@ -1,10 +1,10 @@
 //! `iota-debug-client`: a deliberately crude, line-oriented client.
 //!
 //! Its purpose (Protocol Discipline Rule 4) is to force the protocol to exist
-//! and make the editor *visibly usable* from Phase 1 — not to be pretty. It is
-//! throwaway code, exempt from rendering polish, but it still goes through the
-//! real [`Client`] and protocol: it depends only on `iota-protocol` and
-//! `iota-client`, never on the server or core.
+//! and make the editor *visibly usable* from Phase 1. It is throwaway code,
+//! exempt from rendering polish, but it still goes through the real [`Client`]
+//! and protocol: it depends only on `iota-protocol` and `iota-client`, never on
+//! the server or core.
 //!
 //! Each input line is either editor text (inserted at the caret) or a `:`
 //! command. After anything that reaches the server it blocks for the re-render
@@ -27,9 +27,8 @@ use iota_protocol::{
 /// `input` and `output` are shared (`Rc<RefCell<_>>`) with the handlers
 /// registered below (P4-23): an interactive `Prompt` reads its answer from the
 /// same stream the REPL reads commands from, and prints through the same
-/// stream the REPL renders through — one terminal, one conversation. The
-/// `'static` bounds are what let those handler closures live inside `client`
-/// past this call's own stack frame.
+/// stream the REPL renders through. The `'static` bounds are what let
+/// `client` keep those handler closures after this call returns.
 pub fn run<R: BufRead + 'static, W: Write + 'static>(
     client: &mut Client,
     input: R,
@@ -58,12 +57,13 @@ pub fn run<R: BufRead + 'static, W: Write + 'static>(
 
         match interpret(trimmed) {
             Action::Quit => {
-                // Apply anything still queued and reprint before leaving, so a
-                // scripted session's final logged state is the truth. The
+                // Apply anything still queued and reprint before leaving, so
+                // that the last state a scripted session logs is current. The
                 // lockstep tick can run one render behind whenever unsolicited
-                // pushes interleave (AL-1); exiting without this drain froze
-                // that stale frame into the log — the artifact behind GC-1's
-                // misdiagnosed "TextInput dropped under multi-client" report.
+                // pushes interleave (AL-1), and exiting without this drain
+                // leaves that stale frame in the log. That artifact was behind
+                // GC-1's misdiagnosed "TextInput dropped under multi-client"
+                // report.
                 if client.drain().is_ok() {
                     render(client, &mut *output.borrow_mut())?;
                 }
@@ -77,11 +77,12 @@ pub fn run<R: BufRead + 'static, W: Write + 'static>(
             Action::Refresh => {
                 // The server pushes unsolicited state while the REPL idles at
                 // its prompt (a demoted command resuming, a background parse
-                // installing — docs/async-loop.org AL1-2): apply whatever has
-                // arrived so the reprint shows the present, not the past. A
-                // server that has left delivered its last words (a quit's
-                // report, then `Shutdown`) before its transport closed; they
-                // are applied by the time the drain errs, so print them too.
+                // installing; docs/async-loop.org AL1-2): apply whatever has
+                // arrived so the reprint shows the current state. A server
+                // that has exited sent its final messages (a quit's report,
+                // then `Shutdown`) before its transport closed. They have been
+                // applied by the time the drain returns an error, so print
+                // them too.
                 let drained = client.drain();
                 render(client, &mut *output.borrow_mut())?;
                 if drained.is_err() || !client.is_running() {
@@ -129,9 +130,9 @@ pub fn run<R: BufRead + 'static, W: Write + 'static>(
                     break;
                 }
                 // A key's segment can push more than one render (a state
-                // hook's transition rides a later one) and `tick` returned on
-                // the first: apply the rest, as the shared tick path does, so
-                // the print is the present view and not one render behind.
+                // hook's transition arrives in a later one) and `tick`
+                // returned on the first. Apply the rest, as the shared tick
+                // path does, so that the printed view is current.
                 if client.drain().is_err() {
                     break;
                 }
@@ -178,7 +179,7 @@ pub fn run<R: BufRead + 'static, W: Write + 'static>(
                 continue;
             }
             Action::Bench { n, key, label } => {
-                // Each iteration's timer spans exactly the round trip G5-4
+                // Each iteration's timer spans the round trip that G5-4
                 // measures: dispatch + Lua command + edit + encode + render
                 // message, over the real protocol (the same pair `:key`
                 // uses), minus terminal paint.
@@ -219,8 +220,8 @@ pub fn run<R: BufRead + 'static, W: Write + 'static>(
         // at least a re-render; block for it so the screen reflects the result.
         // Then settle: background completions may have pushed renders while
         // the REPL idled (docs/async-loop.org AL1-2), and `tick` returns on the
-        // *first* render in the queue — drain the rest so the print below is
-        // the latest state, not a stale intermediate.
+        // *first* render in the queue. Drain the rest so that the print below
+        // shows the latest state.
         let failed = client.tick().is_err() || client.drain().is_err();
         if failed || !client.is_running() {
             // As at a refresh: what arrived before the goodbye is applied.
@@ -272,9 +273,9 @@ fn install_prompt_handler<R: BufRead + 'static, W: Write + 'static>(
 }
 
 /// One in-memory slot backs both `"+` and `"*` (P4-23, P4-27): the debug
-/// client doesn't distinguish clipboard registers by name, only whether one
-/// was written — enough to smoke a full `"+yy` / `:clip` / `"+p` round trip in
-/// one terminal.
+/// client doesn't distinguish clipboard registers by name and only tracks
+/// whether one was written. That is enough to smoke a full `"+yy` / `:clip` /
+/// `"+p` round trip in one terminal.
 fn install_clipboard_handlers(client: &mut Client, slot: Rc<RefCell<Option<String>>>) {
     let read_slot = Rc::clone(&slot);
     client.on_clipboard_read(move |_register| read_slot.borrow().clone());
@@ -411,7 +412,7 @@ fn key(code: KeyCode) -> Action {
 /// printable char (`x`), a `C-<char>` / `M-<char>` modified char, or one of
 /// the named keys below (`PageDown`, `Enter`, …). This mirrors the modifier
 /// spelling the server's `key_token` uses (`iota-server`'s `char_mods`) so a
-/// token typed here names the same chord a real keypress would — it does not
+/// token typed here names the same chord a real keypress would. It does not
 /// reuse that function, which is private to the server crate.
 fn parse_key_token(token: &str) -> Result<KeyEvent, String> {
     let (modifiers, rest) = if let Some(rest) = token.strip_prefix("C-") {
@@ -449,7 +450,7 @@ fn parse_key_token(token: &str) -> Result<KeyEvent, String> {
 
 /// The named keys `:bench` accepts, spelled as the protocol's `KeyCode`
 /// variants (`Esc` for `KeyCode::Escape` is the one departure, matching the
-/// short word players actually type).
+/// short word users type).
 fn named_key(word: &str) -> Option<KeyCode> {
     Some(match word {
         "Enter" => KeyCode::Enter,
@@ -552,9 +553,9 @@ fn render<W: Write>(client: &Client, output: &mut W) -> io::Result<()> {
                 c.line, c.column
             )?;
         }
-        // The server-painted panel (CP-1), as plain rows — lossy rendering
-        // is always acceptable, and this is what makes every panel
-        // scriptable in tests.
+        // The server-painted panel (CP-1), as plain rows. Lossy rendering is
+        // always acceptable, and plain rows make every panel scriptable in
+        // tests.
         if let Some(panel) = client.panel(view_id) {
             let anchor = match panel.anchor {
                 PanelAnchor::Text { line, col } => format!("{line}:{col}"),
@@ -883,7 +884,7 @@ mod tests {
             ViewSnapshot, in_process,
         };
 
-        // The fake server drives just the wire-level shape of a prompt round
+        // The fake server drives only the wire messages of a prompt round
         // trip (P4-23); it is not `iota-server`, so nothing here depends on
         // the Lua-side command that would trigger a real prompt.
         let (client_t, server_t) = in_process();
@@ -965,8 +966,8 @@ mod tests {
         });
 
         let mut client = Client::connect(client_t, "test").unwrap();
-        // "hello" is inserted (triggering the tick that surfaces the prompt
-        // mid-flight); "myanswer" is read by the prompt handler, not
+        // "hello" is inserted (triggering the tick during which the prompt
+        // arrives); "myanswer" is read by the prompt handler, not
         // `interpret`; ":q" ends the REPL.
         let input = io::Cursor::new(b"hello\nmyanswer\n:q\n".to_vec());
         let out_buf = Rc::new(RefCell::new(Vec::new()));

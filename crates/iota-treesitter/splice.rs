@@ -4,9 +4,9 @@
 //! behind, so an edit's offsets cannot be compared with a position taken
 //! before the batch: a replace-all is recorded last match first, and every
 //! record after the first is expressed in a buffer that has already changed.
-//! [`Splice`] folds the batch into disjoint, ascending spans that each know
-//! where they sit both before and after the whole batch. Everything that has
-//! to be compared with an edit or carried across the batch goes through it.
+//! [`Splice`] folds the batch into disjoint, ascending spans, each recording
+//! its position both before and after the whole batch. Everything that has to
+//! be compared with an edit or carried across the batch goes through it.
 
 use iota_core::syntax::{EditPoint, SyntaxEdit};
 use tree_sitter::{InputEdit, Point, Range};
@@ -29,9 +29,9 @@ impl Pos {
         }
     }
 
-    /// Where this position lands when the text ending at `from` is replaced
-    /// by text ending at `to` — the delta `Tree::edit` applies to nodes past
-    /// an edit. Only meaningful at or past `from`. Saturating, because the
+    /// Where this position ends up when the text ending at `from` is replaced
+    /// by text ending at `to`. This is the delta `Tree::edit` applies to nodes
+    /// past an edit. Only meaningful at or past `from`. Saturating, because the
     /// buffer's line model and the edit log's can disagree about a lone
     /// carriage return, and a wrong column must not become a panic.
     fn carry(self, from: Pos, to: Pos) -> Pos {

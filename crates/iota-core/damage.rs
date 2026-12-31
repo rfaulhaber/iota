@@ -8,12 +8,13 @@
 //!
 //! Non-structural edits damage the single line they touch. A **structural**
 //! edit — one that changes the buffer's line count — damages from its line to
-//! the end of the buffer, since every following line shifts index. The count
-//! decides, not the edit's text: a lone CR ends a line without a `\n`, and a
-//! `\n` typed after one completes a CRLF without ending another. That open tail also keeps accumulation sound
-//! within a reverse-positional batch: a specific damaged line recorded at a
-//! higher offset stays correct unless a later, lower structural edit shifts
-//! it — and that edit's tail covers it.
+//! the end of the buffer, since every following line shifts index. This
+//! depends on the line count, not on the edit's text: a lone CR ends a line
+//! without a `\n`, and a `\n` typed after one completes a CRLF without ending
+//! another. That open tail also keeps accumulation sound within a
+//! reverse-positional batch: a specific damaged line recorded at a higher
+//! offset stays correct unless a later, lower structural edit shifts it, and
+//! in that case the edit's tail covers it.
 
 use std::collections::BTreeSet;
 
@@ -100,7 +101,7 @@ mod tests {
     fn tail_covers_previously_recorded_specific_lines() {
         let mut damage = Damage::default();
         damage.line(8);
-        damage.structural(3); // shifts line 8's content — but the tail covers it
+        damage.structural(3); // shifts line 8's content, but the tail covers it
         assert!(damage.contains(8));
         assert!(damage.contains(3));
     }

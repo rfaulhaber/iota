@@ -3,19 +3,19 @@
 --
 -- Rust watches the directories of open files and fires `file-changed` when a
 -- buffer's file no longer matches what the buffer read or wrote. The first half
--- of this module is the default answer to it: a buffer without unsaved changes
--- reloads in place with its carets kept, one with unsaved changes keeps its text
--- and says so (the save prompt is the conflict UI), a removed file is a message.
--- Every report is addressed to the buffer (WS-18), so each client showing it
--- sees it. A user who wants another policy removes the `recovery.autoread`
--- handler and adds their own.
+-- of this module is the default handler for it: a buffer without unsaved
+-- changes reloads in place with its carets kept, one with unsaved changes keeps
+-- its text and reports the change (the save prompt is the conflict UI), and a
+-- removed file is only reported. Every report is addressed to the buffer
+-- (WS-18), so each client showing it sees it. A user who wants another policy
+-- removes the `recovery.autoread` handler and adds their own.
 --
 -- The second half is the policy over the crash-recovery journal. Rust writes a
--- snapshot of each modified buffer under the state directory and leaves those
--- of a process that died behind; here is which buffers are journaled, the
--- offers to bring foreign journals back (at `edit` and at session restore), and
--- the commands that list and delete them. Recovery is offered, never forced:
--- declining keeps the journal.
+-- snapshot of each modified buffer under the state directory, and a process
+-- that died leaves its snapshots behind. This half decides which buffers are
+-- journaled, offers to bring foreign journals back (at `edit` and at session
+-- restore), and defines the commands that list and delete them. Recovery is
+-- offered, never forced: declining keeps the journal.
 
 iota.hook.declare("file-changed", {
   desc = "A buffer's file no longer matches what the buffer read or wrote; kind is modified or removed",
@@ -36,8 +36,8 @@ iota.settings.define{
 -- A reload parks on its read, so two changes close together start two reads
 -- that may finish in either order. Each change bumps the buffer's generation
 -- and only the reload of the latest one applies; the others discard their
--- reads. Nothing is held between reloads, so one a C-g sweep dropped mid-read
--- leaves nothing behind to block the next.
+-- reads. Nothing is held between reloads, so a reload that a C-g sweep dropped
+-- mid-read leaves nothing behind to block the next.
 local generation = {}
 
 local function changed_on_disk_kept(name)
@@ -95,14 +95,15 @@ iota.settings.define{
   doc = "Journal this buffer's unsaved changes so a crash does not lose them",
 }
 
--- Asked by the journal's drain, at each tick, of every modified buffer. The
+-- The journal's drain asks this of every modified buffer at each tick. The
 -- setting turns journaling off, not the tick.
 function iota.recovery.__journal_policy(buf)
   return iota.settings.get("recovery.journal", { buffer = buf }) ~= false
     and not iota.buffer.is_transient(buf)
 end
 
--- A buffer whose journaling was just turned on, or off, waits for no edit.
+-- Turning a buffer's journaling on or off takes effect without waiting for an
+-- edit.
 iota.hook.add("setting-changed", function(ev)
   if ev and ev.name == "recovery.journal" and iota.recovery.__arm then iota.recovery.__arm() end
 end, { id = "recovery.setting-changed" })
@@ -112,8 +113,8 @@ local function resolve(path)
   return path
 end
 
--- Every wrapper that parks refuses a context that cannot, before it stages
--- anything, as the `iota.fs` shims do.
+-- As the `iota.fs` shims do, every wrapper that parks refuses a context that
+-- cannot park, before it stages anything.
 local function must_park(name)
   if not coroutine.isyieldable() then
     error(name .. ": must run inside a command (it parks)", 3)
@@ -124,8 +125,8 @@ local function unavailable()
   return nil, { code = "unavailable", message = "recovery unavailable" }
 end
 
--- The foreign journals — those another process wrote, not ones this process
--- wrote or adopted — newest first [yields]: `{ file, kind = "file"|"scratch",
+-- The foreign journals (those another process wrote, not ones this process
+-- wrote or adopted), newest first [yields]: `{ file, kind = "file"|"scratch",
 -- path | root, at, size, encoding, lossy, disk }`. `opts.path` limits the list
 -- to one file's. Returns `nil, { code, message }` without a state directory
 -- (`unavailable`) or when the listing failed or was swept (C-g).
@@ -203,11 +204,12 @@ function iota.recovery.discard(row)
   return iota.fs.remove(row.file)
 end
 
--- Journal files whose recovery the user declined, for this process: `n` stops
--- the asking, never the journal (WS-22).
+-- Journal files whose recovery the user declined, for this process: after `n`
+-- the process does not ask again, and the journal is kept (WS-22).
 local declined = {}
 
--- The client that was asked has left: nobody remains to answer, or to be told.
+-- Whether the client that was asked has left, so that there is no one to
+-- answer or to tell.
 local function departed(ctx)
   return ctx ~= nil and ctx.client ~= nil and iota.window.is_departed(ctx.client)
 end
@@ -227,10 +229,10 @@ local function declined_message()
 end
 
 -- The edit-time offer [yields]: `buf` has just loaded its file, and a foreign
--- journal for it may hold work a crash cost. A journal equal to the file is
--- deleted unasked; a different one is offered by time. The listing, the read
--- and the prompt all come first, and the apply checks once more that the buffer
--- is still open and untouched, since a prompt waits as long as a person does.
+-- journal for it may hold work lost in a crash. A journal equal to the file is
+-- deleted unasked; a different one is offered with its time. The listing, the
+-- read and the prompt all come first, and the apply checks once more that the
+-- buffer is still open and untouched, since a prompt can wait indefinitely.
 -- Only the newest journal of a file is offered; older ones stay in
 -- `recover-list`.
 function iota.recovery.offer_file(ctx, buf)
@@ -429,14 +431,14 @@ end
 
 -- How many buffers with unsaved text the server's exit would keep in the
 -- journal, and how many it would lose (WS-21) [yields, inside a command]. The
--- journals are written first, so kept means that one on disk holds the buffer's
--- text as it is; a write that fails, or has not landed in time, counts as lost.
--- Outside a command, where nothing can wait, the count is a forecast: the
--- engine's `__journalable` answers for what it can write (a state directory,
--- unsaved text, under the cap, a path a header can carry, no failure the last
--- time), the policy for what it may, and `__writable` for whether the directory
--- takes a file at this moment. An emptied scratch and a results buffer hold
--- nobody's work and are in neither count.
+-- journals are written first, so kept means that a journal on disk holds the
+-- buffer's text as it is; a write that fails, or has not landed in time, counts
+-- as lost. Outside a command, where nothing can wait, the count is a
+-- prediction. The engine's `__journalable` says what it can write (a state
+-- directory, unsaved text, under the cap, a path a header can hold, no failure
+-- the last time), the policy says what it may write, and `__writable` says
+-- whether the directory takes a file at this moment. An emptied scratch and a
+-- results buffer hold none of the user's work and are in neither count.
 function iota.recovery.__at_exit()
   local written = flush()
   local journalable = iota.recovery.__journalable
@@ -463,8 +465,8 @@ function iota.recovery.__at_exit()
 end
 
 -- Quitting with unsaved changes is allowed when the journal keeps them (WS-21):
--- the next start offers them back. Saying so is what tells the user the work
--- was not lost; `iota.quit` has already asked about what would be.
+-- the next start offers them back. The message tells the user the work was not
+-- lost. `iota.quit` has already asked about anything that would be.
 iota.hook.add("before-quit", function()
   local kept = iota.recovery.__at_exit()
   if kept > 0 then

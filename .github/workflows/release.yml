@@ -2,9 +2,9 @@ name: Release
 
 # A pushed `v*` tag builds the release binaries and drafts a GitHub release
 # carrying them (docs/documentation_and_polish.org DP-30). The release stays
-# a draft: publishing it is a person's decision, not the workflow's. A tag
-# with a pre-release suffix (`v1.0.0-rc1`) drafts a pre-release, which is how
-# the workflow is dry-run before the real tag.
+# a draft until a person publishes it. A tag with a pre-release suffix
+# (`v1.0.0-rc1`) drafts a pre-release; use one to dry-run the workflow before
+# the real tag.
 
 on:
   push:
@@ -80,8 +80,8 @@ jobs:
           fi
           rm -r "$name"
 
-      # A binary built for the runner's own architecture answers for itself;
-      # the cross-built Intel macOS one is checked by its archive only. The
+      # A binary built for the runner's own architecture is run here; the
+      # cross-built Intel macOS one is checked by its archive only. The
       # crate version is the tag's without a pre-release suffix: a dry-run
       # `v1.0.0-rc1` builds 1.0.0.
       - name: Smoke

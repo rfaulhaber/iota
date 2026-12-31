@@ -1,4 +1,4 @@
-//! Server-initiated client requests, riding the yield-demotion machinery
+//! Server-initiated client requests, built on the yield-demotion machinery
 //! (P4-21). A command that calls `iota.prompt` / `iota.clipboard.read` yields
 //! an effect table like any async primitive, but instead of spawning a
 //! background job the [`Dispatcher`](crate::command::Dispatcher) records the
@@ -9,7 +9,7 @@
 //!
 //! `iota.clipboard.write` is the exception (P4-22): a fire-and-forget store that
 //! enqueues a [`ClientRequestEffect::ClipboardWrite`] *without yielding*, so a
-//! yank to `"+` never demotes the command to await an `Ack` nobody consumes.
+//! yank to `"+` does not demote the command just to await an unused `Ack`.
 //! Its entry carries no `CommandId`.
 //!
 //! Mirrors [`crate::ui::UiEffects`].
@@ -31,8 +31,8 @@ pub enum ClientRequestEffect {
         command: CommandId,
     },
     /// A command suspended awaiting the client's clipboard contents
-    /// (P4-21/P4-27). `register` distinguishes `"+`/`"*` on the wire; what they
-    /// mean is the client's affair.
+    /// (P4-21/P4-27). `register` distinguishes `"+`/`"*` on the wire; the
+    /// client decides what each one means.
     ClipboardRead {
         register: Option<String>,
         command: CommandId,

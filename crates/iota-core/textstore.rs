@@ -1,15 +1,15 @@
 //! The text storage abstraction behind [`Buffer`](crate::buffer::Buffer).
 //!
-//! [`TextStore`] is the seam that lets the rope backing be replaced (e.g. by a
-//! CRDT-backed store for collaborative editing) without touching the Lua API
-//! or the editing pipeline (DESIGN §2.2, decision #10). [`RopeyStore`] is the
-//! only Phase 1 implementation.
+//! [`TextStore`] lets the rope backing be replaced (e.g. by a CRDT-backed
+//! store for collaborative editing) without touching the Lua API or the
+//! editing pipeline (DESIGN §2.2, decision #10). [`RopeyStore`] is the only
+//! Phase 1 implementation.
 //!
-//! The trait deliberately exposes only *primitive* operations: raw
-//! insert/remove and position queries, all in **byte offsets**. Batch
-//! normalization, overlap resolution, versioning, and undo recording live one
-//! level up in [`Buffer`](crate::buffer::Buffer) so they are written once
-//! rather than per backend.
+//! The trait exposes only *primitive* operations: raw insert/remove and
+//! position queries, all in **byte offsets**. Batch normalization, overlap
+//! resolution, versioning, and undo recording are done one level up in
+//! [`Buffer`](crate::buffer::Buffer), so they are written once rather than
+//! per backend.
 
 use std::fmt::Debug;
 
@@ -69,7 +69,7 @@ pub trait TextStore: Debug + Send + Sync {
 
     /// The byte offset of the character holding UTF-16 code unit `unit`
     /// (`0..=` the text's length in units). A unit inside a surrogate pair
-    /// answers the pair's start.
+    /// maps to the pair's start.
     fn utf16_to_byte(&self, unit: usize) -> usize;
 
     /// The character whose first byte is at `byte` (which must be a boundary).
@@ -87,7 +87,7 @@ pub trait TextStore: Debug + Send + Sync {
 
     /// A cheap snapshot of the store's current contents: a structural clone,
     /// not a byte copy. This is the primitive background parsing hands to
-    /// another thread (`docs/async-loop.org` AL1-6) — the snapshot and the
+    /// another thread (`docs/async-loop.org` AL1-6). The snapshot and the
     /// live store diverge independently from the moment this returns, and a
     /// future CRDT-backed store must satisfy that cheaply too (§2.2,
     /// decision #10).
@@ -98,8 +98,9 @@ pub trait TextStore: Debug + Send + Sync {
 #[derive(Debug, Clone, Default)]
 pub struct RopeyStore {
     rope: Rope,
-    /// LF bytes in the rope. Ropey counts line breaks of every kind; the
-    /// difference is what tells a text with lone CRs apart in O(1).
+    /// LF bytes in the rope. Ropey counts line breaks of every kind, so the
+    /// difference between the two counts identifies a text with lone CRs in
+    /// O(1).
     line_feeds: usize,
 }
 
@@ -172,7 +173,7 @@ impl TextStore for RopeyStore {
             let line = self.rope.byte_to_line(byte);
             return (line, byte - self.rope.line_to_byte(line));
         }
-        // No index counts LFs alone, so a text with lone CRs pays a scan.
+        // No index counts LFs alone, so a text with lone CRs needs a scan.
         let mut row = 0;
         let mut row_start = 0;
         let mut at = 0;
@@ -330,7 +331,7 @@ mod tests {
             edit_at_random(&mut store, &mut seed);
             check_against_a_scan(&store, 1);
         }
-        // Across rope leaves, where a CRLF can fall on a seam.
+        // Across rope leaves, where a CRLF can be split between two of them.
         let text: String = (0..6000)
             .map(|_| ALPHABET[step(&mut seed) % ALPHABET.len()])
             .collect();

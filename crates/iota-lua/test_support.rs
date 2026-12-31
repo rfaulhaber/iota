@@ -130,7 +130,7 @@ pub(crate) fn ui_effects(rt: &LuaRuntime) -> Vec<crate::ui::UiEffect> {
 }
 
 /// The primary cursor's 0-based line, via the buffer directly (not
-/// through Lua) so the assertion doesn't depend on the seam under test.
+/// through Lua) so the assertion doesn't depend on the code under test.
 pub(crate) fn caret_line(rt: &LuaRuntime, v: ViewId) -> usize {
     let editor = rt.lua().app_data_ref::<Editor>().unwrap();
     let view = editor.view(v).unwrap();

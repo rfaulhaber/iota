@@ -1,13 +1,12 @@
-//! `iota.workspace` — the Lua surface over `Editor`'s workspaces
+//! `iota.workspace`, the Lua API over `Editor`'s workspaces
 //! (`docs/workspaces_sessions.org` §3).
 //!
 //! Decision #9 made the API plural from day one behind a single
-//! `iota.workspace.current()`; Phase 11 fills it in. The engine side is
-//! deliberately mechanism only — handles, the membership index, a marker
-//! walk — and every policy question (which workspace a file joins, what a
-//! root is, what closing does to the buffers) lives in
-//! `runtime/core/workspace.lua`, so a package or a config can replace it
-//! without touching Rust.
+//! `iota.workspace.current()`; Phase 11 fills it in. The engine side holds
+//! mechanism only (handles, the membership index, a marker walk). Every
+//! policy question (which workspace a file joins, what a root is, what
+//! closing does to the buffers) is answered in `runtime/core/workspace.lua`,
+//! so a package or a config can replace it without touching Rust.
 
 use camino::{Utf8Path, Utf8PathBuf};
 use iota_core::editor::Editor;
@@ -66,9 +65,9 @@ impl UserData for WorkspaceHandle {
                 .map(|root| root.to_string()))
         });
 
-        // A root is stored resolved, the spelling `for_path` compares buffer
-        // paths in: `ROOT .. "/a"` on Windows, a relative root or a trailing
-        // separator would otherwise never contain a path.
+        // A root is stored resolved, in the form `for_path` compares buffer
+        // paths in. Otherwise `ROOT .. "/a"` on Windows, a relative root or a
+        // trailing separator would never contain a path.
         methods.add_method("set_root", |lua, this, root: Option<String>| {
             let mut editor = lua.app_data_mut::<Editor>().ok_or_else(editor_missing)?;
             let workspace = editor.workspace_mut(this.id).ok_or_else(workspace_gone)?;

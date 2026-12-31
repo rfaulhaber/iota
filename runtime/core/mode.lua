@@ -1,11 +1,11 @@
--- iota standard library (core): the mode framework — file-type detection and
+-- iota standard library (core): the mode framework, for file-type detection and
 -- per-buffer mode activation (docs/hooks-modes-settings.org §E-2, DESIGN §8.3).
 --
 -- A *mode* is a named bundle `{ category, activate, settings, keybindings,
--- hooks }`. This is the neutral mechanism — the registry, the extension/shebang
+-- hooks }`. This is the neutral mechanism: the registry, the extension/shebang
 -- detector, the buffer-open activation diff, the keymap contribution, and the
 -- `mode-enter`/`mode-exit` typed events. It imposes no paradigm and ships no
--- concrete modes; the bundled `rust`/`lua` language modes are defaults in
+-- concrete modes. The bundled `rust`/`lua` language modes are defaults in
 -- `runtime/base/modes.lua`. Loaded after the hook bus (it subscribes to
 -- `buffer-open` and fires typed events through `iota.hook`).
 
@@ -14,8 +14,9 @@ iota.mode.__defs = iota.mode.__defs or {}      -- name → spec
 iota.mode.__active = iota.mode.__active or {}  -- buffer id → ordered active names
 iota.mode.__order = iota.mode.__order or 0     -- registration counter (tiebreak)
 
--- Category → priority. Higher wins (DESIGN §8.1: UI > completion > service >
--- language). Data, so packages and users can add categories or reprioritize.
+-- Priority of each category. Higher wins (DESIGN §8.1: UI > completion >
+-- service > language). It is data, so packages and users can add categories or
+-- reprioritize.
 iota.mode.categories = iota.mode.categories or {
   language = 1,
   service = 2,
@@ -45,8 +46,8 @@ iota.hook.declare("mode-exit", {
 --   settings    = buffer-local settings (stored; resolved in E-3)
 --
 -- Fires `mode-defined` (`{ name, spec }`) after the def is written, on first
--- definition and on redefinition — the seam for consumers that cache
--- something derived from `spec.settings` (completion's auto gate) and would
+-- definition and on redefinition. Consumers that cache something derived from
+-- `spec.settings` (completion's auto gate) need the event, since they would
 -- otherwise only refresh on the next unrelated `settings.set`.
 function iota.mode.define(name, spec)
   assert(type(name) == "string", "mode name must be a string")
@@ -86,8 +87,9 @@ local function path_extension(path)
   return ext and ext:lower() or nil
 end
 
--- Does mode `spec` claim this file? A function `activate` decides directly; a
--- table matches on extension (exact, lowercased) or a `#!` shebang pattern.
+-- Whether mode `spec` matches this file. A function `activate` decides
+-- directly; a table matches on extension (exact, lowercased) or a `#!`
+-- shebang pattern.
 local function spec_matches(spec, info)
   local act = spec.activate
   if act == nil then return false end
@@ -105,7 +107,7 @@ local function spec_matches(spec, info)
   return false
 end
 
--- Every registered mode whose `activate` claims `info`, unordered.
+-- Every registered mode whose `activate` matches `info`, unordered.
 function iota.mode.detect(info)
   local matches = {}
   for name, spec in pairs(iota.mode.__defs) do
@@ -166,9 +168,9 @@ local function file_info(payload)
 end
 
 -- Recompute the desired mode set for `payload` (`{ view, buffer, path }`, the
--- `buffer-open` shape) and diff it against what is active (M-4) — exit the
--- departed, enter the arrived, store the new ordered set. Re-opening the same
--- type is a no-op; switching type swaps.
+-- `buffer-open` shape) and diff it against what is active (M-4): exit the
+-- modes that no longer match, enter the new ones, and store the new ordered
+-- set. Re-opening the same type is a no-op; switching type swaps the modes.
 function iota.mode.__redetect(payload)
   local buffer, view = payload.buffer, payload.view
   if not buffer then return end

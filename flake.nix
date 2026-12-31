@@ -37,7 +37,7 @@
       }: let
         # GUI clients (docs/gui.org, GC slices): winit/wgpu binaries dlopen
         # these at runtime, and a Nix-built binary finds them only through
-        # its own library path — libGL covers the EGL/GL fallback wgpu probes
+        # its own library path. libGL covers the EGL/GL fallback wgpu probes
         # when Vulkan is unavailable. Linux only; macOS links its frameworks.
         guiRuntimeLibs = pkgs.lib.optionals pkgs.stdenv.isLinux (with pkgs; [
           wayland

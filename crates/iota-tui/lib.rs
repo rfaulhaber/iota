@@ -1,6 +1,6 @@
 //! `iota-tui`: the interactive terminal client (a Phase 5 pull-forward, design
 //! in `docs/tui.org`). It renders the client-side read model and forwards raw key
-//! events; all editor semantics live on the server.
+//! events; the server implements all editor semantics.
 //!
 //! Per Protocol Discipline (Rule 2) this crate depends only on `iota-client` and
 //! `iota-protocol` (plus ratatui/crossterm). The server is wired in-process by
@@ -40,20 +40,20 @@ pub use render::Display;
 const POLL: Duration = Duration::from_millis(100);
 
 /// How long the loop waits right after an input instead. The server renders
-/// each window showing an edited buffer in turn, so the last of them lands
+/// each window showing an edited buffer in turn, so the last of them arrives
 /// just after the one the input blocked for; a full [`POLL`] would leave that
-/// window a keystroke behind for as long.
+/// window a keystroke behind for that long.
 const SETTLE: Duration = Duration::from_millis(2);
 
 /// How long a non-empty `client.message()` stays on screen before the event
-/// loop clears it itself (G4-8) — a message is transient chrome, not a
-/// standing status.
+/// loop clears it itself (G4-8). A message is transient chrome, not a standing
+/// status.
 const MESSAGE_TIMEOUT: Duration = Duration::from_secs(5);
 
 type Term = Terminal<CrosstermBackend<Stdout>>;
 
 /// Client-local presentation knobs (docs/documentation_and_polish.org DP-15):
-/// flags in v1, never editor state — the server has no business knowing a
+/// flags in v1 and never editor state, because the server should not know a
 /// terminal's tab stops.
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -69,7 +69,7 @@ impl Default for Options {
 
 /// Run the interactive TUI against `client` until the user quits (`Ctrl-Q`),
 /// the server shuts down, or a termination signal arrives. Restores the
-/// terminal on every exit path — clean, errored, signalled, or panicking — then
+/// terminal on every exit path — clean, errored, signaled, or panicking — then
 /// tells the server this client is leaving. Losing the server any other way is
 /// an error.
 pub fn run(client: &mut Client, options: Options) -> io::Result<()> {
@@ -95,8 +95,8 @@ fn event_loop(terminal: &mut Term, client: &mut Client, display: &mut Display) -
     install_prompt(client, Rc::clone(&overlay_dirty), display.tab_width());
     // Clipboard *read* stays unregistered (P4-23): OSC 52 read is widely
     // disabled by terminals, so `Client`'s decline default stands for it.
-    // The modal prompt (G4-7) is registered above — it no longer falls
-    // through to that default.
+    // The modal prompt (G4-7) is registered above, so it does not fall through
+    // to that default.
 
     // G1-5: the server renders at a default 24-row height until told
     // otherwise, so a taller/shorter terminal is clipped or wasted from the
@@ -143,18 +143,18 @@ fn event_loop(terminal: &mut Term, client: &mut Client, display: &mut Display) -
                 // (and the F-5 layout window) tracks the terminal instead of
                 // staying pinned at whatever was last reported.
                 Event::Resize(width, height) => {
-                    // The next draw adopts the new size, and is owed even when
-                    // the terminal is too short to report one.
+                    // The next draw adopts the new size, and it must happen
+                    // even when the terminal is too short to report one.
                     painted = None;
                     if !report_resize(client, width, height) {
                         break;
                     }
                 }
                 // G4-1: bracketed paste arrives as one block of text, not a
-                // replay of keystrokes — sent as a single `TextInput` so the
-                // server coalesces it into one undo unit (decision 16); the
-                // `command-line` state's `commit` intercept already routes it
-                // into a prompt line instead of the document when relevant.
+                // replay of keystrokes. It is sent as a single `TextInput` so
+                // the server coalesces it into one undo unit (decision 16).
+                // The `command-line` state's `commit` intercept already routes
+                // it into a prompt line instead of the document when relevant.
                 Event::Paste(text) => {
                     let normalized = normalize_paste(&text);
                     if client.send_text(normalized).is_err() || catch_up(client).is_err() {
@@ -232,10 +232,10 @@ fn event_loop(terminal: &mut Term, client: &mut Client, display: &mut Display) -
 
         // Two handlers write straight to the terminal outside ratatui's
         // frame buffer: a clipboard write (P4-23) emits an invisible OSC 52
-        // escape, and the modal prompt (G4-7) visibly borrows the last row
-        // for its own drawing. Either leaves the backend's diffed buffer
-        // unaware of what's actually on screen, so force a full repaint —
-        // the draw at the top of the next iteration paints over both.
+        // escape, and the modal prompt (G4-7) visibly draws on the last row.
+        // Either leaves the backend's diffed buffer unaware of what's actually
+        // on screen, so force a full repaint. The draw at the top of the next
+        // iteration paints over both.
         if overlay_dirty.take() {
             terminal.clear()?;
             painted = None;
@@ -281,9 +281,9 @@ fn catch_up(client: &mut Client) -> Result<(), ClientError> {
     client.drain()
 }
 
-/// How leaving the event loop reads. It also breaks off on a failed send or
-/// receive, and only the server's `Shutdown` clears `is_running`, so a client
-/// still running has lost its server.
+/// The result of leaving the event loop. The loop also breaks off on a failed
+/// send or receive, and only the server's `Shutdown` clears `is_running`, so a
+/// client still running has lost its server.
 fn ended(client: &Client) -> io::Result<()> {
     if client.is_running() {
         return Err(io::Error::new(
@@ -295,8 +295,8 @@ fn ended(client: &Client) -> io::Result<()> {
 }
 
 /// Forward the client's drawable area and block for the resulting render
-/// (G1-5). `height` drops one row for the status line — client chrome the
-/// server never lays buffer text into. Guarded at `height >= 2` so a
+/// (G1-5). `height` drops one row for the status line, which is client chrome
+/// that the server never lays buffer text into. Guarded at `height >= 2` so a
 /// terminal too short for a text row plus a status row sends nothing rather
 /// than an underflowed size; in that case there is no notification and thus
 /// no render coming, so the paired `catch_up()` is skipped too (it would
@@ -347,7 +347,7 @@ fn apply_cursor_style(
 }
 
 /// Enter raw mode + the alternate screen, and install a panic hook that restores
-/// the terminal before the default hook prints the message — otherwise a panic
+/// the terminal before the default hook prints the message. Otherwise a panic
 /// would leave the user's terminal unusable.
 fn setup() -> io::Result<Term> {
     enable_raw_mode()?;
@@ -383,10 +383,10 @@ fn setup() -> io::Result<Term> {
 fn restore(terminal: &mut Term) -> io::Result<()> {
     disable_raw_mode()?;
     // Restore the terminal's own cursor shape (P4-25) alongside the rest of
-    // the teardown — otherwise a session left in `bar` (e.g. mid-insert)
-    // would leak that shape into the shell prompt after exit. Undoing mouse
-    // capture (G1-4) and bracketed paste (G4-1) belong here too, mirroring
-    // the panic-hook path.
+    // the teardown. Otherwise a session left in `bar` (e.g. mid-insert)
+    // would leak that shape into the shell prompt after exit. Mouse capture
+    // (G1-4) and bracketed paste (G4-1) are undone here too, as in the
+    // panic-hook path.
     execute!(
         terminal.backend_mut(),
         SetCursorStyle::DefaultUserShape,
@@ -398,11 +398,12 @@ fn restore(terminal: &mut Term) -> io::Result<()> {
 }
 
 /// Register the modal-prompt handler (G4-7): answers `ServerRequest::Prompt`
-/// by running the blocking `prompt::modal_prompt` loop, which borrows the
+/// by running the blocking `prompt::modal_prompt` loop, which draws on the
 /// terminal's last row directly (bypassing ratatui, like the OSC 52 write
-/// above) — so its completion also marks `dirty` for the same forced
-/// repaint. An I/O failure reading the next event is treated as a cancelled
-/// prompt: a broken terminal read leaves nothing sound to keep waiting for.
+/// above), so its completion also marks `dirty` for the same forced repaint.
+/// An I/O failure reading the next event is treated as a canceled prompt,
+/// because after a failed terminal read there is nothing reliable to keep
+/// waiting for.
 fn install_prompt(client: &mut Client, dirty: Rc<Cell<bool>>, tab_width: u16) {
     client.on_prompt(move |message, default| {
         let answer = prompt::modal_prompt(message, default, tab_width).unwrap_or(None);
@@ -413,8 +414,8 @@ fn install_prompt(client: &mut Client, dirty: Rc<Cell<bool>>, tab_width: u16) {
 
 /// Normalize a bracketed paste's newlines to `\n` (G4-1): terminals commonly
 /// deliver `\r\n` for real line breaks, and a bare `\r` for `Enter`
-/// keystrokes captured inside the paste — neither of which the server's line
-/// model expects.
+/// keystrokes captured inside the paste. The server's line model expects
+/// neither.
 fn normalize_paste(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
 }

@@ -1,25 +1,26 @@
 //! Text units (docs/text-units.org): the Unicode scalar and the extended
 //! grapheme cluster, and boundary stepping in either over a [`TextStore`].
 //!
-//! The cluster is the editing unit — what one horizontal step or one
-//! single-character delete counts in (TU-1, TU-2); the scalar stays beside it
-//! for the few callers that must count code points (TU-6). The wire's column
-//! unit is a separate axis and is not touched here (review pin I4).
+//! The cluster is the editing unit, the thing one horizontal step or one
+//! single-character delete counts in (TU-1, TU-2). The scalar is kept
+//! alongside for the few callers that must count code points (TU-6). The
+//! wire's column unit is a separate axis and is not touched here (review pin
+//! I4).
 //!
 //! Stepping runs `unicode_segmentation::GraphemeCursor` over one chunk of the
 //! caret's *line*. Every line break the store recognizes (LF; CRLF, kept
 //! whole; a lone CR) is a break on both sides for UAX #29 (GB4/GB5), so no
 //! cluster crosses a line and a line is a self-contained string for the rules.
 //! The controls that end no line — VT, FF, NEL, LS, PS — are clusters of
-//! their own inside one. The chunk starts as a bounded window
-//! around the offset and doubles toward the line's ends whenever the cursor
-//! asks for more, restarting fresh each time — the crate's handling of a
-//! *second* chunk has holes (a `Prepend` before a control at the seam decides
-//! "no break" without looking across it; a regional-indicator count is taken
-//! twice after pre-context), and a single chunk that reaches the line start
-//! never enters that code. A step therefore reads a window of its line; only a
-//! run of regional indicators, whose parity rule looks back to the run's
-//! start, pulls in the whole run.
+//! their own inside one. The chunk starts as a bounded window around the
+//! offset and doubles toward the line's ends whenever the cursor asks for
+//! more, restarting fresh each time. This is because the crate's handling of
+//! a *second* chunk has holes (a `Prepend` before a control at the chunk
+//! boundary decides "no break" without looking across it, and a
+//! regional-indicator count is taken twice after pre-context), and a single
+//! chunk that reaches the line start never enters that code. A step therefore
+//! reads a window of its line; only a run of regional indicators, whose
+//! parity rule looks back to the run's start, pulls in the whole run.
 
 use unicode_segmentation::{GraphemeCursor, GraphemeIncomplete, UnicodeSegmentation};
 
@@ -30,7 +31,7 @@ use crate::textstore::TextStore;
 pub enum TextUnit {
     /// One Unicode scalar value (a `char`).
     Char,
-    /// One extended grapheme cluster (UAX #29) — the default.
+    /// One extended grapheme cluster (UAX #29), the default.
     #[default]
     Grapheme,
 }
@@ -45,7 +46,7 @@ pub enum Direction {
 /// Half the first window handed to the cursor, in bytes; doubled on demand.
 const WINDOW: usize = 128;
 
-/// The clusters of `text`, in order — the string-side twin of the buffer
+/// The clusters of `text`, in order: the string-side twin of the buffer
 /// stepping below, for prompt lines and recorded insert text (TU-5).
 pub fn graphemes(text: &str) -> impl Iterator<Item = &str> {
     UnicodeSegmentation::graphemes(text, true)
@@ -275,8 +276,8 @@ impl<'a> LineCursor<'a> {
             match query(&mut cursor, &chunk, lo - self.line_start) {
                 Ok(answer) => return Some(answer),
                 Err(GraphemeIncomplete::InvalidOffset) => return None,
-                // More text wanted, before or after the window. With the
-                // whole line given the crate never asks, so this is the
+                // The crate asks for more text, before or after the window.
+                // With the whole line given it never asks, so this is the
                 // guard against a store that disagrees with itself.
                 Err(_) if lo == self.line_start && hi == self.line_end => return None,
                 Err(_) => radius = radius.saturating_mul(2),
@@ -492,7 +493,7 @@ mod tests {
 
     #[test]
     fn prepend_before_a_control_and_before_a_flag_at_every_window_edge() {
-        // The two shapes the crate's second-chunk handling gets wrong: a
+        // The two cases the crate's second-chunk handling gets wrong: a
         // Prepend (U+0600) before a newline must still break (GB5), and a
         // Prepend before a flag pair must not double-count the indicators.
         for n in 0..300 {

@@ -1,10 +1,10 @@
 //! Golden-message corpus: pins the MessagePack wire format (DESIGN §6.4).
 //!
 //! Each test encodes a representative message and compares the bytes against
-//! a pinned hex string. A failure means the wire format changed: before the
-//! Phase 5 freeze that may be intentional — update the pin from the hex the
-//! assertion prints — but after the freeze it is a compatibility break and
-//! needs a protocol version bump instead.
+//! a pinned hex string. A failure means the wire format changed. Before the
+//! Phase 5 freeze that may be intentional, and the fix is to update the pin
+//! from the hex the assertion prints. After the freeze it is a compatibility
+//! break and needs a protocol version bump instead.
 //!
 //! Decoding is also checked (pin → message), so the corpus catches asymmetric
 //! codec changes and stale pins alike.
@@ -134,8 +134,8 @@ fn view_delta_notification() {
     );
 }
 
-/// TS-3: a palette extension carrying a real color — the shape the server
-/// pushes when highlight styles are interned.
+/// TS-3: a palette extension carrying a real color, as the server pushes it
+/// when highlight styles are interned.
 #[test]
 fn styled_style_table_notification() {
     assert_golden(
@@ -161,9 +161,9 @@ fn styled_style_table_notification() {
     );
 }
 
-/// GC-P: the GU-1 widening — an undercurl with its own color (the diagnostics
-/// squiggle shape) and a double-underlined strikethrough entry, pinning the
-/// [`UnderlineKind`] variant encoding.
+/// GC-P: the GU-1 widening, with an undercurl that has its own color (the
+/// diagnostics squiggle) and a double-underlined strikethrough entry, pinning
+/// the [`UnderlineKind`] variant encoding.
 #[test]
 fn widened_style_table_notification() {
     assert_golden(
@@ -337,7 +337,7 @@ fn view_info_notification() {
 }
 
 // The first post-freeze additions (CP-1, (2,0) → (2,1)): both anchor
-// variants pinned from day one — `EchoArea` is unused until the
+// variants are pinned from the start. `EchoArea` is unused until the
 // commandline site (CS-4), but anchors encode positionally-adjacent enum
 // data and a late variant would break exhaustive clients (the GU-1
 // lesson).
@@ -616,20 +616,19 @@ fn incompatible_version_error_response() {
 /// Self-scans this file for the pinned hex literals and checks their FNV-1a
 /// 64 digest against [`iota_protocol::GOLDEN_CORPUS_DIGEST`].
 ///
-/// This is what arms the corpus: without it, an edited pin and a broken
-/// codec both just look like a failing `cargo test`, indistinguishable from
-/// each other and from an intentional pre-freeze update. With it, any pin
-/// edit — deliberate or accidental — also fails *this* test, and the only
-/// way to make it pass again is to update `GOLDEN_CORPUS_DIGEST` in
-/// `version.rs`, the file that states the freeze policy and whose
-/// `PROTOCOL_VERSION` the change must justify.
+/// Without this test, an edited pin and a broken codec both just look like a
+/// failing `cargo test`, indistinguishable from each other and from an
+/// intentional pre-freeze update. With it, any pin edit, deliberate or
+/// accidental, also fails *this* test, and the only way to make it pass again
+/// is to update `GOLDEN_CORPUS_DIGEST` in `version.rs`, the file that states
+/// the freeze policy and whose `PROTOCOL_VERSION` the change must justify.
 #[test]
 fn corpus_digest_is_pinned_beside_the_version() {
     const SOURCE: &str = include_str!("golden.rs");
 
     // Pins are the only string literals here that are hex-only, even length,
-    // and at least 16 characters — test names and message strings all fail
-    // one of those tests. Splitting on '"' works because no pin (or any
+    // and at least 16 characters. Test names and message strings all fail
+    // one of those conditions. Splitting on '"' works because no pin (or any
     // other string literal in this file) contains an escaped quote.
     let pins: Vec<&str> = SOURCE
         .split('"')

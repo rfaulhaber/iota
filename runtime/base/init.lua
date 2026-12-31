@@ -1,9 +1,10 @@
 -- iota baseline: the minimal, neutral default keybindings (CLAUDE.md goal 5).
 --
--- Enough to edit, navigate, and save — and nothing that picks a paradigm. It is
--- modeless: a single `insert` state whose fallback self-inserts, basic motion
--- keys, and save. No `normal` state, no `<esc>` mode switch — those belong to a
--- package (runtime/vim, runtime/emacs, …) loaded on top (keymap-state-mode.org §13).
+-- Enough to edit, navigate, and save, without picking an editing paradigm. It
+-- is modeless: a single `insert` state whose fallback self-inserts, basic
+-- motion keys, and save. A `normal` state and an `<esc>` mode switch belong to
+-- a package (runtime/vim, runtime/emacs, …) loaded on top
+-- (keymap-state-mode.org §13).
 
 -- Self-inserts coalesce into one undo node per typing burst (decision 16):
 -- broken by cursor motion, any non-insert command, or the default 2s idle.
@@ -17,16 +18,16 @@ iota.state.define("insert", {
 })
 
 -- Save via the async atomic effect path (async-loop.org §8): the command demotes
--- while the write runs and resumes to report. A pathless buffer is not a dead
--- end: the `path` parameter is read first, with completion, the way bare
--- `edit` reads its source (docs/commands.org §7) — a buffer that has a path
--- is never asked. A file that changed on disk since the buffer read it — or
--- one that exists where the buffer expected none, a save-as — is refused by
--- the write (§8.5), and so is a file this process may not write: ask before
--- overwriting. A yes is about the file that was found (`err.seen`), so one
--- written while the question waited is asked about in turn. `ctx.args.force`
--- (vim's `:w!`) overwrites whatever is there, unasked. Other refusals and write
--- failures surface their message as a status.
+-- while the write runs and resumes to report. For a pathless buffer the `path`
+-- parameter is read first, with completion, the way bare `edit` reads its
+-- source (docs/commands.org §7). A buffer that has a path is never asked. The
+-- write refuses a file that changed on disk since the buffer read it, or one
+-- that exists where the buffer expected none, as in a save-as (§8.5). It also
+-- refuses a file this process may not write. The command then asks before
+-- overwriting. A yes applies to the file that was found (`err.seen`), so if
+-- the file is written again while the question is waiting, the command asks
+-- again. `ctx.args.force` (vim's `:w!`) overwrites whatever is there without
+-- asking. Other refusals and write failures show their message as a status.
 iota.command.define("save", function(ctx, path)
   local opts = ctx.args and ctx.args.force and { force = true } or nil
   local status, err = iota.io.save(ctx.view, path, opts)
@@ -42,8 +43,8 @@ iota.command.define("save", function(ctx, path)
     iota.status(err.message)
   else
     iota.status(status)
-    -- The E-2 seam: a real write completed. LSP's didSave and any user
-    -- save hooks hang here (docs/lsp.org LS-2).
+    -- The E-2 hook: a real write completed. LSP's didSave and any user
+    -- save hooks attach here (docs/lsp.org LS-2).
     iota.hook.run("buffer-save", {
       view = ctx.view,
       buffer = ctx.buffer,
@@ -98,13 +99,13 @@ iota.command.define("edit", function(ctx, path)
       local rows = iota.session.positions.lookup(path)
       if rows then iota.window.__apply_cursors(view, rows) end
     end
-    -- The seam modes hang activation off (E-2): a real file was loaded, so
-    -- its type can now be detected and its language attached.
+    -- Modes activate from this hook (E-2): a real file was loaded, so its
+    -- type can now be detected and its language attached.
     iota.hook.run("buffer-open", { view = view, buffer = buffer, path = path })
   end
   iota.status(status)
-  -- Last, since it may park on a prompt for as long as the person takes: a
-  -- journal a crash left for this file is offered back (WS-22).
+  -- Last, because it may park on a prompt for as long as the person takes to
+  -- answer: a journal that a crash left for this file is offered back (WS-22).
   if kind == "loaded" and iota.recovery and iota.recovery.offer_file then
     iota.recovery.offer_file(ctx, buffer)
   end
@@ -115,10 +116,10 @@ end, {
 
 -- Load a file into the current buffer *in place*, replacing its content as
 -- one undo node (what `:e!` means): the file the buffer already names, or
--- `reload <path>` to adopt another. Every window's carets are kept. A buffer
--- with unsaved changes asks before discarding them, the way `save` asks before
--- overwriting; `reload!` skips the question. The old contents are gone but
--- undoable.
+-- `reload <path>` to adopt another. Every window's carets are kept. If the
+-- buffer has unsaved changes, the command asks before discarding them, the way
+-- `save` asks before overwriting; `reload!` skips the question. Undo brings
+-- the old contents back.
 local function reload(ctx, ask, path)
   local buf = ctx.buffer
   if path == nil and buf:file_path() == nil then
@@ -148,7 +149,7 @@ iota.command.define("reload!", function(ctx, path) reload(ctx, false, path) end,
   { desc = "Reload the file into this buffer in place, discarding changes", params = reload_params })
 
 -- Auto-indents when a language is attached; a plain newline otherwise
--- (docs/treesitter.org §8, IN-6) — still paradigm-neutral either way.
+-- (docs/treesitter.org §8, IN-6). Both behaviors are paradigm-neutral.
 iota.keymap.base["<cr>"]    = { run = function(ctx) iota.syntax.newline_and_indent(ctx) end,
   desc = "Insert a newline, indenting it when a language is attached" }
 iota.keymap.base["<tab>"]   = { run = function(ctx) ctx.view:insert("\t", { coalesce = true }) end,
@@ -165,11 +166,11 @@ iota.keymap.base["<home>"]  = { run = function(ctx) ctx.view:move("line_start") 
   desc = "Move to the start of the line" }
 iota.keymap.base["<end>"]   = { run = function(ctx) ctx.view:move("line_end") end,
   desc = "Move to the end of the line" }
--- Page motions (G1-3): a full page is the view's row count, applied through
--- the same single-line `view:move` primitive as the arrow keys (repeated,
--- like a counted `<down>`) rather than a new engine seam — base has no
--- operator/motion framework to compose with, so there is nothing to gain
--- from the closure-motion seam the vim package's C-f/C-b/C-d/C-u use.
+-- Page motions (G1-3): a full page is the view's row count, applied by
+-- repeating the same single-line `view:move` primitive the arrow keys use
+-- (like a counted `<down>`), so no new engine API is needed. Base has no
+-- operator/motion framework to compose with, so it would gain nothing from the
+-- closure motions that the vim package's C-f/C-b/C-d/C-u use.
 iota.keymap.base["<pagedown>"] = { run = function(ctx)
   for _ = 1, ctx.view:viewport().height do
     if not ctx.view:move("down") then break end
@@ -185,8 +186,8 @@ iota.keymap.base["C-s"]     = { run = "save" }
 -- DP-9): the key every platform's menus use for it.
 iota.keymap.base["<f1>"]    = { run = "help" }
 -- Completion (docs/completion.org §8): trigger-or-cycle on one key. With a
--- session open the completion-category layer claims these first; here they
--- open the menu. Base stays manual — no auto-popup (CP-5).
+-- session open the completion-category layer handles these first; here they
+-- open the menu. Base stays manual, with no auto-popup (CP-5).
 iota.keymap.base["C-n"]     = { run = "completion-next" }
 iota.keymap.base["C-p"]     = { run = "completion-prev" }
 -- Global cancel (async-loop.org §9): drop pending background commands. Which

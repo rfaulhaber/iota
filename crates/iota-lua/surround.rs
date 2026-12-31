@@ -2,7 +2,7 @@
 //! its commands and functions under the shipped keybinding packages, its
 //! text objects and pair registry, the extending guide's recipes loaded
 //! from `docs/manual/extending.org` and driven by keys, and the scan that
-//! holds the package to the documented API.
+//! checks the package against the documented API.
 
 use iota_core::view::ViewId;
 
@@ -204,7 +204,7 @@ async fn change_and_delete_find_the_innermost_enclosing_pair() {
         [1],
         "the caret rests on the first character inside"
     );
-    // Brackets nest: the innermost pair around the caret is the one meant,
+    // Brackets nest: the innermost pair around the caret is the one used,
     // and a caret on either half counts as inside it.
     seed(&rt, "((x))", 2);
     cmd(&mut r, &rt, &mut d, v, "surround-delete", &["("]);
@@ -279,7 +279,8 @@ async fn a_missing_pair_is_reported_and_nothing_changes() {
     cmd(&mut r, &rt, &mut d, v, "surround-add", &["zz"]);
     assert_eq!(view_text(&rt, v), "plain");
     assert_eq!(messages(&rt), ["surround: no pair named zz"]);
-    // The functions say so in the convention: nil and an error table.
+    // The functions report this by the usual convention: nil and an error
+    // table.
     let (ok, code): (Option<bool>, String) = rt
         .eval(
             "local ctx = { view = TEST_VIEW, buffer = TEST_VIEW:buffer() }\n\
@@ -357,7 +358,7 @@ async fn a_user_registered_pair_gets_a_key_and_text_objects() {
 
 #[tokio::test]
 async fn text_objects_defer_to_the_package_that_defined_them_first() {
-    // Under vim, `i"` is vim's: its description is vim's wording.
+    // Under vim, `i"` is vim's own object, with vim's description.
     let (rt, _d, _r, _v) = setup(Package::Vim);
     require_surround(&rt);
     let desc: String = rt
@@ -432,7 +433,7 @@ async fn tags_pair_by_name_and_are_named_when_added() {
 // ── The recipes ─────────────────────────────────────────────────────────
 
 /// The vim recipe from the guide: `ysiw"`, `cs"'`, `ds'`, each repeated
-/// by `.` against the cursor of the moment, under one and three cursors.
+/// by `.` against the current cursor, under one and three cursors.
 #[tokio::test]
 async fn the_vim_recipe_runs() {
     let (rt, mut d, mut r, v) = setup(Package::Vim);
@@ -614,8 +615,8 @@ const STRING_METHODS: &[&str] = &[
 ];
 
 /// DP-22: the package is written against the public API. Every `iota.*`
-/// name it calls (a `__` name is a call it may not make) and every method
-/// it calls on a handle is an entry of `docs/manual/lua_api.org`.
+/// name it calls (it may not call a `__` name) and every method it calls on a
+/// handle is an entry of `docs/manual/lua_api.org`.
 #[test]
 fn the_package_calls_only_documented_api() {
     let source =

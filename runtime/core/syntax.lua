@@ -1,12 +1,13 @@
 -- iota standard library (core): syntax-tree introspection tools
 -- (docs/treesitter.org §5).
 --
--- Neutral commands over the buffer syntax surface — no bindings, no policy.
+-- Neutral commands over the buffer syntax surface, with no bindings and no
+-- policy.
 -- Language *detection* (extension → language) belongs to the mode/hook layer;
 -- until that exists, attachment is explicit via `set-language`.
 
--- The name is read when missing; an empty answer detaches, the bare form of
--- old. No grammar list reaches Lua yet, so nothing completes it.
+-- The name is prompted for when missing, and an empty answer detaches the
+-- language. No grammar list reaches Lua yet, so nothing completes it.
 iota.command.define("set-language", function(ctx, name)
   if name == "" then name = nil end
   ctx.buffer:set_language(name)
@@ -44,16 +45,16 @@ iota.syntax.capture_groups = {
   punctuation = "punctuation",
   ["repeat"] = "keyword",
   string = "string",
-  -- json object keys (`{"k": …}`) carry their own capture so they can read as
-  -- keys, not string values; without this override the dotted fallback would
-  -- resolve `string.special.key` to `string`.
+  -- json object keys (`{"k": …}`) have their own capture so they can be styled
+  -- as keys, not string values; without this override the dotted fallback
+  -- would resolve `string.special.key` to `string`.
   ["string.special.key"] = "property",
   -- markdown block vocabulary (nvim naming). The dotted fallback already
   -- covers `punctuation.special`/`punctuation.delimiter` (list/heading markers)
   -- → the themed `punctuation` group and `string.escape` → `string`; the
   -- `text.*` captures below resolve to no themed group without an entry.
-  -- `@none` (code-fence interiors) is deliberately left unmapped so it renders
-  -- unstyled until injections light it up (TS-7).
+  -- `@none` (code-fence interiors) is left unmapped so it renders unstyled
+  -- until injections style it (TS-7).
   ["text.literal"] = "raw",
   ["text.reference"] = "link",
   ["text.title"] = "heading",
@@ -61,7 +62,8 @@ iota.syntax.capture_groups = {
   -- markdown_inline vocabulary (TS-7): the injected inline layer captures
   -- emphasis/strong over paragraph interiors. `text.literal` (code spans),
   -- `text.uri`/`text.reference` (links) reuse the block entries above, and the
-  -- inline `punctuation.delimiter`/`string.escape` ride the dotted fallback.
+  -- inline `punctuation.delimiter`/`string.escape` resolve through the dotted
+  -- fallback.
   ["text.emphasis"] = "emphasis",
   ["text.strong"] = "strong",
   type = "type",
@@ -70,7 +72,7 @@ iota.syntax.capture_groups = {
 
 -- Resolve a capture name to a highlight group: exact name first, then
 -- progressively strip trailing `.segment`s (`function.macro` → `function`,
--- `keyword.return` → `keyword`). `nil` when nothing matches — the caller
+-- `keyword.return` → `keyword`). `nil` when nothing matches; the caller
 -- decides whether unmapped captures render unstyled or fall back.
 function iota.syntax.group_for(capture)
   local name = capture
@@ -112,18 +114,18 @@ iota.syntax.theme = {
   variable    = { fg = "#e06c75" },
   -- Overlay groups (docs/search.org §5): resolved by name through
   -- `style_for_group`, never through captures. The current match inverts
-  -- (dark text on the accent) so it reads apart from its siblings.
+  -- (dark text on the accent) so it stands out from the other matches.
   ["search.match"]   = { bg = "#3e4452" },
   ["search.current"] = { fg = "#282c34", bg = "#e5c07b" },
   -- The selection group (docs/keybinding_packages.org K-10): the server
   -- paints every non-collapsed cursor's span with it, last in the paint
-  -- order, so a region reads the same in every client and over any search
-  -- match it covers. A background, like the overlays, so syntax colour
-  -- survives inside it.
+  -- order, so a region looks the same in every client and over any search
+  -- match it covers. It is a background, like the overlays, so syntax color
+  -- is kept inside it.
   ["selection"]      = { bg = "#4b5263" },
   -- Diagnostic groups (docs/lsp.org §6): severity styles resolved once per
-  -- publish through `iota.lsp.diagnostic_groups`. Underlines, not
-  -- backgrounds — squiggles must coexist with syntax color, and search
+  -- publish through `iota.lsp.diagnostic_groups`. They are underlines, not
+  -- backgrounds, because squiggles must coexist with syntax color, and search
   -- overlays paint over them.
   ["diagnostic.error"]   = { underline = "curl", underline_color = "#e06c75" },
   ["diagnostic.warning"] = { underline = "curl", underline_color = "#e5c07b" },
@@ -148,7 +150,7 @@ iota.syntax.theme = {
   ["panel.key"]           = { fg = "#c678dd", bg = "#3e4452" },
 }
 
--- Resolve one theme group *name* to its spec — the overlay path
+-- Resolve one theme group *name* to its spec. This is the overlay path
 -- (docs/search.org §5): `view:set_overlay` spans name groups directly, so no
 -- capture vocabulary or `group_for` stripping applies. `nil` (unknown group)
 -- degrades the span to unpainted, mirroring unmapped captures.
@@ -156,7 +158,7 @@ function iota.syntax.style_for_group(group)
   return iota.syntax.theme[group]
 end
 
--- Resolve query capture names to theme specs in bulk — the engine calls this
+-- Resolve query capture names to theme specs in bulk. The engine calls this
 -- once per language attach (one boundary crossing, HL-3) and interns the
 -- result. Captures with no group or no themed group are omitted: they render
 -- in the client's default style.
@@ -240,8 +242,8 @@ end
 
 -- The region the enclosing object covers, as an operator-ready
 -- `{ from, to }`. `inner` selects the `body` field's named-children span
--- (the block's contents without its delimiters), degrading to the body,
--- then the whole node, when the grammar offers less.
+-- (the block's contents without its delimiters), falling back to the body,
+-- then the whole node, when the grammar provides less.
 function iota.syntax.object_region(buf, at, object, inner)
   local node = iota.syntax.object_at(buf, at, object)
   if not node then return nil end
@@ -267,27 +269,29 @@ end
 -- Indent computation is policy over the bulk-query path (IN-1): one
 -- point-ranged query per line returns the anchor's ancestor chain, and the
 -- level is counted from `@indent.begin` containment (IN-3). What one level
--- *looks like* is per-language data users override, like `capture_groups` —
--- the mode-less fallback beneath the `indent_width` setting (E-3, S-5).
+-- *looks like* is per-language data users override, like `capture_groups`.
+-- This table is the mode-less fallback beneath the `indent_width` setting
+-- (E-3, S-5).
 iota.syntax.indent_units = {
   rust = "    ",
   lua = "  ",
 }
 
 -- The `indent_width` setting (E-3). No default: an unset width falls through to
--- the language default in `indent_units`, so the neutral `:set-language` path is
--- unchanged while `set-option`/a mode's `settings.indent_width` can override it.
+-- the language default in `indent_units`, which the neutral `:set-language`
+-- path uses, and `set-option` or a mode's `settings.indent_width` can override
+-- it.
 --
--- Indentation policy is the server's; how a tab *displays* is the client's
--- (docs/documentation_and_polish.org DP-15): `tab_width` here is the width
--- the buffer's author assumes — what `describe-indent` reports and what a
--- mode or `init.lua` records for a file type — and the clients' `--tab-width`
+-- The server decides indentation policy, and the client decides how a tab
+-- *displays* (docs/documentation_and_polish.org DP-15). `tab_width` here is the
+-- width the buffer's author assumes: it is what `describe-indent` reports and
+-- what a mode or `init.lua` records for a file type. The clients' `--tab-width`
 -- flag is the width the terminal or window paints. Both default to 8, the
--- width terminals, `cat`, `git diff` and gofmt assume, so a fresh install
--- agrees with itself; settings are not on the wire, so they can disagree.
--- `indent.use_tabs` makes one level one tab (gofmt's and a Makefile's
--- model), with `indent_width` keeping its meaning of spaces per level for
--- buffers that indent with spaces.
+-- width terminals, `cat`, `git diff` and gofmt assume, so a fresh install is
+-- consistent. Settings are not on the wire, so the two can disagree.
+-- `indent.use_tabs` makes one level one tab (gofmt's and a Makefile's model),
+-- and `indent_width` still means spaces per level for buffers that indent with
+-- spaces.
 if iota.settings then
   iota.settings.define({
     name = "indent_width",
@@ -324,7 +328,7 @@ function iota.syntax.indent_unit(buf)
   return iota.syntax.indent_units[buf:language()] or "    "
 end
 
--- `indent_unit` for people: "tab (8 columns)" or "4 spaces".
+-- `indent_unit` in human-readable form: "tab (8 columns)" or "4 spaces".
 function iota.syntax.describe_unit(buf)
   local unit = iota.syntax.indent_unit(buf)
   if unit == "\t" then
@@ -377,11 +381,12 @@ end
 -- no language, no bundled indents query, or the anchor sits inside an
 -- `@indent.ignore` node that began on an earlier line.
 --
--- A blank line no capture reaches — typically the fresh line `<cr>` just
+-- A blank line that no capture reaches (typically the new line `<cr>` just
 -- opened under an unclosed construct, which tree-sitter's error recovery
--- ends *before* the anchor — re-counts at the last content byte of the
--- nearest non-blank line above (IN-7): an opener's begin-node starts on
--- that earlier line (+1), a bare closer branch-dedents, a string ignores.
+-- ends *before* the anchor) is counted again at the last content byte of the
+-- nearest non-blank line above (IN-7). There an opener's begin-node starts on
+-- that earlier line (+1), a bare closer branch-dedents, and a string yields
+-- ignore.
 function iota.syntax.indent_at(buf, line)
   local lang = buf:language()
   local source = lang and iota.syntax.indents_query(lang)
@@ -401,13 +406,13 @@ function iota.syntax.indent_at(buf, line)
 end
 
 -- Rewrite `line`'s leading whitespace to the computed level (IN-5): the
--- whole run — spaces, tabs, or a mix of both — is replaced with
+-- whole run (spaces, tabs, or a mix of both) is replaced with
 -- `indent_unit(buf):rep(level)`, so the result is deterministic regardless
 -- of what was there: a space-indented line in a `use_tabs` buffer comes out
 -- in tabs, and a tab-indented one in a spaces buffer comes out in spaces.
--- Returns whether the buffer changed. Carets ride the mark bias (IN-6): a
+-- Returns whether the buffer changed. Carets move by mark bias (IN-6): a
 -- caret at line start is pushed past the inserted indent, one inside the old
--- run lands at first non-blank.
+-- run moves to the first non-blank.
 function iota.syntax.reindent_line(buf, line)
   local level = iota.syntax.indent_at(buf, line)
   if not level then return false end
@@ -421,7 +426,7 @@ end
 
 -- Reindent every cursor's line, once per line however many cursors share
 -- it. Line numbers are stable under reindentation (no newlines are added or
--- removed), so no ordering care is needed.
+-- removed), so the order does not matter.
 local function reindent_cursor_lines(ctx)
   local seen, lines = {}, {}
   for _, cur in ipairs(ctx.view:cursors()) do
@@ -440,12 +445,12 @@ iota.command.define("indent-line", function(ctx)
   reindent_cursor_lines(ctx)
 end, { desc = "Reindent every cursor's line" })
 
--- Insert a newline, then reindent the lines the carets landed on (IN-6).
--- Reindenting *after* the newline lands means the branch rule sees the
+-- Insert a newline, then reindent the lines the carets moved to (IN-6).
+-- Reindenting *after* the newline is inserted means the branch rule sees the
 -- token actually at line start: `<cr>` between `{` and `}` dedents the `}`
--- line instead of dragging it inward. With no language, query, or opinion
--- every reindent is a no-op and this is a plain newline — which is what
--- keeps it fit for the neutral base `<cr>` binding.
+-- line instead of moving it inward. With no language, query, or opinion every
+-- reindent is a no-op and this is a plain newline, so it is fit for the
+-- neutral base `<cr>` binding.
 function iota.syntax.newline_and_indent(ctx)
   ctx.view:insert("\n", { coalesce = true })
   reindent_cursor_lines(ctx)
@@ -455,8 +460,8 @@ iota.command.define("newline-and-indent", function(ctx)
   iota.syntax.newline_and_indent(ctx)
 end, { desc = "Insert a newline and reindent" })
 
--- Report the caret line's computed indent on the status line — the indent
--- layer's sibling of `describe-node` / `describe-captures`.
+-- Report the caret line's computed indent on the status line. This is the
+-- indent layer's counterpart of `describe-node` / `describe-captures`.
 iota.command.define("describe-indent", function(ctx)
   local head
   for _, cur in ipairs(ctx.view:cursors()) do
@@ -473,7 +478,7 @@ iota.command.define("describe-indent", function(ctx)
 end, { desc = "Show the computed indent level and unit at the cursor" })
 
 -- Report the named-node chain at the primary caret (innermost first) on the
--- status line — the `treesit-inspect` / `:InspectTree` debugging lineage.
+-- status line, like `treesit-inspect` or `:InspectTree`.
 iota.command.define("describe-node", function(ctx)
   local head
   for _, cur in ipairs(ctx.view:cursors()) do
@@ -490,7 +495,7 @@ iota.command.define("describe-node", function(ctx)
 end, { desc = "Show the syntax node chain at the cursor" })
 
 -- Report the highlight captures covering the primary caret with their
--- resolved groups — the query layer's sibling of `describe-node`.
+-- resolved groups. This is the query layer's counterpart of `describe-node`.
 iota.command.define("describe-captures", function(ctx)
   local lang = ctx.buffer:language()
   if not lang then

@@ -1,8 +1,8 @@
 //! The rendering stack (GU-6, resolved at GC-0): a wgpu surface, glyphon's
 //! glyph-atlas text renderer over cosmic-text shaping, and a hand-rolled
-//! instanced quad pipeline for everything that is not a glyph — span
-//! backgrounds, carets, text decorations, chrome. Font loading and the
-//! cell-metrics probe (GU-4) live here too.
+//! instanced quad pipeline for everything that is not a glyph (span
+//! backgrounds, carets, text decorations, chrome). Font loading and the
+//! cell-metrics probe (GU-4) are here too.
 
 use std::sync::Arc;
 
@@ -22,7 +22,7 @@ pub(crate) const BG: wgpu::Color = wgpu::Color {
     a: 1.0,
 };
 
-/// Text color for spans whose style has no `fg` — palette id 0 and any id the
+/// Text color for spans whose style has no `fg`. Palette id 0 and any id the
 /// server never announced render with this rather than failing.
 pub(crate) const DEFAULT_FG: glyphon::Color = glyphon::Color::rgb(0xD8, 0xDE, 0xE9);
 
@@ -53,13 +53,13 @@ pub(crate) fn base_attrs(family: Option<&str>) -> glyphon::Attrs<'_> {
 }
 
 /// The font system over the installed fonts, with the generic monospace
-/// family pointed at one that is actually present.
+/// family pointed at one that is installed.
 ///
 /// Built over our own database rather than through `glyphon::FontSystem::new`:
 /// that constructor replaces the monospace default fontdb took from the
 /// system's fontconfig alias with a hard-coded "Noto Sans Mono", and when that
 /// family is absent cosmic-text's monospace fallback ranks faces by weight
-/// and codepoint coverage alone — never by style — so a family's italic face
+/// and codepoint coverage alone, ignoring style, so a family's italic face
 /// can win for upright text purely by load order.
 pub(crate) fn load_font_system() -> glyphon::FontSystem {
     let locale = sys_locale::get_locale().unwrap_or_else(|| "en-US".to_owned());
@@ -113,7 +113,7 @@ fn has_family(db: &fontdb::Database, name: &str) -> bool {
 /// `<default>`, and the first installed one wins. fontdb keeps only the last
 /// alias, which on a stock installation is fontconfig's own unifont
 /// catch-all rather than the user's or distribution's choice. `<match>`
-/// edits of the family are not modelled.
+/// edits of the family are not modeled.
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
 mod fontconfig {
     use camino::Utf8PathBuf;
@@ -161,7 +161,7 @@ mod fontconfig {
     }
 }
 
-/// No fontconfig on this platform: fontdb's own default stands.
+/// No fontconfig on this platform, so fontdb's own default is used.
 #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "android"))))]
 mod fontconfig {
     pub(super) fn monospace(_installed: impl Fn(&str) -> bool) -> Option<String> {
@@ -169,7 +169,7 @@ mod fontconfig {
     }
 }
 
-/// An upright, normal-weight monospaced face — excluding emoji fonts, which
+/// An upright, normal-weight monospaced face, excluding emoji fonts, which
 /// report themselves monospaced yet cover no text (cosmic-text's own
 /// heuristic).
 fn upright_monospace(face: &fontdb::FaceInfo) -> bool {
@@ -192,8 +192,8 @@ pub(crate) struct Gfx {
     pub text_renderer: glyphon::TextRenderer,
     /// A second renderer over the same atlas for overlay chrome (the modal
     /// prompt, GC-3): its glyphs must draw *after* the over-text quads that
-    /// paint the overlay's backdrop over document glyphs — one renderer
-    /// draws all its areas at one z, so layering above quads needs its own.
+    /// paint the overlay's backdrop over document glyphs. One renderer draws
+    /// all its areas at one z, so layering above quads needs a second one.
     pub overlay_text: glyphon::TextRenderer,
     pub quads: QuadPipeline,
     /// Configured font family; `None` = system monospace (GU-10).
@@ -230,7 +230,7 @@ impl Gfx {
         config.present_mode = wgpu::PresentMode::Fifo;
         // One frame in flight, not wgpu's default two (GC-2): prep is
         // sub-millisecond (GC-0), so there is nothing to pipeline and the
-        // extra queued frame would be pure added latency — the GU-8 rule.
+        // extra queued frame would only add latency (the GU-8 rule).
         // Fifo + latency 1 also paces redraw-after-present animation at the
         // display's refresh on backends without frame callbacks.
         config.desired_maximum_frame_latency = 1;
@@ -288,15 +288,15 @@ impl Gfx {
         self.surface.configure(&self.device, &self.config);
     }
 
-    /// Re-apply the current configuration — the recovery step an `Outdated`
+    /// Re-apply the current configuration, the recovery step that an `Outdated`
     /// or `Lost` acquire asks for when no winit resize accompanies it.
     pub fn reconfigure(&self) {
         self.surface.configure(&self.device, &self.config);
     }
 
     /// Re-derive font size and cell metrics for a new scale factor. The caller
-    /// clears its shaped-line caches — everything shaped at the old size is
-    /// stale.
+    /// clears its shaped-line caches, since everything shaped at the old size
+    /// is stale.
     pub fn rescale(&mut self, scale: f32) -> Result<(), GuiError> {
         self.font_size = self.font_size_logical * scale;
         self.metrics = probe_metrics(
@@ -356,8 +356,8 @@ fn probe_metrics(
 }
 
 /// Instanced solid-rect pipeline: span backgrounds, carets, decorations,
-/// chrome. One instance buffer per frame; the pass draws it in two ranges —
-/// under-text and over-text — so strikethrough and bar carets can sit on top
+/// chrome. One instance buffer per frame; the pass draws it in two ranges
+/// (under-text and over-text) so strikethrough and bar carets can sit on top
 /// of glyphs while backgrounds sit beneath.
 pub(crate) struct QuadPipeline {
     pub pipeline: wgpu::RenderPipeline,

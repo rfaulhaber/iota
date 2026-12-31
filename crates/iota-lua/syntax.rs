@@ -2,15 +2,15 @@
 //!
 //! One [`Syntax`] per attached buffer, held in Lua app data and initialized
 //! lazily on first attach. Accessors *remove* the entry and hand ownership to
-//! the caller, who puts it back when done — so the store's borrow and the
+//! the caller, who puts it back when done, so the store's borrow and the
 //! `Editor` borrow (needed to sync against the buffer) never overlap.
 //!
 //! A slot may instead be **pending**: a background attach parse
 //! (`docs/async-loop.org` AL1-6/7) is in flight and no tree exists yet. Pending
-//! lives in a side map disjoint from the ready map, so every accessor that
-//! hands out a [`Syntax`] treats it as absent — queries answer their detached
-//! shapes and highlighting renders unstyled — until [`install_ready_syntax`]
-//! lands the tree.
+//! is kept in a side map disjoint from the ready map, so every accessor that
+//! hands out a [`Syntax`] treats it as absent until [`install_ready_syntax`]
+//! installs the tree: queries answer as for a detached buffer and highlighting
+//! renders unstyled.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -26,7 +26,7 @@ struct SyntaxStore {
     /// a buffer is ready (a tree in `map`) or pending, never both.
     pending: HashMap<BufferId, Pending>,
     /// Monotonic per-attach-request counter. A fresh value stamps every attach
-    /// so a completed parse is matched against — or discarded by — whichever
+    /// so a completed parse is matched against (or discarded by) whichever
     /// marker is current at install time.
     next_generation: u64,
 }
@@ -50,16 +50,16 @@ fn with_store<R>(lua: &Lua, f: impl FnOnce(&mut SyntaxStore) -> R) -> R {
 }
 
 /// Take ownership of `id`'s ready syntax state, if any. A pending buffer has
-/// no tree and reads as absent, so queries fall through to their detached
-/// shapes.
+/// no tree and reads as absent, so queries answer as they do for a detached
+/// buffer.
 pub(crate) fn take(lua: &Lua, id: BufferId) -> Option<Syntax> {
     lua.app_data_mut::<SyntaxStore>()?.map.remove(&id)
 }
 
 /// Install `id`'s ready syntax state, superseding any pending parse. Used to
 /// restore a tree taken for a query (no pending exists then) and by the inline
-/// attach path (an explicit re-attach supersedes an in-flight background one) —
-/// so a buffer never holds both a tree and a live parse.
+/// attach path (an explicit re-attach supersedes an in-flight background one).
+/// Either way a buffer never holds both a tree and a live parse.
 pub(crate) fn put(lua: &Lua, id: BufferId, syntax: Syntax) {
     with_store(lua, |store| {
         store.pending.remove(&id);
@@ -77,8 +77,8 @@ pub(crate) fn remove(lua: &Lua, id: BufferId) {
     }
 }
 
-/// The attached language's name, or — while a background parse runs — the
-/// requested one. Pending reports the request's intent so `buffer:language()`
+/// The attached language's name or, while a background parse runs, the
+/// requested one. Pending reports the requested language so `buffer:language()`
 /// is stable across the parse (`docs/async-loop.org` §4).
 pub(crate) fn language_of(lua: &Lua, id: BufferId) -> Option<String> {
     let store = lua.app_data_ref::<SyntaxStore>()?;
@@ -110,7 +110,7 @@ pub(crate) fn begin_pending(lua: &Lua, id: BufferId, name: &str) -> u64 {
 }
 
 /// The generation of `id`'s current pending marker, if any. `install_ready`
-/// discards a completed parse whose generation this no longer matches — a
+/// discards a completed parse whose generation this no longer matches: a
 /// detach or re-attach won the race.
 pub(crate) fn pending_generation(lua: &Lua, id: BufferId) -> Option<u64> {
     lua.app_data_ref::<SyntaxStore>()?
@@ -119,7 +119,7 @@ pub(crate) fn pending_generation(lua: &Lua, id: BufferId) -> Option<u64> {
         .map(|p| p.generation)
 }
 
-/// Remove `id`'s pending marker iff it still carries `generation` — for a
+/// Remove `id`'s pending marker iff it still carries `generation`, for a
 /// failed parse or a vanished buffer. A mismatch means a newer attach owns the
 /// marker and it must be left intact.
 pub(crate) fn clear_pending(lua: &Lua, id: BufferId, generation: u64) {
@@ -136,7 +136,7 @@ pub(crate) fn clear_pending(lua: &Lua, id: BufferId, generation: u64) {
 
 /// Atomically install a background-parsed tree if `id` is still pending on
 /// `generation`: the marker clears and the tree becomes the buffer's ready
-/// syntax. Returns `false` — dropping `syntax` — if a detach or re-attach
+/// syntax. Returns `false`, dropping `syntax`, if a detach or re-attach
 /// superseded this parse.
 pub(crate) fn install_ready_syntax(
     lua: &Lua,
@@ -181,7 +181,7 @@ pub(crate) fn repending(lua: &Lua, id: BufferId, generation: u64) -> Option<u64>
 }
 
 /// Fetch (compiling on first sight) the query for `(language, source)` from
-/// the VM-wide [`QueryCache`] — compile once per pair, docs/treesitter.org §5.
+/// the VM-wide [`QueryCache`] (compiled once per pair, docs/treesitter.org §5).
 /// A malformed source or unknown language is a programmer error and raises.
 pub(crate) fn cached_query(
     lua: &Lua,

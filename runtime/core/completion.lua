@@ -3,10 +3,11 @@
 -- installed by the engine before this loads), the completion-category keymap
 -- layer (CP-6), and the buffer-word source.
 --
--- The engine owns the per-keystroke half (the post-segment sweep, filtering,
--- panel paint); this module owns the policy moments: what sources run, where
--- the prefix starts, what accept does. Trigger mechanism is paradigm-neutral
--- and base defaults to manual (CP-5) — nothing here fires without a key.
+-- The engine handles the per-keystroke work (the post-segment sweep,
+-- filtering, panel paint). This module holds the policy: what sources run,
+-- where the prefix starts, what accept does. The trigger mechanism is
+-- paradigm-neutral and base defaults to manual (CP-5): nothing here fires
+-- without a key.
 
 iota.completion = iota.completion or {}
 iota.completion.__sources = {}
@@ -16,9 +17,9 @@ iota.hook.declare("completion-accepted", {
   payload = { "view", "replaced", "text" },
 })
 
--- The CP-5 settings. All buffer-scopable through the ordinary hierarchy;
--- the geometry pair is snapshotted per session at open, `path_hidden` is
--- consumed by the CS-4 path source.
+-- The CP-5 settings. All buffer-scopable through the ordinary hierarchy.
+-- The two size settings are snapshotted per session at open, and
+-- `path_hidden` is read by the CS-4 path source.
 iota.settings.define{ name = "completion.auto", type = "boolean", default = false,
   doc = "Open the completion panel automatically while typing." }
 iota.settings.define{ name = "completion.auto_min_chars", type = "integer", default = 2,
@@ -37,11 +38,11 @@ iota.settings.define{ name = "completion.path_hidden", type = "boolean", default
 -- point; it returns a list of candidates (strings or `{ label = ... }`
 -- tables) or `nil, err` for an environmental failure (DESIGN §9). It may
 -- yield: a parking source runs on as its own spawned command and its batch
--- installs when it resumes, re-filtered against the prefix current *then* —
+-- installs when it resumes, re-filtered against the prefix current *then*, so
 -- the panel never waits for the slowest source (CP-2/CP-3). The returned
 -- table may carry `incomplete = true` (re-query on the next prefix change,
--- CP-9) and `batch` (an engine stash handle travelling with the batch).
--- `trigger_chars` may be a function of the buffer — server-advertised
+-- CP-9) and `batch` (an engine stash handle traveling with the batch).
+-- `trigger_chars` may be a function of the buffer, so that server-advertised
 -- characters resolve per attachment (CS-3). Higher `priority` runs earlier
 -- (default 0, ties by registration order).
 function iota.completion.register(spec)
@@ -53,14 +54,15 @@ function iota.completion.register(spec)
   sources[#sources + 1] = spec
 end
 
--- Whether `view` has a live session — the keymap layer's `when` predicate.
+-- Whether `view` has a live session. This is the keymap layer's `when`
+-- predicate.
 function iota.completion.active(view)
   return iota.completion.__active(view)
 end
 
--- The selected row (1-based), or nil while browsing has not started — the
--- accept binding's `when` predicate (CP-6: `<cr>` means newline until a row
--- is explicitly selected).
+-- The selected row (1-based), or nil while browsing has not started. This is
+-- the accept binding's `when` predicate (CP-6: `<cr>` means newline until a
+-- row is explicitly selected).
 function iota.completion.selected(view)
   return iota.completion.__selected(view)
 end
@@ -80,9 +82,9 @@ local function primary_head(view)
   return nil
 end
 
--- Ensure the completion-category keymap layer is active for `buffer` — a
--- one-time, never-exited activation (the `when` predicates keep it inert
--- without a session, so lifecycle bookkeeping buys nothing). Inserted by
+-- Ensure the completion-category keymap layer is active for `buffer`. It is
+-- activated once and never exited: the `when` predicates keep it inert
+-- without a session, so tracking its lifecycle would gain nothing. Inserted by
 -- category priority so it outranks language/service modes but not UI ones.
 local function ensure_mode(view, buffer)
   local bufid = buffer:id()
@@ -113,36 +115,37 @@ end
 -- every trigger; all uses re-check the live session, so a stale meta is
 -- inert.
 --
--- The engine owns a session's lifetime and calls `__session_ended` for
--- every death, which is what keeps this table from being a per-view leak:
--- most sessions die in the sweep or in the C-g clear, neither of which this
--- module can see.
+-- The engine controls a session's lifetime and calls `__session_ended`
+-- whenever one ends. Without that call this table would leak an entry per
+-- view, because most sessions end in the sweep or in the C-g clear, and this
+-- module can see neither.
 local metas = {}
 
 -- The engine's end-of-session notification: this view's session is over,
 -- whatever ended it. Called from inside `__open` when a re-trigger
--- supersedes a session, so the successor's meta — written when `__open`
--- returns — is never the entry this clears.
+-- supersedes a session, so the successor's meta (written when `__open`
+-- returns) is never the entry this clears.
 --
--- The entry goes and nothing else does. `meta.batches` holds engine stash
--- tokens that the accept path is still using at this point: it reads
--- `data_batch` out of `__accept_info` *before* calling `__close` and
--- consumes it in the resolve tail afterwards. Discarding them here would
--- pull the stash out from under an accept in progress; the engine's FIFO
--- evictor bounds them anyway.
+-- Only the entry is removed. `meta.batches` holds engine stash tokens that
+-- the accept path is still using at this point: it reads `data_batch` out of
+-- `__accept_info` *before* calling `__close` and consumes it in the resolve
+-- tail afterward. Discarding them here would remove the stash while an
+-- accept is still using it, and the engine's FIFO evictor bounds their number
+-- anyway.
 function iota.completion.__session_ended(view)
   metas[view:id()] = nil
 end
 
--- Live session metas — a test-only leak reader.
+-- The number of live session metas, for test-only leak checks.
 function iota.completion.__meta_count()
   local n = 0
   for _ in pairs(metas) do n = n + 1 end
   return n
 end
 
--- Stamp provenance for the engine's rank chain (CP-4): the source's
--- registration priority ties scores, its name travels for messages.
+-- Stamp each candidate with its source for the engine's rank chain (CP-4):
+-- the source's registration priority breaks score ties, and its name is kept
+-- for messages.
 local function stamped(spec, candidates)
   local out = {}
   for _, c in ipairs(candidates) do
@@ -155,12 +158,12 @@ local function stamped(spec, candidates)
 end
 
 -- Consult sources matching the ctx's site and language in priority order,
--- error-isolated (E-1: a failing source is skipped, never a dead trigger).
--- Each source runs in its own inner coroutine: one that returns without
--- yielding contributes to the merged synchronous batch; one that yields is
--- handed back half-run for `spawn_gather` to drive as its own command
--- (CP-2 — the panel opens with what is ready and never waits). `specs`
--- narrows the consult (the requery path); default is every source.
+-- error-isolated (E-1: a failing source is skipped and the trigger still
+-- works). Each source runs in its own inner coroutine. One that returns
+-- without yielding contributes to the merged synchronous batch. One that
+-- yields is handed back half-run for `spawn_gather` to drive as its own
+-- command, so the panel opens with what is ready and never waits (CP-2).
+-- `specs` narrows the consult (the requery path); default is every source.
 local function consult(ctx, meta, specs)
   local ordered = {}
   for i, spec in ipairs(specs or iota.completion.__sources) do
@@ -190,12 +193,12 @@ local function consult(ctx, meta, specs)
       end
     end
     if site_ok and lang_ok then
-      -- Each source sees the shared ctx through its own veneer so `track`
-      -- can attribute an in-flight request token to the right source, and
-      -- `alive` lets a parked source ask whether the session it is
-      -- gathering for still wants an answer — the check to make before
-      -- paying to normalize one (a dead session drops the batch anyway,
-      -- one seam further along).
+      -- Each source sees the shared ctx through its own wrapper table so
+      -- `track` can attribute an in-flight request token to the right source.
+      -- `alive` lets a parked source ask whether the session it is gathering
+      -- for still exists. A source should check it before doing the work of
+      -- normalizing an answer (the batch of a dead session is dropped later
+      -- anyway, at install).
       local sctx = setmetatable({
         track = function(token) meta.inflight[spec.name] = token end,
         alive = function()
@@ -224,11 +227,11 @@ local function consult(ctx, meta, specs)
   return merged, parked
 end
 
--- Sources whose synchronous batch is already short of what they had — a
--- scan that bounded itself. The merged opening batch cannot carry the fact
--- per source (every source's rows are in it), so the names travel beside it
--- and the engine marks each one after the install. nil when nothing clipped,
--- so the common open passes no list at all.
+-- The names of sources whose synchronous batch was cut short (a scan that
+-- bounded itself). The merged opening batch holds every source's rows, so it
+-- cannot record this per source. The names are passed alongside it and the
+-- engine marks each one after the install. nil when nothing was clipped, so
+-- the common open passes no list at all.
 local function clipped_sources(meta)
   local out = nil
   for name in pairs(meta.clipped) do
@@ -245,11 +248,12 @@ local function discard_stash(token)
   end
 end
 
--- A parked source's batch landing (CS-3): replace the source's previous
--- contribution in the live session's store — the engine re-ranks against
--- the *current* prefix and drops the whole install if `meta.gen` no longer
--- names a live session (S-12). `seq` guards requery ordering: a batch from
--- a superseded re-query discards instead of clobbering its successor.
+-- Install a parked source's batch when it arrives (CS-3), replacing the
+-- source's previous contribution in the live session's store. The engine
+-- re-ranks against the *current* prefix and drops the whole install if
+-- `meta.gen` no longer names a live session (S-12). `seq` guards requery
+-- ordering: a batch from a superseded re-query is discarded instead of
+-- overwriting its successor.
 local function install_batch(view, meta, spec, result, seq)
   if metas[view:id()] ~= meta or meta.gen == nil
     or (seq and seq < (meta.seq[spec.name] or 0)) then
@@ -268,16 +272,16 @@ local function install_batch(view, meta, spec, result, seq)
     clipped = result.clipped,
   })
   if total == nil then
-    -- Superseded at the engine seam: the session died or was replaced.
+    -- The engine rejected the install: the session ended or was replaced.
     discard_stash(result.batch)
     meta.batches[spec.name] = nil
   end
 end
 
--- One parked gather finished (batch installed, empty, or failed): when the
--- last one comes home to a session that never found anything, close the
--- invisible `allow_empty` session rather than leaving it to haunt the
--- keymap predicates.
+-- One parked gather finished (batch installed, empty, or failed). When the
+-- last one finishes and the session never found anything, close the invisible
+-- `allow_empty` session, which would otherwise keep the keymap's `when`
+-- predicates true.
 local function finish_pending(view, meta)
   meta.pending = meta.pending - 1
   if meta.pending > 0 or metas[view:id()] ~= meta or meta.gen == nil then return end
@@ -287,13 +291,13 @@ local function finish_pending(view, meta)
   end
 end
 
--- Hand a half-run source coroutine to its own spawned command (CS-3): the
--- command re-yields the effect the source just yielded — parking itself on
--- the source's park — and trampolines resume values back in until the
--- source returns. The effect was already staged (an lsp request is on the
--- wire before its yield), so parallel sources overlap on the wire; only
--- their installs serialize. A `cancelled` failure ends quietly: it is the
--- §9 supersession, not news.
+-- Hand a half-run source coroutine to its own spawned command (CS-3). The
+-- command re-yields the effect the source just yielded, so it parks where the
+-- source would have, and trampolines resume values back in until the source
+-- returns. The effect was already staged (an lsp request is on the wire
+-- before its yield), so parallel sources overlap on the wire and only their
+-- installs serialize. A `cancelled` failure is not reported: it is the §9
+-- supersession.
 local function spawn_gather(view, meta, p)
   local spec, co = p.spec, p.co
   local seq = (meta.seq[spec.name] or 0) + 1
@@ -315,9 +319,9 @@ local function spawn_gather(view, meta, p)
         break
       end
     end
-    -- A gather that was re-queried meanwhile leaves the entry alone: it holds
-    -- the successor's token by then, and without it the next re-query could
-    -- not cancel that request.
+    -- A gather that was re-queried meanwhile leaves the inflight entry alone.
+    -- By then the entry holds the successor's token, and without it the next
+    -- re-query could not cancel that request.
     if meta.seq[spec.name] == seq then meta.inflight[spec.name] = nil end
     if result ~= nil then
       install_batch(view, meta, spec, result, seq)
@@ -329,8 +333,8 @@ local function spawn_gather(view, meta, p)
 end
 
 -- The site-independent open: consult the sources, open the engine session
--- (`open_opts` carries the site half), record the meta, and spawn the
--- parked gathers. `open_opts.anchor` is the buffer-site anchor offset
+-- (`open_opts` holds the site-specific options), record the meta, and spawn
+-- the parked gathers. `open_opts.anchor` is the buffer-site anchor offset
 -- (ignored for the commandline site).
 local function start_session(view, ctx, open_opts, opts)
   local meta = {
@@ -356,11 +360,11 @@ local function start_session(view, ctx, open_opts, opts)
     metas[view:id()] = meta
   end
   -- The gathers are spawned even when the open failed. `consult` already
-  -- staged their effects — an lsp request is on the wire, a listing is
-  -- queued — so dropping the half-run coroutines here would strand those
+  -- staged their effects (an lsp request is on the wire, a listing is
+  -- queued), so dropping the half-run coroutines here would strand those
   -- tokens until a C-g sweep. A meta with no `gen` is detached: every
-  -- install it reaches is refused at the liveness gate and its stash is
-  -- discarded there.
+  -- install it reaches fails the liveness check and its stash is discarded
+  -- there.
   for _, p in ipairs(parked) do
     spawn_gather(view, meta, p)
   end
@@ -397,8 +401,8 @@ end
 -- panel this segment; parking sources refine it as their batches land
 -- (CP-2). In the `command-line` state the trigger routes to site two
 -- (CP-10), so trigger-or-cycle keys work there unchanged. `opts.quiet`
--- suppresses the "No completion" report — the auto path must not narrate
--- every keystroke.
+-- suppresses the "No completion" report, because the auto path must not print
+-- it on every keystroke.
 function iota.completion.trigger(view, opts)
   opts = opts or {}
   if view:state() == "command-line" and iota.commandline and iota.commandline.complete then
@@ -412,24 +416,25 @@ function iota.completion.trigger(view, opts)
   return start_session(view, ctx, { anchor = anchor }, opts)
 end
 
--- Commandline entry (CP-10, called by `iota.commandline.complete`): `ctx`
--- arrives site-shaped from the commandline module — `text` the line,
--- `prefix` its trailing token, `replace` the line surgery accept calls.
+-- Commandline entry (CP-10, called by `iota.commandline.complete`). The
+-- commandline module builds `ctx` for this site: `text` is the line, `prefix`
+-- its trailing token, and `replace` the function accept calls to edit the
+-- line.
 function iota.completion.__trigger_site(view, ctx, opts)
   return start_session(view, ctx, { site = ctx.site, prefix = ctx.prefix }, opts or {})
 end
 
 -- The engine sweep's re-query consult (CP-9): a prefix change while some
 -- source's batch said `isIncomplete` re-asks *those* sources against the
--- moved prefix. The predecessor's in-flight request is superseded — evicted
--- with a best-effort `$/cancelRequest` (§9) — and `seq` keeps a slow old
+-- moved prefix. The predecessor's in-flight request is superseded (evicted
+-- with a best-effort `$/cancelRequest`, §9), and `seq` keeps a slow old
 -- batch from installing over the new one.
 function iota.completion.__requery(view)
   local meta = metas[view:id()]
   if meta == nil or meta.gen == nil or not iota.completion.active(view) then return end
   -- Only buffer sessions re-query: the engine sweep (whose Refilter calls
-  -- here) never moves a commandline prefix, and no commandline source is
-  -- isIncomplete-shaped.
+  -- here) never moves a commandline prefix, and no commandline source
+  -- reports isIncomplete.
   if meta.ctx and meta.ctx.site ~= "buffer" then return end
   local ctx = buffer_ctx(view)
   if ctx == nil then return end
@@ -465,9 +470,9 @@ end
 
 -- The bounded policy consult: the engine sweep calls this at most once per
 -- edited segment, only while the auto cache says `completion.auto` is on
--- somewhere and the acting view has no session. Here the setting resolves
--- for real at the acting buffer, source trigger characters fire on an empty
--- prefix, and the word-prefix threshold gates the rest.
+-- somewhere and the acting view has no session. Here the setting is resolved
+-- at the acting buffer, source trigger characters fire on an empty prefix,
+-- and the word-prefix threshold gates the rest.
 function iota.completion.__auto_consult(view)
   local buffer = view:buffer()
   if not iota.settings.get("completion.auto", { buffer = buffer }) then return end
@@ -484,8 +489,8 @@ function iota.completion.__auto_consult(view)
     return
   end
   -- Empty prefix: does a registered source's trigger character end here?
-  -- (Only the auto path consults trigger_chars — CP-5.) A function form
-  -- resolves per buffer — server-advertised characters (CS-3).
+  -- (Only the auto path consults trigger_chars, CP-5.) A function form
+  -- resolves per buffer, for server-advertised characters (CS-3).
   for _, spec in ipairs(iota.completion.__sources) do
     local chars = spec.trigger_chars
     if type(chars) == "function" then chars = chars(buffer) end
@@ -501,12 +506,12 @@ function iota.completion.__auto_consult(view)
   end
 end
 
--- Whether `completion.auto` is enabled at any settings scope — the coarse
--- flag pushed down to the engine so the no-auto sweep never enters Lua.
+-- Whether `completion.auto` is enabled at any settings scope. This is the
+-- coarse flag pushed down to the engine so the no-auto sweep never enters Lua.
 -- Mode-carried values (`settings` tables in mode definitions) are scanned
 -- too; the cache is re-scanned both on a `settings.set` touching the name
--- and on `mode-defined`, so a mode carrying `completion.auto = true` arms
--- the gate the moment it is registered, with no `settings.set` required.
+-- and on `mode-defined`, so a mode with `completion.auto = true` turns the
+-- flag on as soon as it is registered, with no `settings.set` required.
 local function auto_enabled_anywhere()
   if iota.settings.__global["completion.auto"] then return true end
   for _, values in pairs(iota.settings.__workspace) do
@@ -532,16 +537,17 @@ iota.hook.add("mode-defined", function()
 end, { id = "completion.auto-cache-mode" })
 
 -- Both subscriptions above only refresh the cache from here forward; a mode
--- defined by a module loaded earlier than this one would otherwise sit
--- invisible until one of those events happens to fire. Seed the baseline now.
+-- defined by a module loaded earlier than this one would otherwise go
+-- unnoticed until one of those events fired, so compute the flag once now.
 iota.completion.__set_auto(auto_enabled_anywhere())
 
 -- Accept the selected row (CP-7, MC §9): the same literal text at every
 -- cursor as one reverse-positional batch under one undo node. The span the
 -- candidate replaces is the prefix, extended left when its edit reaches
 -- before the anchor (a server textEdit, a dot-file basename) and right
--- when it reaches past the caret (a replace-mode textEdit eating the word
--- tail). Each side is projected onto every cursor by *text*, independently:
+-- when it reaches past the caret (a replace-mode textEdit that covers the
+-- rest of the word). Each side is projected onto every cursor by *text*,
+-- independently:
 -- a cursor takes the left replacement only where the bytes behind it are
 -- the primary's, the right one only where the bytes ahead of it are, and a
 -- cursor matching neither just gets the insert. May park on the CP-9
@@ -550,8 +556,8 @@ iota.completion.__set_auto(auto_enabled_anywhere())
 function iota.completion.accept(view)
   local info = iota.completion.__accept_info(view)
   if info == nil then return false end
-  -- Site two (CP-10): the commandline ctx's `replace` owns the line
-  -- surgery — no buffer offsets are involved at all.
+  -- Site two (CP-10): the commandline ctx's `replace` edits the line, and no
+  -- buffer offsets are involved.
   if info.site == "commandline" then
     local meta = metas[view:id()]
     iota.completion.__close(view)
@@ -565,12 +571,12 @@ function iota.completion.accept(view)
   local after = info.after or ""
   local rlen, alen = #replaced, #after
   view:begin_undo_group()
-  -- The CP-9 eager leg, inside the hold and *ahead* of the main edit: the
-  -- server's extra edits are expressed against the text it was asked
-  -- about, so they are applied in those coordinates while they still mean
-  -- something, and the cursor marks the main edit rides remap across them.
-  -- A guard failure refuses them whole and says so once the accept has
-  -- landed; the completion itself is never held hostage to an auto-import.
+  -- The CP-9 eager leg, inside the hold and *ahead* of the main edit. The
+  -- server's extra edits are expressed against the text it was asked about,
+  -- so they are applied while those coordinates are still valid, and the
+  -- cursor marks that the main edit uses remap across them. A guard failure
+  -- refuses them as a whole and reports it once the accept has landed. The
+  -- completion itself still goes through.
   local extras_err
   if info.data_batch and iota.lsp and iota.lsp.__completion_extras then
     local _, err = iota.lsp.__completion_extras(
@@ -587,9 +593,9 @@ function iota.completion.accept(view)
     local from = (rlen > 0 and buffer:matches_before(head, replaced)) and head - rlen or head
     local to = (alen > 0 and buffer:matches_after(head, after)) and head + alen or head
     if to > from then
-      -- One delete per cursor rather than two adjacent ones: a batch that
-      -- ties two ranges at the caret is exactly the shape `Buffer::apply`
-      -- resolves conservatively.
+      -- One delete per cursor rather than two adjacent ones, because
+      -- `Buffer::apply` resolves a batch with two ranges meeting at the caret
+      -- conservatively.
       edits[#edits + 1] = { op = "delete", start = from, ["end"] = to }
     end
     carets[i] = head
@@ -599,8 +605,8 @@ function iota.completion.accept(view)
   view:end_undo_group()
   if info.caret_offset and info.caret_offset < #info.text then
     -- A stripped snippet's `$0` (CP-8): pull every caret back inside the
-    -- inserted text. A plain motion after the undo group closes, so undo
-    -- still restores the whole accept as one node.
+    -- inserted text. This is a plain motion after the undo group has closed,
+    -- so undo still restores the whole accept as one node.
     local back = #info.text - info.caret_offset
     local sels, primary = {}, 1
     for i, cursor in ipairs(view:cursors()) do
@@ -612,26 +618,27 @@ function iota.completion.accept(view)
   iota.completion.__close(view)
   -- What the accept did, for recorders (docs/keybinding_packages.org K-6):
   -- the text deleted behind each caret and the text inserted, so an open
-  -- `.`-repeat session can rewrite itself. After the undo group closed and
-  -- before the resolve tail below, whose auto-import lands as a later,
-  -- separate node no record should contain. Guarded like settings' own
-  -- firing: a minimal fixture without the hook bus just has no subscribers.
+  -- `.`-repeat session can rewrite itself. This fires after the undo group
+  -- has closed and before the resolve tail below, whose auto-import lands as
+  -- a later, separate node no record should contain. The call is guarded as
+  -- settings' own hook firing is: a minimal fixture without the hook bus just
+  -- has no subscribers.
   if iota.hook and iota.hook.run then
     iota.hook.run("completion-accepted", { view = view, replaced = replaced, text = info.text })
   end
   if extras_err then
-    -- A set the response handler already refused is not a transport
-    -- failure — the server answered, its extra edits were unusable — so it
-    -- reports as the completion layer's own.
+    -- A set of edits that the response handler already refused is not a
+    -- transport failure: the server answered, and its extra edits were
+    -- unusable. It is reported as the completion layer's own error.
     local from = extras_err.code == "rejected" and "completion" or "lsp"
     iota.message(from .. ": " .. extras_err.message)
   end
   -- The CP-9 resolve tail: a resolve-worthy item parks on
   -- `completionItem/resolve` and applies what comes back through the L-9
-  -- single-buffer guard, pinned at the flush that send forced — so those
-  -- edits are in post-insert coordinates and land as their own undo node.
-  -- A buffer that moved during the round trip drops them with a message,
-  -- never a partial surprise. The main insert is committed either way.
+  -- single-buffer guard, which is pinned at the flush that sending the request
+  -- forced. Those edits are therefore in post-insert coordinates and land as
+  -- their own undo node. If the buffer moved during the round trip they are
+  -- all dropped with a message. The main insert is committed either way.
   if info.data_batch and iota.lsp and iota.lsp.__completion_finish then
     local step, err = iota.lsp.__completion_finish(buffer, info.data_batch, info.data_item)
     if step and step.resolve then
@@ -697,9 +704,10 @@ end
 
 -- The completion-category layer (CP-6): activated lazily by the first
 -- trigger, gated per keystroke by `when` predicates. The user's state never
--- changes — printables fall through to the state fallback and self-insert;
--- the engine sweep re-filters. `<cr>` accepts only with an explicit
--- selection, else it falls through to newline and the session dies by CP-3.
+-- changes: printables fall through to the state fallback and self-insert,
+-- and the engine sweep re-filters. `<cr>` accepts only with an explicit
+-- selection. Otherwise it falls through to newline and the session ends
+-- under CP-3.
 -- A session's first `C-g` dismisses; without one the key falls through to
 -- the base `cancel`.
 iota.mode.define("completion", {
@@ -726,10 +734,10 @@ iota.mode.define("completion", {
 -- engine's word limit, so neither the work nor the crossing scales with
 -- what the buffer happens to contain.
 --
--- Tiered by S-2's rule. A buffer inside `__word_sync_max` scans in this
--- segment and its words are in the panel the trigger opens; a larger one
--- parks on a background scan over an O(1) snapshot and installs when it
--- lands, which is the ordinary parked-source path — the panel opens with
+-- Tiered by S-2's rule. A buffer within `__word_sync_max` is scanned in this
+-- segment, and its words are in the panel the trigger opens. A larger one
+-- parks on a background scan over an O(1) snapshot and installs when that
+-- finishes. This is the ordinary parked-source path: the panel opens with
 -- whatever else was ready and never waits.
 iota.completion.register({
   name = "buffer-word",
@@ -746,7 +754,7 @@ iota.completion.register({
     coroutine.yield({ __effect = "word_scan", token = token })
     local words, clipped = iota.completion.__take_words(token)
     if words == nil then
-      -- Swept or cancelled: the §9 supersession, not news.
+      -- Swept or canceled: the §9 supersession, which is not reported.
       return nil, { code = "cancelled", message = "word scan cancelled" }
     end
     words.clipped = clipped or nil
@@ -757,19 +765,19 @@ iota.completion.register({
 -- ── The path source ──────────────────────────────────────────────────
 
 -- Completes the path token before point via the `list_dir` io effect
--- (docs/completion.org §6): both sites, triggered by `/` under auto or by
--- any explicit trigger when the token is path-shaped. Directory labels get
--- a trailing separator so accepting one tees up the next segment. Relative
--- paths resolve like `:e` does (the server's working directory); `~/`
--- expands. Dot-files hide behind `completion.path_hidden` unless the
--- basename being typed already starts with a dot.
+-- (docs/completion.org §6). It serves both sites, triggered by `/` under auto
+-- or by any explicit trigger when the token is path-shaped. Directory labels
+-- get a trailing separator so that accepting one leads into the next segment.
+-- Relative paths resolve like `:e` does (the server's working directory), and
+-- `~/` expands. Dot-files are hidden unless `completion.path_hidden` is set
+-- or the basename being typed already starts with a dot.
 --
 -- The separator class, the token/dirname patterns, and the trigger set are
 -- derived once at load from `package.config` (whose first character is the
--- host's directory separator), because a Windows path token carries
--- backslash separators and a drive-letter colon that a Unix token never
--- does — and on Unix a backslash is an ordinary file-name character, so
--- the Unix patterns must stay exactly as they were.
+-- host's directory separator), because a Windows path token has backslash
+-- separators and a drive-letter colon, which a Unix token never has. On Unix
+-- a backslash is an ordinary file-name character, so the Unix patterns must
+-- not treat it as a separator.
 local path_is_windows = package.config:sub(1, 1) == "\\"
 local path_sep_class = path_is_windows and "[/\\]" or "/"
 local path_token_pattern = path_is_windows and "[%w%._%-~/\\:]+$" or "[%w%._%-~/]+$"
@@ -777,7 +785,7 @@ local path_dirname_pattern = "^(.*" .. path_sep_class .. ")"
 local path_trigger_chars = path_is_windows and { "/", "\\" } or { "/" }
 
 -- The listing itself, shared with the argument source below (a `path`
--- parameter completes through the same parker, MX-7).
+-- parameter completes through this same parking function, MX-7).
 local function path_complete(ctx)
     local token = (ctx.text or ""):match(path_token_pattern)
     if token == nil then return nil end
@@ -796,9 +804,9 @@ local function path_complete(ctx)
     local scope = ctx.buffer and { buffer = ctx.buffer } or nil
     local show_hidden = iota.settings.get("completion.path_hidden", scope)
       or basename:sub(1, 1) == "."
-    -- The engine prefix is the word-char tail of the basename; any earlier
-    -- basename bytes (a leading dot) ride `replace_before` so accept
-    -- replaces the whole basename (the CP-9 extension, source-side).
+    -- The engine prefix is the word-char tail of the basename. Any earlier
+    -- basename bytes (a leading dot) go in `replace_before` so accept
+    -- replaces the whole basename (the source's side of the CP-9 extension).
     local extend = math.max(0, #basename - #(ctx.prefix or ""))
     -- Mirror back whichever separator the user actually typed, so a
     -- mixed-separator Windows token keeps its own style on accept.
@@ -823,7 +831,7 @@ iota.completion.register({
   priority = 3,
   trigger_chars = path_trigger_chars,
   complete = function(ctx)
-    -- Inside a parameter prompt the argument source owns the candidates
+    -- Inside a parameter prompt the argument source supplies the candidates
     -- (docs/commands.org MX-7).
     if ctx.param then return nil end
     return path_complete(ctx)
@@ -832,9 +840,9 @@ iota.completion.register({
 
 -- ── The command source ───────────────────────────────────────────────
 
--- `iota.command` registry names, commandline site only, first token only —
--- the site-two proof (docs/completion.org §6). Each candidate carries the
--- command's description as its detail column, which makes the panel the
+-- `iota.command` registry names, commandline site only, first token only
+-- (the site-two proof, docs/completion.org §6). Each candidate has the
+-- command's description as its detail column, so the panel serves as the
 -- command palette (docs/documentation_and_polish.org DP-8). Synchronous and
 -- tiny; sorted so equal matches keep a stable order.
 iota.completion.register({
@@ -877,10 +885,10 @@ iota.completion.register({
 -- ── The argument source ──────────────────────────────────────────────────
 
 -- A parameter prompt's candidates (docs/commands.org MX-7): the
--- parameter's own `complete` when it has one, else its type's — open
+-- parameter's own `complete` when it has one, else its type's: open
 -- buffer names, registry names, setting names, the declared choices, or
 -- the path listing above. A path with no separator yet lists the working
--- directory, so `<tab>` on an empty `File: ` prompt is not a dead key.
+-- directory, so `<tab>` on an empty `File: ` prompt still does something.
 -- `string` and `number` have nothing to offer.
 iota.completion.register({
   name = "argument",

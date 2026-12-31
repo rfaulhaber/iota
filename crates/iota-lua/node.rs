@@ -1,12 +1,12 @@
 //! Retained syntax-node handles (docs/treesitter.org §7, TS-4).
 //!
-//! A handle is a re-derivation recipe — `(buffer, epoch, version, path)` —
+//! A handle is a re-derivation recipe, `(buffer, epoch, version, path)`, and
 //! not a live tree node (N-1). Every method re-checks the recipe against the
 //! buffer's current state and raises `E_STALE` when the text advanced or the
 //! language was detached/re-attached (N-2/N-3): a stale handle is re-fetched
-//! via `buffer:syntax_node`, never patched. This composes with yield
-//! demotion for free — a handle captured before a park goes stale exactly
-//! when a raw offset would.
+//! via `buffer:syntax_node`, never patched. Yield demotion needs no extra
+//! handling: a handle captured before a park goes stale exactly when a raw
+//! offset would.
 
 use iota_core::buffer::BufferId;
 use iota_core::editor::Editor;
@@ -39,7 +39,7 @@ impl SyntaxNode {
     }
 }
 
-/// Check the handle's stamp and run `f` against the (unsynced — a matching
+/// Check the handle's stamp and run `f` against the (unsynced: a matching
 /// version proves it current) syntax state. The state is taken from and
 /// returned to the store around `f` so its borrow never overlaps the
 /// `Editor` borrow used for the version read.
@@ -156,8 +156,9 @@ impl UserData for SyntaxNode {
             })
         });
 
-        // The first child filling grammar field `name` (may be unnamed —
-        // field identity beats namedness, N-4); `nil` when absent.
+        // The first child filling grammar field `name` (it may be unnamed:
+        // field identity takes precedence over namedness, N-4); `nil` when
+        // absent.
         methods.add_method("field", |lua, this, name: String| {
             with_syntax(lua, this, |syn| {
                 Ok(syn.field_path(&this.path, &name).map(|p| this.at(p)))

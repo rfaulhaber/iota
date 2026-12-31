@@ -6,18 +6,18 @@
 //!
 //! Everything here is data-in/data-out so the tree logic unit-tests without
 //! a font system or a window; `lib.rs` assembles the inputs from the client
-//! cache and the shaped layouts (the same buffers paint uses — GU-7's
-//! one-layout invariant extended to the AT) and only inside
-//! `update_if_active`, so a session with no assistive technology never pays
-//! for any of this.
+//! cache and the shaped layouts (the same buffers paint uses, which extends
+//! GU-7's one-layout invariant to the AT) and only inside `update_if_active`,
+//! so a session with no assistive technology does none of this work.
 
 use accesskit::{
     Live, Node, NodeId, Rect, Role, TextDirection, TextPosition, TextSelection, Tree, TreeId,
     TreeUpdate,
 };
 
-/// Runs chunk at 255 characters: `character_lengths` and `word_starts` are
-/// `u8` slices (egui's `MAX_CHARS_PER_TEXT_RUN`, same constraint).
+/// Runs are chunked at 255 characters because `character_lengths` and
+/// `word_starts` are `u8` slices (egui's `MAX_CHARS_PER_TEXT_RUN` has the same
+/// constraint).
 const MAX_RUN_CHARS: usize = 255;
 
 /// Window key for the pre-layout fallback window (`WinRect.id` = `None`).
@@ -62,10 +62,10 @@ pub(crate) struct AccessWin {
     /// rect's edge.
     pub left_px: f32,
     pub focused: bool,
-    /// The primary cursor as (line, char column) — set only for the focused
-    /// window; the caret becomes the container's degenerate selection when
-    /// its line is among `lines`, and is silently dropped while scrolled out
-    /// of the cached viewport.
+    /// The primary cursor as (line, char column), set only for the focused
+    /// window. The caret becomes the container's degenerate selection when its
+    /// line is among `lines`, and is silently dropped while scrolled out of the
+    /// cached viewport.
     pub cursor: Option<(u64, u64)>,
     pub lines: Vec<AccessLine>,
 }
@@ -77,16 +77,16 @@ pub(crate) struct AccessLine {
     pub line: u64,
     /// Top y in physical px (absolute, settled).
     pub y: f32,
-    /// The line text, no trailing newline (the builder appends one — the
+    /// The line text, no trailing newline (the builder appends one, per the
     /// AccessKit hard-break contract).
     pub text: String,
-    /// Per character (Unicode scalar — the wire's char-column unit):
+    /// Per character (Unicode scalar, the wire's char-column unit):
     /// (x, advance) relative to the line origin.
     pub chars: Vec<(f32, f32)>,
 }
 
-/// The live prompt overlay (GU-12): a modal dialog owning tree focus
-/// exactly as it owns the keyboard.
+/// The live prompt overlay (GU-12): a modal dialog that takes tree focus just
+/// as it takes the keyboard.
 pub(crate) struct AccessPrompt {
     pub message: String,
     pub text: String,
@@ -135,7 +135,7 @@ fn chunk_line(text: &str, chars: &[(f32, f32)], hard_break: bool) -> Vec<RunChun
                 x1: x,
             });
         }
-        // New chunks always exist by the push above; index math only.
+        // A chunk always exists here because of the push above.
         let Some(chunk) = chunks.last_mut() else {
             continue;
         };
@@ -218,8 +218,8 @@ fn push_runs(
 }
 
 /// Build the full tree (the proxy-constructed adapter requires every update
-/// to be one). Focus routing mirrors input routing: a live prompt owns it,
-/// else the layout-focused window's container, else the root.
+/// to be a full tree). Focus routing mirrors input routing: a live prompt gets
+/// it, else the layout-focused window's container, else the root.
 pub(crate) fn build_tree(
     wins: &[AccessWin],
     status: &str,
@@ -278,7 +278,7 @@ pub(crate) fn build_tree(
 
     let mut status_node = Node::new(Role::Label);
     // A Label's accessible name resolves from `value`, not `label`
-    // (`label_comes_from_value` upstream — `label` on other roles means
+    // (`label_comes_from_value` upstream; `label` on other roles means
     // "labelled by this string").
     status_node.set_value(status);
     status_node.set_live(Live::Polite);
@@ -419,7 +419,7 @@ mod tests {
     fn caret_at_line_end_sits_on_the_newline() {
         let update = build_tree(&[win(vec![line(0, "abc")], Some((0, 3)))], "", None, 20.0);
         let sel = node_of(&update, doc_id(7)).text_selection().unwrap();
-        // Index 3 is the \n item — on the break, not after it (the
+        // Index 3 is the \n item: on the break, not after it (the
         // AccessKit hard-break contract).
         assert_eq!(sel.focus.node, run_id(7, 0, 0));
         assert_eq!(sel.focus.character_index, 3);
@@ -463,7 +463,7 @@ mod tests {
         let sel = input.text_selection().unwrap();
         assert_eq!(sel.focus.node, prompt_run_id(0));
         // No hard break in a single-line input: end-of-text caret is index
-        // == slice length, sanctioned at end of line.
+        // == slice length, which is allowed at end of line.
         assert_eq!(sel.focus.character_index, 6);
         let dialog = node_of(&update, PROMPT_DIALOG);
         assert_eq!(dialog.label(), Some("Find file:"));

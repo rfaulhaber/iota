@@ -6,14 +6,14 @@
 //! undo/redo replay share it) and drained by the consumer
 //! ([`Buffer::take_syntax_edits`](crate::buffer::Buffer::take_syntax_edits)).
 //! Points are resolved at mutation time: the start point against the
-//! pre-change store, both end points derived from the change's own text —
-//! nothing here can be reconstructed correctly after the fact, which is why
-//! the log lives in the core rather than in the syntax layer.
+//! pre-change store, both end points derived from the change's own text.
+//! Nothing here can be reconstructed correctly after the fact, so the log is
+//! kept in the core rather than in the syntax layer.
 //!
 //! The log is bounded: past [`SYNTAX_EDIT_CAP`] it stops recording and the
 //! next drain reports [`SyntaxDrain::Overflowed`], telling the consumer to
 //! reparse from scratch. A buffer with no syntax consumer attached therefore
-//! pays O(cap) memory, never unbounded growth.
+//! uses O(cap) memory and does not grow without bound.
 
 /// A `(row, byte-column)` position in tree-sitter's coordinates: a row ends at
 /// LF alone, so with a lone CR in the text a row is not a buffer line.
@@ -78,7 +78,7 @@ fn advance(start: EditPoint, text: &str) -> EditPoint {
 
 /// Records kept before the log declares overflow. Generous for interactive
 /// editing (a keystroke batch is one record per cursor); a detached buffer
-/// hits it after ~this many changes and settles at a full-reparse debt.
+/// hits it after ~this many changes and then needs a full reparse.
 const SYNTAX_EDIT_CAP: usize = 512;
 
 /// The accumulated, bounded syntax-edit log.
@@ -90,7 +90,8 @@ pub(crate) struct SyntaxLog {
 
 impl SyntaxLog {
     /// Whether [`record`](Self::record) would keep an edit. Resolving an
-    /// edit's points can scan the text, so nobody does it for a full log.
+    /// edit's points can scan the text, so callers skip it when the log is
+    /// full.
     pub(crate) fn is_recording(&self) -> bool {
         !self.overflowed
     }
@@ -123,7 +124,8 @@ impl SyntaxLog {
 pub enum SyntaxDrain {
     /// The changes since the last drain, in application order (possibly none).
     Edits(Vec<SyntaxEdit>),
-    /// The cap was hit; replaying is off the table — reparse from scratch.
+    /// The cap was hit, so the changes cannot be replayed: reparse from
+    /// scratch.
     Overflowed,
 }
 

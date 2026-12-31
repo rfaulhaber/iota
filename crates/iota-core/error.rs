@@ -69,7 +69,7 @@ pub enum Error {
     ChangedOnDisk {
         path: camino::Utf8PathBuf,
         /// A file exists where none was expected (a new-file open, a save-as),
-        /// as opposed to a known file whose identity moved.
+        /// as opposed to a known file whose identity changed.
         appeared: bool,
         /// The file the write found; `None` when the target vanished again.
         found: Option<FileIdentity>,

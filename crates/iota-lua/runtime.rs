@@ -65,7 +65,7 @@ impl LuaRuntime {
         let iota = lua.create_table()?;
 
         // `iota.create_buffer(text?, opts?)`: `opts.workspace` places the
-        // buffer (WS-3); without it the default workspace, as always.
+        // buffer (WS-3); without it the buffer goes in the default workspace.
         iota.set(
             "create_buffer",
             lua.create_function(|lua, (text, opts): (Option<String>, Option<mlua::Table>)| {
@@ -96,9 +96,10 @@ impl LuaRuntime {
         )?;
 
         // Open a fresh core view on a buffer handle's buffer, returning its own
-        // `ViewHandle` (G3-2). The one new engine surface splits need: window.lua
-        // creates the view a new window shows this way. Independent cursors/scroll
-        // by default (DESIGN §3.2), like any freshly opened view.
+        // `ViewHandle` (G3-2). This is the engine call that splits need:
+        // window.lua creates the view a new window shows this way. Independent
+        // cursors/scroll by default (DESIGN §3.2), like any freshly opened
+        // view.
         iota.set(
             "open_view",
             lua.create_function(|lua, buffer: mlua::UserDataRef<BufferHandle>| {
@@ -113,8 +114,8 @@ impl LuaRuntime {
         )?;
 
         // `iota.buffers()` (W1-5): the open buffers as an array of handles, in
-        // editor order — the enumeration primitive layout restore resolves
-        // paths against, and the one a user buffer-switcher needs.
+        // editor order. Layout restore resolves paths against this list, and a
+        // user buffer-switcher needs it too.
         iota.set(
             "buffers",
             lua.create_function(|lua, ()| {
@@ -129,7 +130,8 @@ impl LuaRuntime {
 
         // Raw setter behind `iota.state.set_default` (runtime/core/keymap.lua,
         // G5-1): that wrapper validates the state is defined before calling
-        // through, so this trusts its argument and just stamps the `Editor`.
+        // through, so this trusts its argument and just sets it on the
+        // `Editor`.
         iota.set(
             "__set_default_state",
             lua.create_function(|lua, name: String| {
@@ -426,8 +428,8 @@ mod tests {
         )
     }
 
-    // The former `iota.load_buffer` / `buf:save()` exec_async tests were retired
-    // with the mlua-async mechanism (AL2-6). Their proofs moved:
+    // File load and save are tested elsewhere, because `iota.load_buffer` /
+    // `buf:save()` and the mlua-async mechanism they ran on are gone (AL2-6):
     //
     // - utf8/BOM/lossy *load* and atomic *save* round-trips are covered directly
     //   by `iota_core::io::tests` (`load_utf8_clean`, `load_utf8_with_bom`,
@@ -439,7 +441,7 @@ mod tests {
     //   (`save_writes_file_through_dispatch`, `stage_save_refuses_lossy_and_pathless`,
     //   `edit_loads_file_through_effect_path`, `edit_missing_file_opens_new_file`,
     //   `edit_of_a_directory_errors_and_leaves_buffer`, …).
-    // - the old `load_missing_file → ENOENT` proof is intentionally *not*
-    //   preserved: the effect path applies the G5-2 new-file rule instead of
-    //   erroring, verified by `edit_missing_file_opens_new_file`.
+    // - there is no `load_missing_file → ENOENT` test: the effect path applies
+    //   the G5-2 new-file rule instead of erroring, verified by
+    //   `edit_missing_file_opens_new_file`.
 }

@@ -1,5 +1,6 @@
-//! The transport seam: either an in-process duplex pair of typed channels or a
-//! framed socket, behind one enum each direction (DESIGN §6.1, docs/protocol.org).
+//! The transport layer: either an in-process duplex pair of typed channels or a
+//! framed socket, behind one enum per direction (DESIGN §6.1,
+//! docs/protocol.org).
 //!
 //! In-process mode is a transport, not a shortcut (Protocol Discipline Rule 3):
 //! the server still owns all state and the client still only sends events and
@@ -120,8 +121,8 @@ impl ClientTransport {
     /// A clone of the inbound `FromServer` receiver, for an event-loop client's
     /// forwarder thread (GU-5): the thread blocks on it and wakes the client's
     /// event loop per message, so server pushes are delivered instead of being
-    /// discovered on the next input. Crossbeam receivers are MPMC — the clone
-    /// *competes* with `recv`/`try_recv` on this transport, so once a forwarder
+    /// discovered on the next input. Crossbeam receivers are MPMC, so the clone
+    /// *competes* with `recv`/`try_recv` on this transport. Once a forwarder
     /// consumes from the clone, all receiving must go through it.
     pub fn receiver_clone(&self) -> Receiver<FromServer> {
         match self {
@@ -149,7 +150,7 @@ impl ServerTransport {
     }
 
     /// Block for a message until `deadline`, returning [`Incoming::Timeout`] if
-    /// none arrives in time. Used by the server loop to honour the keymap
+    /// none arrives in time. Used by the server loop to honor the keymap
     /// ambiguity timeout without a background timer.
     pub fn recv_deadline(&self, deadline: Instant) -> Result<Incoming, Disconnected> {
         match self {

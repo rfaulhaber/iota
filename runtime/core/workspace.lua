@@ -1,12 +1,13 @@
 -- iota standard library (core): workspace policy
 -- (docs/workspaces_sessions.org §3, decisions WS-1..WS-7).
 --
--- The engine keeps the membership index and hands out handles; everything a
--- user would call a decision is here. A workspace is a project root. A file
--- joins the workspace whose root is the longest prefix of its path, else the
--- acting one as a loose file (WS-3); a root is the nearest ancestor carrying
--- a VCS marker, detected at startup and on `workspace-open`, never on a file
--- open (WS-4). Nothing from a project directory is executed (WS-7).
+-- The engine keeps the membership index and hands out handles, and the policy
+-- (everything a user would call a decision) is here. A workspace is a project
+-- root. A file joins the workspace whose root is the longest prefix of its
+-- path, else the acting one as a loose file (WS-3). A root is the nearest
+-- ancestor containing a VCS marker, detected at startup and on
+-- `workspace-open`, never on a file open (WS-4). Nothing from a project
+-- directory is executed (WS-7).
 
 iota.workspace = iota.workspace or {}
 
@@ -22,8 +23,8 @@ local function resolve(path)
   return path
 end
 
--- Whether `path` lies under `root` (or is it), by path components — a
--- prefix of the string alone would put `/home/x/proj2` under `/home/x/proj`.
+-- Whether `path` lies under `root` (or is it), by path components, since a
+-- string prefix alone would put `/home/x/proj2` under `/home/x/proj`.
 local function under(path, root)
   if path == root then return true end
   local sep = package.config:sub(1, 1)
@@ -77,7 +78,7 @@ end
 
 -- Re-root the default workspace at the project root above the directory
 -- the server started in (WS-4). The binary runs this once the config has
--- loaded, so `workspace.markers` set there is honoured.
+-- loaded, so a `workspace.markers` set there takes effect.
 function iota.workspace.__startup()
   local ws = iota.workspace.current()
   local root = ws:root()
@@ -102,7 +103,7 @@ local function describe(ws)
     #ws:buffers(), #ws:buffers() == 1 and "" or "s")
 end
 
--- Resolve `what` — a name or a 1-based index in `workspace-list` order — to
+-- Resolve `what` (a name or a 1-based index in `workspace-list` order) to
 -- a workspace; `nil, message` otherwise.
 function iota.workspace.resolve(what)
   local all = iota.workspace.list()
@@ -158,8 +159,8 @@ local function refuse_modified(ws)
 end
 
 -- Close a workspace: every member buffer is killed (each window showing one
--- falls back the way `kill-buffer` does), then the workspace goes. Refused
--- with a count while any member is modified, unless forced.
+-- falls back the way `kill-buffer` does), then the workspace is closed.
+-- Refused with a count while any member is modified, unless forced.
 local function close_workspace(ctx, what, force)
   local ws, err
   if what then
@@ -175,7 +176,7 @@ local function close_workspace(ctx, what, force)
   if not force and refuse_modified(ws) then return end
   local name = ws:name()
   -- The session is written while its buffers still exist (WS-13), so the
-  -- workspace reopens where it was left; a failed write only reports.
+  -- workspace reopens where it was left; a failed write is only reported.
   if iota.session then
     local saved, serr = iota.session.save({ client = ctx.client, workspace = ws })
     if not saved and serr.code ~= "unavailable" then
@@ -185,12 +186,12 @@ local function close_workspace(ctx, what, force)
     if not force and refuse_modified(ws) then return end
   end
   for _, buf in ipairs(ws:buffers()) do
-    -- A results buffer is modified by construction and never anyone's work.
+    -- A results buffer reads as modified but is never the user's work.
     local ok, why = iota.buffer.kill(ctx, buf, force or iota.buffer.is_transient(buf))
     if not ok then iota.message("workspace-close: " .. why); return end
   end
   -- A kill with nothing else open gives its window a fresh scratch, placed
-  -- beside the buffer it replaces — here, in the workspace that is closing.
+  -- beside the buffer it replaces, that is, in the workspace that is closing.
   -- Such leftovers move to the default workspace rather than block the close.
   for _, buf in ipairs(ws:buffers()) do
     iota.workspace.current():adopt(buf)
@@ -200,7 +201,7 @@ local function close_workspace(ctx, what, force)
   iota.status("closed workspace " .. name)
 end
 
--- The name is optional — the acting workspace closes without one — and
+-- The name is optional (without one the acting workspace closes). It is
 -- declared for the signature, with the open workspaces' names as its
 -- completion.
 local function workspace_names()

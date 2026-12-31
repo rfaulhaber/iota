@@ -108,8 +108,8 @@ impl ScrollAnchors {
 
     /// Step the anchors across `len` bytes just inserted at `pos` of `store`.
     ///
-    /// `replacing` says the change before this one, in the same batch, was a
-    /// deletion at `pos`: the two are one replacement.
+    /// `replacing` says that the change before this one, in the same batch,
+    /// was a deletion at `pos`: the two are one replacement.
     pub fn after_insert(&mut self, store: &dyn TextStore, pos: usize, len: usize, replacing: bool) {
         let end = pos + len;
         for (id, anchor) in &mut self.anchors {
@@ -239,7 +239,8 @@ mod tests {
 
     #[test]
     fn deleting_the_top_line_and_undoing_it_returns_the_window() {
-        // Lines 3 to 7 surround the top line; 5 alone is it.
+        // The first case deletes lines 3 to 7, around the top line. The second
+        // deletes only line 5, the top line itself.
         for (first, after, left) in [(3, 8, "line 8"), (5, 6, "line 6")] {
             let (mut ed, b, typing, watching) = two_windows(5);
             let (from, to) = (at_line(&ed, b, first), at_line(&ed, b, after));
@@ -256,7 +257,8 @@ mod tests {
 
     #[test]
     fn a_line_put_where_the_top_one_was_deleted_goes_above() {
-        // One byte out, one byte in, and not an undo.
+        // Deletes one byte and inserts one byte, which must not count as an
+        // undo of the deletion.
         let (mut ed, b, typing, watching) = two_windows(5);
         let start = at_line(&ed, b, 5);
         ed.edit(typing, &[delete(start, start + 1)]).unwrap();

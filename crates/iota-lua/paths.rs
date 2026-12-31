@@ -1,10 +1,10 @@
-//! `iota.paths` — where the editor keeps its own files
+//! `iota.paths`, where the editor keeps its own files
 //! (`docs/workspaces_sessions.org` WS-14).
 //!
 //! `config` and `state` are directories the binary resolves from the
 //! environment and hands over after construction; a runtime that never gets
 //! them (tests, bare embeddings) reads `nil` for both, and the policies that
-//! write state — sessions, journals — stay off rather than guess a location.
+//! write state (sessions, journals) stay off rather than guess a location.
 //! `key(text)` is FNV-1a 64 as sixteen hex digits: a stable hash for file
 //! names derived from a path, which `std::hash` cannot provide because its
 //! `SipHash` keys are randomized per process.

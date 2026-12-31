@@ -28,11 +28,10 @@ use crate::syntax;
 
 /// Buffers larger than this parse in the background; smaller ones inline.
 /// Measured 2026-07-10: the bundled rust grammar parses at ~4–5 MB/s
-/// (release), so 64 KiB is ~15 ms inline — tolerable for an explicit
-/// `set-language`, which is a command, not a keystroke, but the ceiling of
-/// tolerable: everything larger goes to the background (`docs/async-loop.org`
-/// AL1-6). Conveniently, iota's own two largest sources (~150–180 KB)
-/// exercise the background path when dogfooding.
+/// (release), so 64 KiB is ~15 ms inline. That is only just tolerable, even
+/// for an explicit `set-language` (a command, not a keystroke), so everything
+/// larger goes to the background (`docs/async-loop.org` AL1-6). iota's own two
+/// largest sources (~150–180 KB) exercise the background path when dogfooding.
 pub const SYNC_PARSE_MAX: usize = 64 * 1024;
 
 /// How long a render waits for its incremental parse. Ordinary edits finish
@@ -50,7 +49,7 @@ const FULL_PARSE_BUDGET: Duration = Duration::from_millis(16);
 /// How long a reparse whose text has since been edited may keep running. Long
 /// enough that typing on lands an occasional fresher tree and does not start a
 /// job per key; short enough that a parse made pointless by the next key (the
-/// closing quote) does not hold up the one that matters.
+/// closing quote) does not delay the useful one.
 const STALE_PARSE_GRACE: Duration = Duration::from_millis(250);
 
 /// The doorbell rung after a parse completes. The server enqueues a wake event
@@ -68,9 +67,9 @@ enum Purpose {
 }
 
 /// A completed background parse, carried from the scheduler job back to the
-/// main thread. A parse failure rides in `result` rather than as a scheduler
-/// `JobError`, so the install step can clear the pending marker instead of
-/// losing the failure to the error sink.
+/// main thread. A parse failure is carried in `result` rather than as a
+/// scheduler `JobError`, so the install step can clear the pending marker
+/// instead of losing the failure to the error sink.
 struct ParseDone {
     buffer: BufferId,
     ticket: u64,
@@ -267,7 +266,7 @@ pub(crate) fn spawn(
 }
 
 /// Forget `buffer`'s background parsing: its language was detached or
-/// attached anew, so a running job has nobody to report to.
+/// attached anew, so a running job's report is no longer wanted.
 pub(crate) fn forget(lua: &Lua, buffer: BufferId) {
     if let Some(mut jobs) = lua.app_data_mut::<SyntaxJobs>() {
         jobs.cancel(buffer);
@@ -451,8 +450,8 @@ fn install_reparse(
         crate::highlight::replaced(lua, id);
         installed.push(id);
     } else if syn.is_exact() {
-        // A structural query finished the parse first, with no render to show
-        // for it in the windows drawn from the older structure.
+        // A structural query finished the parse first, and no render followed
+        // to show it in the windows drawn from the older structure.
         installed.push(id);
     } else {
         let mut editor = lua.app_data_mut::<Editor>();
@@ -561,7 +560,8 @@ mod tests {
         let (runtime, id) = setup("fn main() { let x = 1; }\n", TINY);
         runtime.exec(r#"buf:set_language("rust")"#).unwrap();
 
-        // Returns fast: pending, queries detached, but language() reports intent.
+        // Returns quickly: pending, queries detached, but language() reports
+        // the requested one.
         assert!(syntax::pending_generation(runtime.lua(), id).is_some());
         let node_detached: bool = runtime.eval(r#"buf:syntax_node_at(0, 0) == nil"#).unwrap();
         assert!(node_detached, "syntax_node_at detached while pending");
@@ -708,8 +708,8 @@ mod tests {
 
     // ── Reparses a render gave up on ─────────────────────────────────────
 
-    /// As many bytes of valid lua as make an unclosed quote at the top cost
-    /// seconds to parse, whatever the build.
+    /// Enough valid lua that an unclosed quote at the top costs seconds to
+    /// parse in any build.
     fn long_table() -> String {
         let row = "  { name = \"widget\", size = 12, tags = { \"a\", 'b' } },\n";
         format!("return {{\n{}}}\n", row.repeat(6000))
@@ -853,7 +853,7 @@ mod tests {
         refresh(&runtime, id);
         assert!(slow(&runtime, id));
 
-        // Any budget would do now, but the buffer has yet to prove itself.
+        // The budget is now ample, but the buffer is still marked slow.
         let ample = Duration::from_secs(60);
         set_budgets(runtime.lua(), ample, ample);
         runtime.exec(r#"buf:insert(11, "0")"#).unwrap();
@@ -889,8 +889,8 @@ mod tests {
         assert!(install_ready(runtime.lua()).is_empty());
     }
 
-    /// The query may come from another window's command, so nothing draws this
-    /// buffer afterwards but the job's landing.
+    /// The query may come from another window's command, so nothing redraws
+    /// this buffer afterward except when the job completes.
     #[tokio::test]
     async fn a_parse_a_query_finished_first_still_reaches_the_windows() {
         let (runtime, id) = deferring("local x = 1\n");
@@ -906,8 +906,8 @@ mod tests {
         assert_ne!(crate::highlight::epoch(runtime.lua(), id), epoch);
     }
 
-    /// With the tree lost the windows are drawn unstyled, and have to hear of
-    /// the styles that a query brings.
+    /// With the tree lost the windows are drawn unstyled, and must be told of
+    /// the styles that a query brings back.
     #[tokio::test]
     async fn a_query_after_an_edit_log_overflow_restyles_the_windows() {
         let (runtime, id) = deferring(&"local x = 1\n".repeat(600));
@@ -979,7 +979,8 @@ mod tests {
                     editor.close_buffer(id);
                 }
             }
-            // Closed from Lua, it stops with no wake to notice.
+            // Closed from Lua, the job stops without needing a wake to notice
+            // the close.
             if stop != "close from Lua" {
                 assert!(install_ready(runtime.lua()).is_empty());
             }
@@ -1004,7 +1005,7 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(2));
     }
 
-    /// Without the background machinery nobody would ever finish a deferred
+    /// Without the background machinery nothing would ever finish a deferred
     /// parse, so there is no deferring.
     #[test]
     fn an_embedding_without_jobs_parses_to_completion() {
@@ -1029,8 +1030,8 @@ mod tests {
         assert!(syn.layers().iter().any(|layer| layer.language() == "lua"));
     }
 
-    /// The state leaves the store while a query runs, so an error that skips
-    /// the way back would detach the language.
+    /// The state leaves the store while a query runs, so an error path that
+    /// does not put it back would detach the language.
     #[test]
     fn a_malformed_capture_range_leaves_the_language_attached() {
         let (runtime, id) = {

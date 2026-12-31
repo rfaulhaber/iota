@@ -4,15 +4,15 @@
 -- the `insert` state: keystrokes accumulate a Lua string echoed to the status
 -- line, submitted as a command against the `iota.command` registry. The prompt
 -- prefix, the `:` binding, and the ex-command vocabulary are all package policy
--- (runtime/vim) — emacs would bind `M-x` to the same `iota.commandline.enter`
+-- (runtime/vim). Emacs would bind `M-x` to the same `iota.commandline.enter`
 -- with its own parse. Line editing is append/backspace only (v1): no in-line
--- cursor. History rides the shared `iota.history` ring (docs/search.org §10)
--- on <up>/<down>.
+-- cursor. <up>/<down> recall history from the shared `iota.history` ring
+-- (docs/search.org §10).
 --
 -- Completion site two (docs/completion.org CP-10, CS-4): <tab> completes the
--- in-progress line through the same framework as buffers — the command
+-- in-progress line through the same framework as buffers: the command
 -- source serves the first token, the path source the rest. The engine
--- session anchors to the echo area; every line change here pushes the new
+-- session anchors to the echo area. Every line change here pushes the new
 -- trailing token in (`__update_query`), since commandline keystrokes
 -- already run Lua.
 
@@ -22,9 +22,9 @@ iota.commandline = iota.commandline or {}
 -- prefix, and the state to return to on submit/cancel.
 local sessions = {}
 
--- A destroyed view takes its entry with it. Submit and cancel are the
--- ordinary exits, but a client that disconnects mid-entry — or a window
--- that closes under one — leaves neither, and the id is never reused.
+-- Drop a destroyed view's entry. Submit and cancel are the ordinary exits,
+-- but a client that disconnects mid-entry, or a window that closes under one,
+-- goes through neither, and the id is never reused.
 iota.hook.add("view-closed", function(ev)
   if ev and ev.view then sessions[ev.view:id()] = nil end
 end, { id = "commandline.view-closed" })
@@ -57,8 +57,8 @@ local function prefix_for(session)
 end
 
 -- The history ring a session walks: the `command` ring on the invocation
--- line; per parameter type, or the parameter's own `history`, in a read
--- (MX-8) — so every file prompt shares one ring, as Emacs's does.
+-- line. In a read, the ring is per parameter type, or the parameter's own
+-- `history` (MX-8), so every file prompt shares one ring, as Emacs's does.
 local function ring_for(session)
   local param = current_param(session)
   if param then return iota.history.ring(param.history or param.type or "string") end
@@ -66,8 +66,8 @@ local function ring_for(session)
 end
 
 -- Push a line change into the open completion session, or dismiss it when
--- the trailing token vanished (a space or `/` typed, the token deleted) —
--- the commandline half of the CP-3 liveness rules.
+-- the trailing token vanished (a space or `/` typed, the token deleted).
+-- This is the commandline half of the CP-3 liveness rules.
 local function sync_completion(view)
   if not (iota.completion and iota.completion.active and iota.completion.active(view)) then
     return
@@ -122,7 +122,7 @@ end
 
 -- Submit the line through the session's parse. Clear the echo and return to
 -- the resting state *before* dispatching, so the command runs in its resting
--- context and owns the status line thereafter. An empty line just cancels.
+-- context and has the status line to itself. An empty line just cancels.
 local function submit_invocation(ctx, session)
   local line = session and session.line or ""
   local parse = session and session.parse or default_parse
@@ -136,13 +136,14 @@ end
 -- ── The parameter reader (docs/commands.org §5) ──────────────────────
 --
 -- A command whose declared parameters were not all given arrives here from
--- its front door (`iota.command.__read` below) with the pending ones. The
--- same state, grown a prompt queue: the first missing parameter's prompt
--- shows; a non-final submit swaps the prompt without leaving the state; the
--- final submit leaves and calls the body inside this keystroke's coroutine,
--- so there is no gap for a key to land in the resting state and a macro
--- replays its answers exactly (MX-3). <esc>, C-g and <bs> on an empty line
--- cancel the whole invocation silently (MX-9), through the ordinary paths.
+-- its front door (`iota.command.__read` below) with the pending ones. It is
+-- the same state with a queue of prompts. The first missing parameter's prompt
+-- shows, and a non-final submit swaps the prompt without leaving the state.
+-- The final submit leaves and calls the body inside this keystroke's
+-- coroutine, so there is no gap for a key to land in the resting state and a
+-- macro replays its answers exactly (MX-3). <esc>, C-g and <bs> on an empty
+-- line cancel the whole invocation silently (MX-9), through the ordinary
+-- paths.
 
 local function cancel_read(ctx, message)
   dismiss_completion(ctx.view)
@@ -186,8 +187,8 @@ end
 
 -- A read's submit: the line, or the default on an empty line, coerced. A
 -- failure re-prompts with the message, the line cleared (MX-5). Success
--- records the value and either shows the next prompt — no `set_state`, no
--- hook, no gap — or finishes through the registry's continuation (MX-10).
+-- records the value and either shows the next prompt (no `set_state`, no
+-- hook, no gap) or finishes through the registry's continuation (MX-10).
 local function submit_read(ctx, session)
   local read = session.read
   local entry = read.pending[read.at]
@@ -217,7 +218,7 @@ end
 -- Submit the line: a read answers its current prompt; the invocation line
 -- parses through the session's parse. Either way the echo is cleared and
 -- the resting state restored *before* the body runs, so the command runs
--- in its resting context and owns the status line thereafter. An empty
+-- in its resting context and has the status line to itself. An empty
 -- invocation line just cancels.
 local function submit(ctx)
   dismiss_completion(ctx.view)
@@ -280,10 +281,10 @@ local function history_next(ctx)
   echo(session)
 end
 
--- Open (or cycle) the completion session for the in-progress line — the
--- <tab> body and the routed target of `iota.completion.trigger` in the
--- command-line state (CP-10). The ctx hands the framework the line, its
--- trailing token, and the accept-time line surgery.
+-- Open (or cycle) the completion session for the in-progress line. This is
+-- the <tab> body and the routed target of `iota.completion.trigger` in the
+-- command-line state (CP-10). The ctx gives the framework the line, its
+-- trailing token, and the function that edits the line on accept.
 function iota.commandline.complete(view, opts)
   if iota.completion == nil or iota.completion.__trigger_site == nil then return false end
   if iota.completion.active(view) then
@@ -293,7 +294,7 @@ function iota.commandline.complete(view, opts)
   local session = sessions[view:id()]
   if not session then return false end
   -- In a read, `param` marks the prompt for the sources (MX-7): the three
-  -- invocation-line sources stand down and the argument source serves the
+  -- invocation-line sources offer nothing and the argument source serves the
   -- parameter's candidates.
   local param = current_param(session)
   local ctx = {
@@ -319,8 +320,8 @@ function iota.commandline.complete(view, opts)
   return iota.completion.__trigger_site(view, ctx, opts)
 end
 
--- The in-progress line, or nil when `view` is not in command-line entry —
--- for completion routing and package-level previews.
+-- The in-progress line, or nil when `view` is not in command-line entry, for
+-- completion routing and package-level previews.
 function iota.commandline.line(view)
   local session = sessions[view:id()]
   return session and session.line or nil
@@ -328,7 +329,7 @@ end
 
 -- Accept the selected completion row, else fall back to the key's plain
 -- meaning. The state's own keymap outranks the completion layer's, so the
--- CP-6 accept-only-when-selected convention is re-made here: <cr> submits
+-- CP-6 accept-only-when-selected convention is repeated here: <cr> submits
 -- the line unless a row was explicitly chosen.
 local function submit_or_accept(ctx)
   if iota.completion and iota.completion.selected and iota.completion.selected(ctx.view) then
@@ -338,8 +339,8 @@ local function submit_or_accept(ctx)
   submit(ctx)
 end
 
--- <esc>/C-g close the popup first, the command line second (the CP-3
--- first-C-g-dismisses layering, state-side).
+-- <esc>/C-g close the popup first and the command line second. This is the
+-- state's side of the CP-3 rule that the first C-g dismisses.
 local function cancel_or_dismiss(ctx)
   if iota.completion and iota.completion.active and iota.completion.active(ctx.view) then
     iota.completion.dismiss(ctx.view)
@@ -349,11 +350,11 @@ local function cancel_or_dismiss(ctx)
 end
 
 -- No count/register rules: every key is literal line text. `cursor = "bar"`
--- signals text entry. Enter tokenizes as `<cr>` (§3). `exclusive`, because
--- the modes' and base's keys edit and move in the document: a <del> meant
--- for the prompt must not reach it. C-n/C-p cycle the completion, or open
--- it, which routes back to `iota.commandline.complete` via the state check
--- in `completion.trigger`.
+-- signals text entry. Enter tokenizes as `<cr>` (§3). The state is
+-- `exclusive` because the modes' and base's keys edit and move in the
+-- document, and a <del> meant for the prompt must not reach the document.
+-- C-n/C-p cycle the completion, or open it, which routes back to
+-- `iota.commandline.complete` via the state check in `completion.trigger`.
 iota.state.define("command-line", {
   cursor = "bar",
   exclusive = true,
@@ -379,7 +380,7 @@ iota.state.define("command-line", {
     ["<esc>"]   = { run = function(ctx) cancel_or_dismiss(ctx) end,
       desc = "Dismiss the completion, or cancel the command line" },
     -- The C-g convention (§9, CG1-8): in a text-entry state it means the
-    -- state's own local cancel, exactly like <esc> — not the global sweep.
+    -- state's own local cancel, exactly like <esc>, not the global sweep.
     ["C-g"]     = { run = function(ctx) cancel_or_dismiss(ctx) end,
       desc = "Dismiss the completion, or cancel the command line" },
     ["<bs>"]    = { run = function(ctx) backspace(ctx) end,
@@ -395,8 +396,8 @@ iota.state.define("command-line", {
 -- current resting state so submit/cancel can return there, and echoing the
 -- prefix. `opts.parse(line) -> name, args` replaces the neutral
 -- whitespace split for this entry (a package's own command grammar);
--- `opts.line` is text the line opens with, typed as far as the user is
--- concerned (vim's `:'<,'>` from a visual state).
+-- `opts.line` is text the line opens with, as if the user had typed it
+-- (vim's `:'<,'>` from a visual state).
 function iota.commandline.enter(ctx, prefix, opts)
   local id = ctx.view:id()
   sessions[id] = {
@@ -410,10 +411,11 @@ function iota.commandline.enter(ctx, prefix, opts)
   echo(sessions[id])
 end
 
--- The neutral way in, by name (docs/documentation_and_polish.org DP-9): what
--- a package with no command line of its own binds its `M-x` to, and one of
--- the commands `help` looks up to say how the command line is reached. The
--- prompt is emacs's; the parse is the whitespace split above.
+-- The neutral command for entering the command line (DP-9 in
+-- docs/documentation_and_polish.org). A package with no command line of its
+-- own binds its `M-x` to it, and it is one of the commands `help` looks up to
+-- say how the command line is reached. The prompt is emacs's, and the parse is
+-- the whitespace split above.
 iota.command.define("command-line", function(ctx)
   iota.commandline.enter(ctx, "M-x ")
 end, { desc = "Run a command by name" })

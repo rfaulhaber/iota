@@ -2,8 +2,8 @@
 -- WS-8..WS-13, §4).
 --
 -- A workspace's session is one Lua-literal file in the state directory, keyed
--- by its root: the window layout with each window's cursors, the pathed
--- buffers, save-place positions for files closed earlier, and the input
+-- by its root. It holds the window layout with each window's cursors, the
+-- pathed buffers, save-place positions for files closed earlier, and the input
 -- history rings. Saving serializes synchronously, then parks on the write;
 -- restoring gathers asynchronously (the read, one load per file) and applies
 -- synchronously, so a C-g mid-gather leaves nothing half-built (DESIGN §4.2).
@@ -36,12 +36,12 @@ local dirty = false
 -- process rather than report the same failure each time (§8).
 local write_failed = false
 -- session file -> the body last written to it: the serialized session without
--- its `saved` stamp, which changes on every save and so cannot say whether the
--- state did.
+-- its `saved` stamp, which changes on every save and so cannot show whether
+-- the state changed.
 local last_body = {}
 -- session file -> true for one this process could not read. Its first write
--- there renames the file aside instead of replacing it: it may be a newer
--- iota's, or worth repairing by hand.
+-- there renames the file aside instead of replacing it, since it may be a
+-- newer iota's, or worth repairing by hand.
 local refused = {}
 -- `{ path, cursors, at }` records for files no longer open, most recent first.
 local positions = {}
@@ -55,8 +55,8 @@ local function state_dir()
   return iota.paths and iota.paths.state
 end
 
--- Something the session records changed. The journal's tick is what saves it,
--- and an edit is not the only thing that starts that clock, so it is told.
+-- Something the session records changed. The journal's tick is what saves it.
+-- Edits are not the only changes that need that timer, so this arms it.
 local function mark_dirty()
   dirty = true
   local recovery = iota.recovery
@@ -116,8 +116,8 @@ function iota.session.positions.record(view)
   if path then iota.session.positions.record_cursors(path, iota.window.__cursor_rows(view)) end
 end
 
--- The cursor rows last recorded for `path` and when, or nil. The record stays:
--- a later window on the file may want it too.
+-- The cursor rows last recorded for `path` and when, or nil. The record is
+-- kept, since a later window on the file may need it too.
 function iota.session.positions.lookup(path)
   path = resolve(path)
   for _, entry in ipairs(positions) do
@@ -218,8 +218,8 @@ end
 
 -- Serialize `ctx`'s workspace's session, synchronously. Returns `file, text,
 -- body`, with `body` the same text before the `saved` stamp, or `nil, { code,
--- message }`. Whatever the session records is clean from here: a change made
--- while the write parks marks it dirty again.
+-- message }`. From here on, what the session records counts as clean, and a
+-- change made while the write parks marks it dirty again.
 local function prepare(ctx)
   local ws = acting_workspace(ctx)
   local file = iota.session.file(ws)
@@ -260,12 +260,13 @@ function iota.session.save(ctx)
   return write(file, text, body)
 end
 
--- The save a session's end makes (a hook), only until a write has failed.
--- It is the last word, so it is prepared even when only a caret moved, which
--- `dirty` does not see; the write is skipped when the state is what the file
--- last received. Before this process has written the file, an untouched
--- session is skipped instead, so one that was never restored or edited does
--- not replace the saved one. Returns the prepared `file, text, body`, or nil.
+-- The save made at a session's end (from a hook), attempted only until a
+-- write has failed. Nothing saves after it, so it is prepared even when only a
+-- caret moved, which `dirty` does not see. The write is skipped when the state
+-- is what the file last received. Before this process has written the file, an
+-- untouched session is skipped instead, so that one that was never restored or
+-- edited does not replace the saved one. Returns the prepared
+-- `file, text, body`, or nil.
 local function stage_final(ctx)
   if write_failed then return nil end
   local touched = dirty
@@ -280,7 +281,7 @@ local function stage_final(ctx)
 end
 
 -- Write a prepared session [yields], reporting a failure. A caller that will
--- try again anyway (`retried`) does not hear of a write still landing.
+-- try again anyway (`retried`) gets no message about a write still landing.
 local function publish(file, text, body, retried)
   local ok, err = write(file, text, body)
   if ok then return end
@@ -320,9 +321,9 @@ local function decode(text)
 end
 
 -- Buffers a restore has loaded and not yet applied, by id. A C-g mid-gather
--- drops the restore with them still open; nothing shows them and they hold no
--- work, so they must not count as files the user opened, and a later restore
--- picks them up again.
+-- drops the restore with them still open. Nothing shows them and they hold no
+-- work, so they must not count as files the user opened. A later restore picks
+-- them up again.
 local restoring = {}
 
 local function has_pathed_buffer(ws)
@@ -334,17 +335,16 @@ local function has_pathed_buffer(ws)
   return false
 end
 
--- The load of a file that does not exist stages an empty buffer bound to it
--- (a first save would create the file); its status is the only signal, and
--- `opened <path>` the only shape a file that exists gives it, whatever the
--- path contains.
+-- Loading a file that does not exist stages an empty buffer bound to it (a
+-- first save would create the file). The status is the only signal: a file
+-- that exists always gives `opened <path>`, whatever the path contains.
 local function is_new_file(status)
   return status:sub(1, 7) ~= "opened "
 end
 
 -- A copy of a layout read from a file that keeps only what `iota.window.restore`
--- can build: well-formed nodes, and — once `loaded` is given — leaves whose
--- file loaded or that name none. A split left with no child goes too; one
+-- can build: well-formed nodes and, once `loaded` is given, leaves whose file
+-- loaded or that name none. A split left with no child is dropped too; one
 -- left with a single child is collapsed by `restore`. nil when nothing stays.
 local function trim_layout(node, loaded)
   if type(node) ~= "table" then return nil end
@@ -369,7 +369,7 @@ local function trim_layout(node, loaded)
 end
 
 -- Merge a file's `positions` behind the ones this process already holds,
--- which are the newer word.
+-- which are newer.
 local function merge_positions(list)
   if type(list) ~= "table" then return end
   local known = {}
@@ -399,16 +399,17 @@ local function refill_ring(name, saved)
 end
 
 -- Restore the workspace's saved session, then open `file` if one is given
--- [yields]: the body of `session-restore`. Restores nothing — and just opens
--- `file` — without a state directory or a saved session, when the setting is
--- "never" (or "prompt" and declined), or when the workspace already has a
+-- [yields]: the body of `session-restore`. It restores nothing, and just opens
+-- `file`, when there is no state directory or saved session, when the setting
+-- is "never" (or "prompt" and declined), or when the workspace already has a
 -- file open, which is how a second client of a running server arrives. A
 -- session this iota cannot read is reported and left in place, and the next
 -- save renames it rather than write over it. Everything that yields (the
 -- read, the prompt, one load per file) comes before anything is applied, so a
--- C-g leaves the layout and the file untouched; what the gather saw is checked
--- again just before the apply, since other commands ran while it was parked. Whatever was restored, a crash's unsaved changes are
--- then offered back before `file` opens.
+-- C-g leaves the layout and the file untouched. What the gather saw is checked
+-- again just before the apply, since other commands ran while it was parked.
+-- Whatever was restored, a crash's unsaved changes are then offered back
+-- before `file` opens.
 function iota.session.restore(ctx, file)
   local ws = acting_workspace(ctx)
 
@@ -457,13 +458,13 @@ function iota.session.restore(ctx, file)
   if mode == "prompt" then
     local answer = iota.prompt("Restore session? (y/n) ")
     if not (answer and answer:match("^%s*[yY]")) then return open_file() end
-    -- The answer can take as long as a person does, and a client may have
-    -- opened files meanwhile.
+    -- The answer can take any amount of time, and a client may have opened
+    -- files meanwhile.
     if has_pathed_buffer(ws) then return open_file() end
   end
 
   -- Gather: every file the session names, buffers first, then any the layout
-  -- shows that the list does not carry.
+  -- shows that the list does not include.
   local layout = trim_layout(data.layout)
   local wanted, seen = {}, {}
   local function want(path)
@@ -479,7 +480,7 @@ function iota.session.restore(ctx, file)
   end
   if layout then each_leaf(layout, function(leaf) want(leaf.path) end) end
 
-  -- A buffer that is already open is reused: an earlier restore, cancelled
+  -- A buffer that is already open is reused: an earlier restore, canceled
   -- part-way, left it, or another client's restore is loading it.
   local loaded, opened, created, missing = {}, {}, {}, 0
   for _, path in ipairs(wanted) do
@@ -517,8 +518,8 @@ function iota.session.restore(ctx, file)
   -- nothing shows the buffers it loaded.
   if iota.window.is_departed(ctx.client) then return discard() end
 
-  -- Positions and history outlive the buffers they came from: a session
-  -- with nothing left to open still carries them, or the next save drops
+  -- Positions and history outlive the buffers they came from. A session with
+  -- nothing left to open must still take them over, or the next save drops
   -- them for good.
   local function adopt_memory()
     merge_positions(data.positions)
@@ -574,8 +575,8 @@ iota.hook.add("buffer-open", function()
   mark_dirty()
 end, { id = "session.buffer-open" })
 
--- The snapshot is what the server read off a view just before closing it,
--- for the closes Lua never sees a window leave (a client detaching).
+-- The snapshot is what the server read from a view just before closing it. It
+-- covers closes where Lua never sees a window go (a client detaching).
 iota.hook.add("view-closed", function(ev)
   local snapshot = ev and ev.snapshot
   if snapshot and snapshot.path then

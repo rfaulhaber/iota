@@ -10,8 +10,8 @@
 //! buffer set. Membership is exclusive and the [`Editor`](crate::editor::Editor)
 //! keeps the buffer-to-workspace index beside it: `add_buffer` / `remove_buffer`
 //! are the raw set operations, and `Editor::create_buffer_in` /
-//! `Editor::move_buffer` / `Editor::close_buffer` are the paths that keep
-//! index and sets agreeing.
+//! `Editor::move_buffer` / `Editor::close_buffer` are the paths that keep the
+//! index and the sets consistent.
 
 use std::collections::HashSet;
 

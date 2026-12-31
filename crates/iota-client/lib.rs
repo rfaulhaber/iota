@@ -1,10 +1,10 @@
 //! `iota-client`: the shared client-side transport wrapper and state cache.
 //!
 //! A [`Client`] owns one connection's [`ClientTransport`], performs the `Hello`
-//! handshake, and maintains a read model of what the server has rendered — a
+//! handshake, and maintains a read model of what the server has rendered: a
 //! per-view [`ViewState`] updated from `ViewSnapshot`/`ViewDelta` notifications.
 //! Concrete clients (the debug client, the TUI) drive input and render the
-//! cache; they never interpret editor semantics, which live on the server.
+//! cache. Only the server interprets editor semantics.
 //!
 //! Per Protocol Discipline (Rule 2), this crate depends only on `iota-protocol`.
 
@@ -47,11 +47,11 @@ impl From<Disconnected> for ClientError {
     }
 }
 
-/// `text` as a terminal may be handed it: every control character it would act
-/// on is spelled out — C0 and DEL in caret notation (`^[`, `^?`), C1 as
-/// `<9b>` — so a file's contents, its name or a server's message cannot drive
-/// the terminal. Tabs and line endings (`\n`, `\r\n`) pass through; laying
-/// them out is the caller's job.
+/// `text` made safe to hand to a terminal: every control character the
+/// terminal would act on is spelled out — C0 and DEL in caret notation (`^[`,
+/// `^?`), C1 as `<9b>` — so a file's contents, its name or a server's message
+/// cannot drive the terminal. Tabs and line endings (`\n`, `\r\n`) pass
+/// through; laying them out is the caller's job.
 pub fn printable(text: &str) -> Cow<'_, str> {
     let acts = |c: char| c.is_control() && c != '\t' && c != '\n';
     if !text.chars().any(acts) {
@@ -86,7 +86,7 @@ pub struct ViewState {
     pub lines: BTreeMap<u64, Vec<StyledSpan>>,
     /// The view's cursor set as of the last render.
     pub cursors: Vec<CursorMarker>,
-    /// The buffer's full path, `None` for scratch — a read model over
+    /// The buffer's full path, `None` for scratch. It is a read model over
     /// `ViewInfo` (G5-3), which the server sends ahead of the render message
     /// whenever it changes. How to display it is client policy.
     pub path: Option<String>,
@@ -145,9 +145,9 @@ pub struct Client {
     negotiated: ProtocolVersion,
     views: BTreeMap<ViewId, ViewState>,
     view_order: Vec<ViewId>,
-    /// The view the server most recently rendered — the one a single-window
-    /// client shows. Tracks focus changes (e.g. a mirror attach, F-3) that
-    /// announce a different view than the initial one.
+    /// The view the server most recently rendered, which is the one a
+    /// single-window client shows. Tracks focus changes (e.g. a mirror
+    /// attach, F-3) that announce a different view than the initial one.
     focused: Option<ViewId>,
     /// The server-pushed style palette; spans reference entries by id.
     styles: HashMap<StyleId, Style>,
@@ -381,28 +381,27 @@ impl Client {
 
     // ── Server-request handlers (P4-23) ─────────────────────────────────
     //
-    // `Client` auto-declines every server-initiated request (`None`/`Ack`) by
-    // default so it stays behavior-identical until a concrete client opts in.
-    // Registering a handler here is what "opting in" means.
+    // `Client` declines every server-initiated request by default
+    // (`None`/`Ack`), so its behavior changes only when a concrete client opts
+    // in by registering a handler here.
 
     /// Answer `ServerRequest::Prompt`: called with the question and an
-    /// optional default, returning the user's answer (`None` = cancelled).
-    /// Unregistered, every prompt is declined — unchanged from pre-F-5
-    /// behavior.
+    /// optional default, returning the user's answer (`None` = canceled).
+    /// Unregistered, every prompt is declined.
     pub fn on_prompt(&mut self, f: impl FnMut(&str, Option<&str>) -> Option<String> + 'static) {
         self.on_prompt = Some(Box::new(f));
     }
 
     /// Answer `ServerRequest::ClipboardRead`: called with the register name,
     /// returning the clipboard text if available. Unregistered, every read
-    /// reports unavailable (`None`) — unchanged from pre-F-5 behavior.
+    /// reports unavailable (`None`).
     pub fn on_clipboard_read(&mut self, f: impl FnMut(Option<&str>) -> Option<String> + 'static) {
         self.on_clipboard_read = Some(Box::new(f));
     }
 
     /// Handle `ServerRequest::ClipboardWrite`: called with the register name
-    /// and the text to store. Always `Ack`s the server regardless of whether
-    /// a handler is registered — a write has no answer to withhold.
+    /// and the text to store. Always `Ack`s the server, with or without a
+    /// registered handler, because a write has no answer to return.
     pub fn on_clipboard_write(&mut self, f: impl FnMut(Option<&str>, &str) + 'static) {
         self.on_clipboard_write = Some(Box::new(f));
     }
@@ -465,10 +464,11 @@ impl Client {
         self.transport.receiver_clone()
     }
 
-    /// Apply one server message to the cached read model — the event-loop
-    /// counterpart of [`drain`](Self::drain), for messages delivered by a
-    /// forwarder thread (GU-5). Server-initiated requests are answered through
-    /// the registered handlers exactly as the blocking paths answer them.
+    /// Apply one server message to the cached read model. This is the
+    /// event-loop counterpart of [`drain`](Self::drain), for messages delivered
+    /// by a forwarder thread (GU-5). Server-initiated requests are answered
+    /// through the registered handlers exactly as the blocking paths answer
+    /// them.
     pub fn apply_message(&mut self, message: FromServer) -> Result<(), ClientError> {
         self.process(message)
     }
@@ -476,12 +476,12 @@ impl Client {
     /// Send the response to a server request the embedding client kept for
     /// itself instead of passing to [`apply_message`](Self::apply_message)
     /// (GU-12). The synchronous handler hooks fit a client that can block
-    /// inside the callback (the TUI's modal prompt nests its own event loop);
-    /// a callback-driven event loop cannot — the input that would answer the
-    /// request arrives through the very loop the handler would block — so
-    /// such a client intercepts `FromServer::Request`, presents its UI, and
-    /// answers here when the user does. The correlation `id` is the
-    /// intercepted request's; the server waits indefinitely either way.
+    /// inside the callback (the TUI's modal prompt nests its own event loop).
+    /// A callback-driven event loop cannot block there, because the input
+    /// that would answer the request arrives through the loop the handler
+    /// would block. Such a client intercepts `FromServer::Request`, presents
+    /// its UI, and answers here when the user does. The correlation `id` is
+    /// the intercepted request's; the server waits indefinitely either way.
     pub fn respond(&mut self, id: RequestId, response: ClientResponse) -> Result<(), ClientError> {
         self.transport.send(FromClient::Response { id, response })?;
         Ok(())
@@ -499,12 +499,12 @@ impl Client {
         Ok(())
     }
 
-    /// Render-inferred focus: a render of a view the announced layout does
-    /// not show means the server switched what this client displays (a
-    /// mirror attach, F-3) — follow it. A render of a laid-out view is just
-    /// a window refresh — a background segment re-rendering every window
-    /// must not drag focus along — so the layout's focused view (G3-3,
-    /// authoritative) stands.
+    /// Render-inferred focus: a render of a view that the announced layout
+    /// does not show means the server switched what this client displays (a
+    /// mirror attach, F-3), so follow it. A render of a laid-out view is only
+    /// a window refresh, so the layout's focused view (G3-3, authoritative)
+    /// stands: a background segment that re-renders every window must not
+    /// move focus.
     fn infer_focus(&mut self, view: ViewId) {
         let laid_out = self
             .layout
@@ -548,9 +548,9 @@ impl Client {
             ServerNotification::PanelClose { view } => {
                 self.panels.remove(&view);
             }
-            // The layout names the focused view (G3-3) — authoritative over the
-            // render-inferred focus, so a multi-window client tracks it even
-            // when the next render targets a non-focused window.
+            // The layout names the focused view (G3-3). It is authoritative
+            // over the render-inferred focus, so a multi-window client tracks
+            // it even when the next render targets a non-focused window.
             ServerNotification::LayoutUpdate(layout) => {
                 self.focused = Some(layout.focused);
                 self.layout = Some(layout);
@@ -564,9 +564,9 @@ impl Client {
     }
 
     /// Answer a server request through the registered handler, or the P4-23
-    /// decline default (`None`/`Ack`) when none is registered — the concrete
+    /// decline default (`None`/`Ack`) when none is registered. A concrete
     /// client (debug client, TUI) opts in via `on_prompt`/`on_clipboard_read`/
-    /// `on_clipboard_write`; every other client stays behavior-identical.
+    /// `on_clipboard_write`; every other client keeps the default.
     fn answer(&mut self, id: RequestId, request: ServerRequest) -> Result<(), ClientError> {
         let response = match request {
             ServerRequest::ClipboardRead { register } => {
@@ -657,15 +657,15 @@ impl Client {
     }
 
     /// `view`'s current mode string, as last announced by `ModeChanged`
-    /// (P4-24). Read model only: the status-line text (e.g. vim's
-    /// `-- INSERT --`) remains the keymap package's own policy, not this
-    /// cache's concern.
+    /// (P4-24). Read model only: the keymap package decides the status-line
+    /// text (e.g. vim's `-- INSERT --`).
     pub fn mode(&self, view: ViewId) -> Option<&str> {
         self.modes.get(&view).map(String::as_str)
     }
 
     /// `view`'s current caret appearance, as last announced by `CursorStyle`
-    /// (P4-25) — Lua policy over a view-tagged effect, cached here read-only.
+    /// (P4-25). Lua policy sets it through a view-tagged effect, and this is a
+    /// read-only cache of it.
     pub fn cursor_style(&self, view: ViewId) -> Option<CursorStyle> {
         self.cursor_styles.get(&view).copied()
     }
@@ -677,7 +677,7 @@ impl Client {
         self.layout.as_ref()
     }
 
-    /// `view`'s server-painted panel (CP-1), if one is currently shown —
+    /// `view`'s server-painted panel (CP-1), if one is currently shown. A
     /// read model over `PanelUpdate`/`PanelClose`. Placement (above/below
     /// flip, clamping) is the caller's concern; rows arrive pre-styled.
     pub fn panel(&self, view: ViewId) -> Option<&Panel> {
@@ -698,8 +698,8 @@ mod tests {
         assert_eq!(printable("\x1b]52;c;aGk=\x07"), "^[]52;c;aGk=^G");
         assert_eq!(printable("a\0b\x1fc\x7fd"), "a^@b^_c^?d");
         assert_eq!(printable("\u{80}\u{9b}31m\u{9f}"), "<80><9b>31m<9f>");
-        // A lone carriage return rewrites the line; part of a CR LF it only
-        // ends it.
+        // A lone carriage return rewrites the line. As part of a CR LF it only
+        // ends the line.
         assert_eq!(printable("abc\rXYZ\r"), "abc^MXYZ^M");
         assert_eq!(printable("one\r\ntwo\n\tthree"), "one\r\ntwo\n\tthree");
     }
@@ -1036,8 +1036,7 @@ mod tests {
 
     #[test]
     fn unregistered_prompt_still_declines() {
-        // No handler registered (P4-23 default): behavior-identical to
-        // pre-F-5 auto-decline.
+        // No handler registered: the P4-23 default declines the prompt.
         let (mut client, fake_server) =
             connect_and_prompt("path?", None, ClientResponse::Prompt { answer: None });
         client.tick().unwrap();

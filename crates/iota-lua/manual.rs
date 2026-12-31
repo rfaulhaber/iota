@@ -7,22 +7,23 @@
 //! generator never touches.
 //!
 //! A block sits between a `# begin generated: <name>` line and the next
-//! `# end generated` line — org comments, so a reader of the rendered page
-//! never sees them. Each table is its own block, so the prose around it
-//! decides where it goes and what introduces it: a new state or mode needs
-//! its markers added by hand (the test names the missing block), a dropped
-//! one leaves a ghost the test names too.
+//! `# end generated` line. Both are org comments, so a reader of the rendered
+//! page never sees them. Each table is its own block, so the prose around it
+//! decides where it goes and what introduces it. A new state or mode needs
+//! its markers added by hand (the test names the missing block), and a
+//! dropped one leaves a ghost block, which the test names too.
 //!
 //! The key tables are a static merge of the maps a key walks in that state
 //! (its own keymap, then base; an exclusive state only its own), first
-//! binding per key sequence winning exactly as `iota.keymap.walk` resolves —
-//! except that a `when` predicate is taken as holding and the row flagged,
-//! rather than evaluated: the generator's scratch buffer is nobody's context,
-//! and a predicate that declined there would hide the binding behind the one
-//! it falls through to. Mode keymaps sit between the two when a mode is
-//! active, so they are listed once, per mode, in the default package's page.
+//! binding per key sequence winning exactly as `iota.keymap.walk` resolves.
+//! The exception is a `when` predicate, which is not evaluated: it is taken
+//! as holding and the row is flagged. The generator's scratch buffer is not a
+//! real context, and a predicate that declined there would hide the binding
+//! behind the one it falls through to. Mode keymaps come between the two when
+//! a mode is active, so they are listed once, per mode, in the default
+//! package's page.
 //!
-//! The API inventory (DP-21) lives here too: a walk over `iota` in a runtime
+//! The API inventory (DP-21) is also here: a walk over `iota` in a runtime
 //! with every layer the server installs, plus a scan of the crate's
 //! `impl UserData` blocks, reconciled against the entries of
 //! `docs/manual/lua_api.org` so the hand-written reference can neither miss
@@ -818,7 +819,7 @@ fn userdata_methods() -> Vec<String> {
 }
 
 /// The names the reference lists: the subject of every `- ~name(...)~ ::`
-/// item, so an entry is recognised by its shape and nothing else in the
+/// item, so an entry is recognized by its shape and nothing else in the
 /// file may use that shape.
 pub(crate) fn listed_entries(document: &str) -> Vec<String> {
     document
@@ -918,7 +919,7 @@ async fn the_merge_prefers_the_state_and_flags_what_it_cannot_decide() {
     assert!(pick.iter().all(|r| r.origin == "state:pick"), "{pick:?}");
 }
 
-/// The static merge is `continuations`' view wherever nothing is
+/// The static merge matches what `continuations` reports wherever nothing is
 /// conditional: every root entry the live walk reports for the package's
 /// resting state is a row of the same state's table, with the same
 /// command and origin.
@@ -1127,10 +1128,9 @@ fn every_page_names_the_version_it_describes() {
 
 // ── The inventory ──────────────────────────────────────────────────────
 
-/// DP-21: the reference cannot lie about what exists — every public name
-/// the runtime exposes under any shipped package, and every method a
-/// userdata type registers, has an entry, and every entry names something
-/// that exists.
+/// DP-21: the reference matches what exists. Every public name the runtime
+/// exposes under any shipped package, and every method a userdata type
+/// registers, has an entry, and every entry names something that exists.
 #[tokio::test]
 async fn api_inventory_matches_reference() {
     let mut inventory = userdata_methods();
@@ -1157,8 +1157,8 @@ async fn api_inventory_matches_reference() {
     );
 }
 
-/// The mutation check, kept: an unlisted function and a listed ghost are
-/// both reported, by name.
+/// Mutation check: an unlisted function and a listed ghost are both
+/// reported, by name.
 #[test]
 fn an_unlisted_function_and_a_ghost_both_fail_the_inventory() {
     let inventory = vec![
@@ -1594,8 +1594,8 @@ fn registry_names(package: Package) -> Vec<String> {
     )
 }
 
-/// The names a page's own Lua blocks define, declare or alias: the guide's
-/// examples are its to name.
+/// The names a page's own Lua blocks define, declare or alias: a guide's
+/// examples may use names of their own.
 fn names_defined_in_page(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for line in block_lines(text) {

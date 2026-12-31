@@ -2,7 +2,7 @@
 //!
 //! Thin wrappers over `rmp-serde`. Structs encode positionally (compact) and
 //! enums as a single-key map, so the wire stays small without a hand-rolled
-//! MessagePack-RPC array layer. The transport owns message *framing* (length
+//! MessagePack-RPC array layer. The transport handles message *framing* (length
 //! prefix / socket boundaries); this module only turns one message into bytes
 //! and back.
 

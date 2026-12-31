@@ -1,6 +1,6 @@
 //! Translate crossterm key events into protocol key events. The TUI interprets
-//! nothing — it forwards raw input and the server's keymap layer gives it
-//! meaning (clients send input; semantics live on the server).
+//! nothing: it forwards raw input, and the server's keymap layer decides what
+//! it means.
 
 use crossterm::event::{KeyCode as CtCode, KeyEvent as CtKey, KeyEventKind, KeyModifiers};
 use iota_protocol::{KeyCode, KeyEvent, Modifiers};
@@ -32,11 +32,11 @@ pub fn to_protocol(event: CtKey) -> Option<KeyEvent> {
         CtCode::F(n) => KeyCode::Function(n),
         _ => return None,
     };
-    // A shifted printable already carries its case (`X`), so `shift` is redundant
-    // there — mirroring the server's `key_token`, which never emits `S-` for a
-    // `Char`. Named keys keep shift (e.g. shift-tab).
+    // A shifted printable already has its case (`X`), so `shift` is redundant
+    // there. This mirrors the server's `key_token`, which never emits `S-` for
+    // a `Char`. Named keys keep shift (e.g. shift-tab).
     let m = event.modifiers;
-    // `BackTab` says shift itself, with or without the modifier.
+    // `BackTab` implies shift, with or without the modifier.
     let shift = event.code == CtCode::BackTab
         || (!matches!(code, KeyCode::Char(_)) && m.contains(KeyModifiers::SHIFT));
     Some(KeyEvent::new(

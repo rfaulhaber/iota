@@ -1,6 +1,6 @@
-//! `ViewHandle`: the Lua-facing surface for a view's cursor, state, and edits.
+//! `ViewHandle`: the Lua-facing API for a view's cursor, state, and edits.
 //!
-//! A view's *behaviour* (which key inserts, which moves) is defined in Lua, but
+//! A view's *behavior* (which key inserts, which moves) is defined in Lua, but
 //! the primitives it calls are here: insert/delete at the caret, caret motion,
 //! state transitions, undo, and save. Each method reaches the shared [`Editor`]
 //! in the Lua VM's `app_data` and goes through
@@ -8,10 +8,10 @@
 //! by default; the coalescing and hold primitives (DESIGN §7) let Lua group
 //! more than one transaction into a node.
 //!
-//! The motion and boundary logic is ported verbatim from the old server-side
-//! `dispatch.rs` placeholder. It is an interim Rust stand-in: real motions are
-//! `(cursor, count) -> region` Lua functions (keymap design §9, Slice C). Until
-//! then, a handful of named directions cover the baseline keymap.
+//! The motion and boundary logic here is an interim Rust stand-in: real
+//! motions are `(cursor, count) -> region` Lua functions (keymap design §9,
+//! Slice C). Until then, a handful of named directions cover the baseline
+//! keymap.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -80,7 +80,7 @@ impl UserData for ViewHandle {
 
         // The view's buffer as a handle (W1-5). Rust owns the view→buffer
         // mapping, so layout save reads it live instead of caching a pairing
-        // in Lua that could rot if views are ever re-pointed.
+        // in Lua that could go stale if views are ever re-pointed.
         methods.add_method("buffer", |lua, this, ()| {
             Self::with_editor(lua, |editor| {
                 let view = editor.view(this.id).ok_or_else(view_closed)?;
@@ -108,7 +108,7 @@ impl UserData for ViewHandle {
         // to interned style ids now, at set time (an unknown group degrades
         // to unpainted, like an unmapped capture); offsets validate against
         // the buffer now; and the overlay is stamped with the buffer version
-        // so the render path drops it wholesale once the text moves on.
+        // so the render path drops the whole overlay once the text changes.
         methods.add_method(
             "set_overlay",
             |lua, this, (namespace, spans): (String, Table)| {
@@ -179,7 +179,7 @@ impl UserData for ViewHandle {
 
         // ── Background scans (docs/search.org §7, SR-5) ───────────────
         // Spawn (or supersede) the whole-buffer background scan for this
-        // view's search session; the result lands through
+        // view's search session; the result is installed through
         // `iota.search.__install` and the count echo routes to `client`
         // (the session's `ctx.client`, `nil` for ownerless embeddings).
         // `true` on spawn; a pattern typo is environmental (`nil, err`,
@@ -202,15 +202,15 @@ impl UserData for ViewHandle {
             },
         );
 
-        // Drop any in-flight scan: the session left, or a keystroke fell
-        // back to the sync path. Harmless when nothing is pending.
+        // Drop any in-flight scan: the search session ended, or a keystroke
+        // fell back to the sync path. Harmless when nothing is pending.
         methods.add_method("search_scan_cancel", |lua, this, ()| {
             crate::search_jobs::cancel(lua, this.id);
             Ok(())
         });
 
         // Insert `text` at *every* caret as one batch / undo node. Right-gravity
-        // marks ride each caret to the end of its own inserted text
+        // marks move each caret to the end of its own inserted text
         // (multiple-cursor-semantics.org §5.2); a single cursor is the len==1 case.
         // `opts.coalesce` joins the buffer's pending undo group instead
         // (DESIGN §7): `true` = the decision-16 default idle break, a number =
@@ -377,8 +377,8 @@ impl UserData for ViewHandle {
             let view = editor.view(this.id).ok_or_else(view_closed)?;
             let buffer = editor.buffer(view.buffer_id()).ok_or_else(view_closed)?;
             let cursors = cursor_rows(lua, &view.resolved_cursors(buffer), view.primary_index())?;
-            // Live positions re-synchronize a resumed command's staleness
-            // guard (DESIGN §4.2): these offsets are current by construction.
+            // Reading live positions re-synchronizes a resumed command's
+            // staleness guard (DESIGN §4.2), because these offsets are current.
             stale::bless(lua, view.buffer_id(), buffer.version());
             Ok(cursors)
         });
@@ -413,10 +413,10 @@ impl UserData for ViewHandle {
         });
 
         // ── Selection API (keymap-state-mode.org §13.2/§13.3) ─────────
-        // The neutral surface a selection-first package (kakoune/helix) or a
-        // visual mode builds verbs over. A command reads `cursors()`, computes a
+        // The neutral API that a selection-first package (kakoune/helix) or a
+        // visual mode builds verbs on. A command reads `cursors()`, computes a
         // new selection set, and writes it back here. None of these change text,
-        // so none create an undo node — but as cursor motion they commit an
+        // so none create an undo node. As cursor motion, though, they commit an
         // in-progress coalesced group (decision 16) unless it is held; the
         // next edit snapshots the resulting set as its "before".
 
@@ -455,8 +455,9 @@ impl UserData for ViewHandle {
         );
 
         // Move each cursor `i`'s head to `heads[i]`, leaving its anchor in place
-        // (grows/shrinks the selection) — the visual-mode / selection-extend
-        // path. `heads` is positional, one offset per cursor in display order.
+        // (grows/shrinks the selection). This is the visual-mode /
+        // selection-extend path. `heads` is positional, one offset per cursor
+        // in display order.
         methods.add_method("extend", |lua, this, heads: Table| {
             let targets = parse_offsets(&heads)?;
             Self::with_editor_mut(lua, |editor| {
@@ -512,7 +513,7 @@ impl UserData for ViewHandle {
         // The operator primitive (multiple-cursor-semantics.org §4.1, §5.2):
         // collapse each cursor `i` to `carets[i]` (before-coords), then apply
         // `edits` as one batch — all inside one `transact`, so it is a single
-        // undo node and the carets ride the marks to their post-edit positions.
+        // undo node and the marks move the carets to their post-edit positions.
         // Empty `edits` is a pure multi-cursor move (no undo node). `carets`
         // must have one entry per cursor, in display order.
         methods.add_method(
@@ -623,7 +624,8 @@ impl UserData for ViewHandle {
             commit_save(lua, token)
         });
 
-        // Register intent to open `path` (AL2-4). The only failure a closed view.
+        // Register intent to open `path` (AL2-4). The only failure is a closed
+        // view.
         methods.add_method("stage_read", |lua, this, path: String| {
             Self::with_editor(lua, |editor| {
                 editor.view(this.id).map(|_| ()).ok_or_else(view_closed)
@@ -633,7 +635,7 @@ impl UserData for ViewHandle {
 
         // Apply a completed open (AL2-4): replace the buffer content in one undo
         // node, adopt path/encoding/lossy, clear `modified`, and return the open
-        // status. Mirrors the old synchronous `edit` free fn's tail verbatim.
+        // status.
         methods.add_method("apply_load", |lua, this, token: u64| {
             let Some(loaded) = io_effects::consume_loaded(lua, token) else {
                 return io_refusal(
@@ -683,14 +685,14 @@ impl UserData for ViewHandle {
                 // a freshly loaded buffer is unmodified. A missing file loaded
                 // empty still adopts its path so the first save creates it (G5-2).
                 if let Some(buffer) = editor.buffer_mut(buffer_id) {
-                    // A load into a fresh buffer — empty and never edited:
+                    // A load into a fresh buffer (empty and never edited:
                     // the scratch buffer the editor starts with, or one an
-                    // open just created — is the base state, not an undo
+                    // open just created) is the base state, not an undo
                     // step, so `u` has nothing to undo rather than emptying
-                    // the file (vim's rule). A load over history — a
-                    // reload, a recovery, an open over typed text — stays
-                    // the one undo node docs/workspaces_sessions.org
-                    // promises, so undo returns the previous text.
+                    // the file (vim's rule). A load over history (a reload,
+                    // a recovery, an open over typed text) stays the one
+                    // undo node docs/workspaces_sessions.org specifies, so
+                    // undo returns the previous text.
                     if fresh {
                         buffer.clear_undo_history();
                     }
@@ -720,8 +722,8 @@ pub(crate) enum Consent {
     /// Nothing: a file that changed, or that is read-only, is refused.
     None,
     /// `opts.seen`: the file an earlier attempt was refused over. A question
-    /// waits as long as a person does, so the answer covers that file and not
-    /// one written since.
+    /// can wait arbitrarily long for the person, so the answer covers that
+    /// file and not one written since.
     Seen(FileIdentity),
     /// `opts.force`: whatever is there (F1-5).
     Any,
@@ -767,7 +769,7 @@ fn names_the_same_file(buffer: &Buffer, path: &str) -> bool {
 ///
 /// The snapshot and version are read under one borrow so they describe the
 /// same instant: the commit compares `version`, not bytes, so the version at
-/// snapshot time is the whole staleness contract. Materializing and encoding
+/// snapshot time is all the staleness check needs. Materializing and encoding
 /// the snapshot happens in the background job, off the keystroke path (AL2-3).
 pub(crate) fn prepare_save(
     id: BufferId,
@@ -898,7 +900,7 @@ pub(crate) fn io_refusal(lua: &mlua::Lua, code: &str, message: String) -> mlua::
 
 /// What a view was showing when the server destroyed it: its buffer's path
 /// and its resolved cursors, read before [`Editor::close_view`] frees the
-/// marks they hang on (workspaces_sessions.org WS-11).
+/// marks they depend on (workspaces_sessions.org WS-11).
 #[derive(Debug, Clone)]
 pub struct ViewSnapshot {
     path: Option<String>,
@@ -933,18 +935,18 @@ impl ViewSnapshot {
 }
 
 /// Fire the typed `view-closed` event for a view the editor has just
-/// destroyed. A view id is a table key all over the Lua layer — command-line
-/// entries, per-view session bookkeeping — and `Editor::close_view` is
-/// invisible from up there, so this is the seam that lets those tables
-/// shrink. Hook policy being absent (headless embeddings) is fine, and a
-/// broken subscriber must not take the teardown down with it.
+/// destroyed. A view id is a table key in many places in the Lua layer
+/// (command-line entries, per-view session bookkeeping), and Lua cannot see
+/// `Editor::close_view`, so this event lets those tables shrink. Hook policy
+/// being absent (headless embeddings) is fine, and a broken subscriber must
+/// not abort the teardown.
 ///
 /// Runs Lua: the caller must hold no `app_data` borrow.
 pub fn notify_view_closed(lua: &mlua::Lua, view: ViewId) {
     notify_view_closed_with(lua, view, None);
 }
 
-/// Tell the window module that the server put `client` in front of `view` alone
+/// Tell the window module that the server now shows `client` only `view`
 /// (`iota.window.__seed`).
 pub fn seed_windows(lua: &mlua::Lua, client: u64, view: ViewId) {
     let seeded = lua
@@ -1175,7 +1177,7 @@ fn line_range(editor: &Editor, view: ViewId) -> Option<std::ops::Range<usize>> {
         let end = buffer.line_to_byte(line + 1).ok()?;
         Some(start..end)
     } else if start > 0 {
-        // Last line: swallow the newline that precedes it.
+        // Last line: include the newline that precedes it.
         Some(start - 1..buffer.len_bytes())
     } else {
         Some(start..buffer.len_bytes())

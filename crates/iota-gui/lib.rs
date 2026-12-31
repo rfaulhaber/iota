@@ -1,10 +1,11 @@
 //! `iota-gui`: the GUI client (GC-1 walking skeleton; design in
 //! `docs/gui.org`). A winit window painted by wgpu + glyphon, rendering the
-//! client-side read model and forwarding raw input; all editor semantics live
-//! on the server, so vim/base/emacs packages work unchanged. The same read
+//! client-side read model and forwarding raw input. The server implements all
+//! editor semantics, so vim/base/emacs packages work unchanged. The same read
 //! model feeds an AccessKit tree (GC-5): the visible lines per layout window
 //! with the primary caret as the text selection, pushed on applied state
-//! changes — the viewport, honestly, which is all the client knows (GU-13).
+//! changes. The tree covers only the viewport, which is all the client knows
+//! (GU-13).
 //!
 //! Per Protocol Discipline (Rule 2) this crate depends only on `iota-client`
 //! and `iota-protocol` (plus the rendering stack). The root binary hands us a
@@ -14,12 +15,12 @@
 //! forwarder thread consumes the client's inbound receiver (GU-5) and posts
 //! each server message to the event loop as a user event, where it is applied
 //! and answered on the loop thread. The render the server emits per input
-//! arrives as an ordinary wake — there is no `tick()` on any GUI path.
+//! arrives as an ordinary wake, so there is no `tick()` on any GUI path.
 //! Redraws are event-driven (GU-8): a server message applied, client-local
 //! chrome changing, a live animation, or the window system asking. Animation
-//! frames self-pace — paint requests the next redraw while the scroll
-//! interpolator is live and the platform's present throttling sets the
-//! cadence; discrete deadlines (message timeout, caret blink) ride
+//! frames pace themselves: paint requests the next redraw while the scroll
+//! interpolator is live, and the platform's present throttling sets the
+//! cadence. Discrete deadlines (message timeout, caret blink) use
 //! `ControlFlow::WaitUntil`. A quiescent editor paints nothing.
 
 mod access;
@@ -60,11 +61,11 @@ use stats::FrameStats;
 pub const APP_ID: &str = "io.github.rfaulhaber.iota";
 
 /// How long a non-empty `client.message()` stays on screen before the client
-/// clears it (G4-8, TUI parity) — transient chrome, not standing status.
+/// clears it (G4-8, TUI parity). It is transient chrome, not standing status.
 const MESSAGE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Status bar background (client chrome — the style table is the *editor*
-/// theme; chrome around it is client policy, GU-10).
+/// Status bar background (client chrome: the style table is the *editor*
+/// theme, and the chrome around it is client policy, GU-10).
 const STATUS_BG: Rgb = Rgb {
     r: 0x2E,
     g: 0x34,
@@ -85,9 +86,9 @@ const PROMPT_BORDER: Rgb = Rgb {
     b: 0x88,
 };
 
-/// The focused window's per-window status row in a split (GC-4) — the GUI's
-/// analog of the TUI's reversed video: clearly set off from the unfocused
-/// rows, which reuse [`STATUS_BG`].
+/// The focused window's per-window status row in a split (GC-4). This is the
+/// GUI's analog of the TUI's reversed video: it stands apart from the
+/// unfocused rows, which reuse [`STATUS_BG`].
 const WIN_STATUS_FOCUSED_BG: Rgb = Rgb {
     r: 0x4C,
     g: 0x6A,
@@ -104,11 +105,11 @@ pub struct Options {
     pub font_size: f32,
     /// Client-side animation (GU-11). `false` disables every presentation
     /// change driven by the client's own clock: scroll snaps, blink is
-    /// suppressed — repaints happen only on state changes and deadlines.
+    /// suppressed, and repaints happen only on state changes and deadlines.
     pub animate: bool,
     /// Cells per tab stop (DP-15), 1..=16; the binary clamps the flag. The
     /// shaper expands each tab to its next stop, so the caret, clicks and
-    /// the accessibility geometry follow for free.
+    /// the accessibility geometry follow with no extra work.
     pub tab_width: u16,
 }
 
@@ -148,15 +149,15 @@ pub enum GuiError {
     Client(#[from] ClientError),
 }
 
-/// What the forwarder thread posts to the event loop (GU-5) — and, since
-/// GC-5, what the AccessKit adapter posts through the same door.
+/// What is posted to the event loop: the forwarder thread's server messages
+/// (GU-5) and the AccessKit adapter's events (GC-5).
 enum UserEvent {
     /// A server message, to be applied to the client cache on the loop thread.
     Server(Box<FromServer>),
     /// The transport's inbound channel closed: the server is gone.
     Disconnected,
     /// An AccessKit adapter event (GU-9): initial-tree request, action
-    /// request, or deactivation, marshalled onto the loop thread.
+    /// request, or deactivation, marshaled onto the loop thread.
     Access(accesskit_winit::Event),
 }
 
@@ -173,8 +174,8 @@ impl From<accesskit_winit::Event> for UserEvent {
 pub fn run(client: &mut Client, options: Options) -> Result<(), GuiError> {
     // System clipboard (GU-10): registered before the forwarder starts so
     // the handlers are in place for every request. On failure (headless
-    // session, no platform clipboard) the P4-23 decline defaults stand —
-    // the same behavior as a client with no clipboard at all.
+    // session, no platform clipboard) the P4-23 decline defaults apply,
+    // which is the same behavior as a client with no clipboard at all.
     if let Err(err) = clipboard::install(client) {
         log::warn!("system clipboard unavailable: {err}");
     }
@@ -183,8 +184,8 @@ pub fn run(client: &mut Client, options: Options) -> Result<(), GuiError> {
 
     // GU-5: the wake hook. The thread parks on the transport's inbound
     // channel and posts each message to the loop; it exits when the channel
-    // closes (server gone) or the posting fails (loop gone). Detached — its
-    // park site is the channel, which drops with the client after `run`.
+    // closes (server gone) or the posting fails (loop gone). Detached: it
+    // parks only on the channel, which drops with the client after `run`.
     let inbound = client.inbound_receiver();
     let proxy = event_loop.create_proxy();
     std::thread::spawn(move || {
@@ -252,8 +253,8 @@ struct Preedit {
 }
 
 /// The primary caret's line reshaped with the composition spliced in,
-/// cached between events: dropped on any IME event, any applied server
-/// message, and font/scale changes — the inputs it was built from — never
+/// cached between events. It is dropped on any IME event, any applied server
+/// message, and font/scale changes (the inputs it was built from), and never
 /// per animation frame.
 struct PreeditShaped {
     line: u64,
@@ -267,7 +268,7 @@ struct PreeditShaped {
 struct PromptPaint {
     msg: glyphon::Buffer,
     input: glyphon::Buffer,
-    /// The input with the live composition spliced in — its spans carry the
+    /// The input with the live composition spliced in. Its spans have the
     /// preedit backdrop/underline styling for the quad pass.
     spliced: paint::SplicedLine,
     /// Caret x within the input buffer; `None` = hidden (platform request).
@@ -286,15 +287,15 @@ struct PromptPaint {
 struct App<'a> {
     client: &'a mut Client,
     options: Options,
-    /// For the AccessKit adapter (GU-9): its events ride the user-event
+    /// For the AccessKit adapter (GU-9): its events go through the user-event
     /// queue like GU-5's forwarded messages.
     proxy: winit::event_loop::EventLoopProxy<UserEvent>,
     window: Option<Arc<Window>>,
     gfx: Option<Gfx>,
-    /// The AccessKit adapter (GC-5). Constructed with the window — before
-    /// it is first visible, an upstream hard requirement — and pushed a
-    /// full tree via `update_if_active` after every applied state change;
-    /// a session with no assistive technology never invokes the closure.
+    /// The AccessKit adapter (GC-5). Constructed with the window, before it
+    /// is first visible (an upstream hard requirement), and pushed a full tree
+    /// via `update_if_active` after every applied state change. A session with
+    /// no assistive technology never invokes the closure.
     access: Option<accesskit_winit::Adapter>,
     line_cache: LineCache<glyphon::Buffer>,
     /// The shaped status-bar line, keyed by its text.
@@ -302,9 +303,10 @@ struct App<'a> {
     /// Shaped per-window status labels (GC-4), keyed by layout window id,
     /// each holding the label text it was shaped from.
     label_cache: HashMap<u64, (String, glyphon::Buffer)>,
-    /// Every style id the server has announced — distinguishes a palette
-    /// *redefinition* (must clear the shaped cache: colors bake in at shape
-    /// time) from the ordinary new-id extension (invalidates nothing).
+    /// Every style id the server has announced. This distinguishes a palette
+    /// *redefinition* (which must clear the shaped cache, since colors are
+    /// baked in at shape time) from the ordinary new-id extension (which
+    /// invalidates nothing).
     known_styles: HashSet<StyleId>,
     modifiers: Modifiers,
     /// Last pointer position, physical px (winit reports moves and clicks
@@ -312,12 +314,12 @@ struct App<'a> {
     cursor_px: Option<(f64, f64)>,
     scroll_accum: f32,
     /// The view the wheel accumulator belongs to (G4-6): a hover move to a
-    /// different window forfeits the fractional carry.
+    /// different window discards the fractional carry.
     wheel_view: Option<ViewId>,
     preedit: Option<Preedit>,
     preedit_shaped: Option<PreeditShaped>,
-    /// Intercepted `Prompt` requests awaiting the user (GU-12): FIFO, the
-    /// front one owns keyboard and IME input while any are queued.
+    /// Intercepted `Prompt` requests awaiting the user (GU-12): FIFO, and the
+    /// front one receives keyboard and IME input while any are queued.
     prompts: VecDeque<PromptOverlay>,
     /// The IME cursor area last sent to the window system, deduplicated so
     /// animation frames don't spam the compositor.
@@ -327,8 +329,8 @@ struct App<'a> {
     /// The OS window title last set (GC-4, G5-3): the focused view's
     /// basename — deduplicated, `set_title` is the expensive call.
     last_title: String,
-    /// Smooth-scroll interpolators (GC-2), per view since GC-4; fed by
-    /// `top_line` movement observed across applied server messages, ticked
+    /// Smooth-scroll interpolators (GC-2), one per view (GC-4), fed by
+    /// `top_line` movement observed across applied server messages and ticked
     /// once per painted frame. Keyed by view, not window: two windows
     /// showing one view share a `top_line`, so they share an offset.
     scroll_anims: HashMap<ViewId, ScrollAnim>,
@@ -347,7 +349,7 @@ struct App<'a> {
     /// The phase index the last paint drew, so `about_to_wait` repaints
     /// exactly when the current phase differs.
     blink_painted_phase: u64,
-    /// Primary cursor position after the last applied message — movement
+    /// Primary cursor position after the last applied message. Movement
     /// resets the blink phase (covers local echo and mirror moves alike).
     last_primary_pos: Option<(u64, u64)>,
     stats: FrameStats,
@@ -412,7 +414,7 @@ fn line_span_quads(
 }
 
 impl App<'_> {
-    /// Record a fatal error and end the loop; `run` surfaces it.
+    /// Record a fatal error and end the loop; `run` returns it.
     fn fail(&mut self, event_loop: &ActiveEventLoop, err: GuiError) {
         log::error!("gui: {err}");
         if self.result.is_ok() {
@@ -421,8 +423,9 @@ impl App<'_> {
         event_loop.exit();
     }
 
-    /// A send to the server failed ⇒ the connection is gone; end the loop.
-    /// Not an error: server-initiated shutdown races input we already sent.
+    /// A failed send to the server means the connection is gone, so end the
+    /// loop. This is not an error: server-initiated shutdown races input we
+    /// already sent.
     fn check_send(&mut self, event_loop: &ActiveEventLoop, result: Result<(), ClientError>) {
         if result.is_err() {
             log::info!("server connection closed");
@@ -467,7 +470,7 @@ impl App<'_> {
                 .is_some_and(|style| style.blink)
     }
 
-    /// The layout's window rects in pixels — paint, click, and wheel all
+    /// The layout's window rects in pixels. Paint, click, and wheel all
     /// resolve windows through this one call (GC-4), so the three can never
     /// disagree. Empty before the first view exists.
     fn win_rects(&self) -> Vec<paint::WinRect> {
@@ -494,7 +497,7 @@ impl App<'_> {
     fn click(&mut self, event_loop: &ActiveEventLoop) {
         // Modal prompt: document clicks are ignored (GC-3). Composition:
         // the spliced layout's columns don't map to document columns, and
-        // ending a composition from the app is not portable winit surface.
+        // winit has no portable way to end a composition from the app.
         if !self.prompts.is_empty() || self.preedit.is_some() {
             return;
         }
@@ -592,7 +595,7 @@ impl App<'_> {
         };
         let id = front.id;
         self.prompts.pop_front();
-        // A composition targeting the prompt dies with it.
+        // A composition targeting the prompt is discarded with it.
         self.preedit = None;
         self.preedit_shaped = None;
         let result = self.client.respond(id, ClientResponse::Prompt { answer });
@@ -602,12 +605,12 @@ impl App<'_> {
     }
 
     /// Apply one forwarded server message (GU-5) and the client-side policy
-    /// that hangs off it: palette-redefinition cache clears, the message
+    /// that goes with it: palette-redefinition cache clears, the message
     /// timer, shutdown, animation triggers, and the redraw the message
     /// implies.
     fn apply_server_message(&mut self, event_loop: &ActiveEventLoop, message: FromServer) {
         // GU-12: prompts are answered by the overlay, not `apply_message`'s
-        // P4-23 decline default — intercept before it auto-answers.
+        // P4-23 decline default, so intercept them before it auto-answers.
         if let FromServer::Request {
             id,
             request: ServerRequest::Prompt { message, default },
@@ -733,13 +736,13 @@ impl App<'_> {
 
     /// Push a full AccessKit tree (GC-5, GU-13) from the read model:
     /// visible cached lines per layout window, the primary caret as the
-    /// text selection, status and prompt chrome. Apply-driven, not
-    /// paint-driven — an off-view Wayland window gets no frames but its
-    /// tree stays current — with all assembly inside `update_if_active`,
-    /// so it costs nothing until an assistive technology activates.
-    /// Shaped buffers are ensured into the same cache paint uses (GU-7:
-    /// one layout for paint, hit-test, caret, and now the AT); geometry is
-    /// the settled grid — animation offsets never reach the AT.
+    /// text selection, status and prompt chrome. Applying a message triggers
+    /// the push, not painting, so an off-view Wayland window, which gets no
+    /// frames, still has a current tree. All assembly is inside
+    /// `update_if_active`, so it costs nothing until an assistive technology
+    /// activates. Shaped buffers are ensured into the same cache paint uses
+    /// (GU-7: one layout for paint, hit-test, caret, and the AT). Geometry is
+    /// the settled grid; animation offsets never reach the AT.
     fn push_access_tree(&mut self) {
         let Some(adapter) = self.access.as_mut() else {
             return;
@@ -848,7 +851,7 @@ impl App<'_> {
 
         // The animation clock (GC-2): tick every live interpolator by the
         // time since the previous frame, clamped so a stall slows the
-        // animation instead of teleporting it; the first frame after idle
+        // animation instead of making it jump; the first frame after idle
         // ticks with dt 0.
         let frame_start = Instant::now();
         let dt = self.last_frame.map_or(Duration::ZERO, |prev| {
@@ -907,8 +910,8 @@ impl App<'_> {
             }
             visible.push(win_visible);
         }
-        // Per-window status labels (GC-4, G3-6): only real splits carry
-        // them; reshaped when the label text changes, dropped with the
+        // Per-window status labels (GC-4, G3-6): only real splits have them.
+        // They are reshaped when the label text changes and dropped with the
         // window.
         for win in &wins {
             let (Some(win_id), Some(view)) = (win.id, client.view(win.view)) else {
@@ -937,8 +940,8 @@ impl App<'_> {
         }
         let live_ids: HashSet<u64> = wins.iter().filter_map(|win| win.id).collect();
         self.label_cache.retain(|id, _| live_ids.contains(id));
-        // The status bar shows `message` when set (errors), else `status` —
-        // the TUI's policy, reshaped only when the text changes.
+        // The status bar shows `message` when set (errors), else `status` (the
+        // TUI's policy). Reshaped only when the text changes.
         let status_text = if client.message().is_empty() {
             client.status()
         } else {
@@ -961,9 +964,9 @@ impl App<'_> {
             self.status_cache = Some((status_text.to_owned(), buffer));
         }
         // Composition (GC-3): the caret line reshapes with the preedit
-        // spliced in at the caret byte. Event-invalidated — IME events,
-        // applied messages, and scale changes drop it — so paint rebuilds at
-        // most once per event, never per animation frame. With a prompt up
+        // spliced in at the caret byte. Events invalidate it (IME events,
+        // applied messages, and scale changes drop it), so paint rebuilds it
+        // at most once per event, never per animation frame. With a prompt up
         // the composition targets the prompt input instead (below).
         if self.prompts.is_empty()
             && let Some(preedit) = &self.preedit
@@ -1000,8 +1003,8 @@ impl App<'_> {
             });
         }
 
-        // The front prompt's overlay layout (GC-3): reshaped every paint —
-        // two short lines, and frames are event-driven while it is up. The
+        // The front prompt's overlay layout (GC-3): reshaped every paint (it
+        // is two short lines, and frames are event-driven while it is up). The
         // live composition splices into the input at its caret through the
         // same splice helper the document path uses.
         let prompt_paint: Option<PromptPaint> = self.prompts.front().map(|front| {
@@ -1137,8 +1140,8 @@ impl App<'_> {
         }
         let mut primary_caret: Option<(f32, f32, f32)> = None;
         // A block caret hides its glyph (light block, light glyph), so the
-        // covered cluster is repainted in the background color on top — the
-        // terminal's reverse-video cursor, done with paint.
+        // covered cluster is repainted in the background color on top. This is
+        // the terminal's reverse-video cursor, done with paint.
         let mut caret_overlays: Vec<(f32, f32, glyphon::Buffer, glyphon::TextBounds)> = Vec::new();
 
         for (wi, win) in wins.iter().enumerate() {
@@ -1157,8 +1160,9 @@ impl App<'_> {
 
             for (line, y) in &visible[wi] {
                 // The composition line's quads come from the spliced spans
-                // and their side table (GC-3) — including the preedit
-                // backdrop and underline, which are just span styling there.
+                // and their side table (GC-3). That includes the preedit
+                // backdrop and underline, which are ordinary span styling
+                // there.
                 if win.focused
                     && let Some((shaped, _)) = comp
                     && shaped.line == *line
@@ -1203,8 +1207,8 @@ impl App<'_> {
                     let text = view.line_text(cursor.line);
                     // Composition line (GC-3): positions resolve through the
                     // spliced layout. The primary caret *is* the composition
-                    // caret — a solid bar at the preedit cursor, shape and
-                    // blink suppressed; block cluster overlays are skipped
+                    // caret: a solid bar at the preedit cursor, with shape and
+                    // blink suppressed. Block cluster overlays are skipped
                     // (the spliced text is not the document text). Secondary
                     // carets shift past the splice point.
                     if let Some((shaped, preedit)) = comp
@@ -1392,10 +1396,10 @@ impl App<'_> {
             right: width as i32,
             bottom: ((y + m.line_h).min(height)) as i32,
         };
-        // Document glyphs clip to their window's text rect (GC-4) — an edge
+        // Document glyphs clip to their window's text rect (GC-4). An edge
         // line sliding through mid-animation must not paint into a neighbor
-        // or a status row, and a line longer than a vertical split trims at
-        // the split boundary; chrome itself clips at the window edge.
+        // or a status row, and a line longer than a vertical split is trimmed
+        // at the split boundary. Chrome itself clips at the window edge.
         for (wi, win) in wins.iter().enumerate() {
             let Some(view) = client.view(win.view) else {
                 continue;
@@ -1573,11 +1577,11 @@ impl App<'_> {
 
         let frame = match gfx.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame) => frame,
-            // A suboptimal acquire is a *success* carrying a usable texture —
-            // the swapchain merely mismatches some surface property. Certain
+            // A suboptimal acquire is a *success* with a usable texture; the
+            // swapchain only mismatches some surface property. Certain
             // compositor/driver pairs report it persistently (niri + NVIDIA
             // on Wayland), so treating it as a failure freezes the window at
-            // its last presented frame while the loop stays fully live.
+            // its last presented frame while the loop keeps running.
             // Present as-is: the config already tracks the latest size, so an
             // immediate reconfigure could churn the swapchain every frame
             // without clearing the report; resizes reconfigure separately.
@@ -1585,9 +1589,9 @@ impl App<'_> {
                 log::trace!("suboptimal surface acquire; presenting anyway");
                 frame
             }
-            // Transient: skip, but ask for another redraw — this one was
+            // Transient: skip, but ask for another redraw. This one was
             // content-driven, so waiting for the window system to volunteer
-            // a frame would freeze applied state off-screen.
+            // a frame would leave applied state off-screen.
             state @ (wgpu::CurrentSurfaceTexture::Timeout
             | wgpu::CurrentSurfaceTexture::Occluded) => {
                 log::debug!("surface acquire {state:?}: frame skipped");
@@ -1596,7 +1600,7 @@ impl App<'_> {
                 }
                 return Ok(());
             }
-            // The surface wants reconfiguring before another acquire can
+            // The surface needs reconfiguring before another acquire can
             // succeed; without this, an Outdated report that no winit resize
             // accompanies would never clear.
             state @ (wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost) => {
@@ -1607,8 +1611,8 @@ impl App<'_> {
                 }
                 return Ok(());
             }
-            // A programming error surfaced by validation: log loudly, but do
-            // not re-request — that would busy-spin on a permanent failure.
+            // A programming error caught by validation: log an error, but do
+            // not re-request, which would busy-spin on a permanent failure.
             // The next applied state change requests a redraw on its own.
             wgpu::CurrentSurfaceTexture::Validation => {
                 log::error!("surface acquire validation error: frame skipped");
@@ -1642,7 +1646,7 @@ impl App<'_> {
             // restores nothing, so the quad state must be re-set for every
             // quad draw that follows a text draw. (Found at GC-3: without
             // this, the over-text range re-drew a slice of glyphon's glyph
-            // vertices — visually a no-op, which masked it since GC-1.)
+            // vertices. It was visually a no-op, which masked it since GC-1.)
             pass.set_pipeline(&gfx.quads.pipeline);
             pass.set_bind_group(0, &gfx.quads.bind_group, &[]);
             pass.set_vertex_buffer(0, gfx.quads.instances.slice(..));
@@ -1660,8 +1664,8 @@ impl App<'_> {
             animating,
         );
         // Redraw-after-present (GU-8): while the interpolator is live, the
-        // next frame is requested here and the *platform* paces it — Wayland
-        // frame callbacks, Fifo backpressure elsewhere. No timer cadence.
+        // next frame is requested here and the *platform* paces it (Wayland
+        // frame callbacks, Fifo backpressure elsewhere). No timer cadence.
         if animating && let Some(window) = &self.window {
             window.request_redraw();
         }
@@ -1727,9 +1731,9 @@ impl ApplicationHandler<UserEvent> for App<'_> {
         }
         match event {
             WindowEvent::CloseRequested => {
-                // A live prompt answers "cancelled" (best-effort) so the
-                // server's awaiting command resolves instead of dying with
-                // the connection.
+                // A live prompt answers "canceled" (best-effort) so the
+                // server's awaiting command resolves instead of being lost
+                // with the connection.
                 while let Some(front) = self.prompts.pop_front() {
                     let _ = self
                         .client
@@ -1754,11 +1758,11 @@ impl ApplicationHandler<UserEvent> for App<'_> {
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 // Full treatment (GC-4): re-derive physical font size and
                 // metrics, reconfigure the surface from the window's actual
-                // inner size *now* — the follow-up `Resized` isn't ordered
-                // ahead of the grid re-report below, and reporting the old
-                // physical size against the new metrics computes a wrong
-                // grid — then drop everything shaped or positioned at the
-                // old scale.
+                // inner size *now*, then drop everything shaped or positioned
+                // at the old scale. The reconfigure cannot wait for the
+                // follow-up `Resized`, which isn't ordered ahead of the grid
+                // re-report below, and reporting the old physical size against
+                // the new metrics computes a wrong grid.
                 let size = self.window.as_ref().map(|window| window.inner_size());
                 if let Some(gfx) = self.gfx.as_mut() {
                     if let Err(err) = gfx.rescale(scale_factor as f32) {
@@ -1812,7 +1816,7 @@ impl ApplicationHandler<UserEvent> for App<'_> {
                 if event.state == ElementState::Pressed
                     && let Some(protocol_key) = key::to_protocol(&event.logical_key, self.modifiers)
                 {
-                    // Modal routing (GU-12): a live prompt owns the keyboard.
+                    // Modal routing (GU-12): a live prompt takes the keyboard.
                     if self.prompts.is_empty() {
                         let result = self.client.send_key(protocol_key);
                         self.check_send(event_loop, result);
@@ -1832,8 +1836,8 @@ impl ApplicationHandler<UserEvent> for App<'_> {
                     log::trace!("ime commit {text:?}");
                     // GU-3: the composed string commits through the existing
                     // TextInput path; the server never learns a composition
-                    // existed. A live prompt owns the commit like it owns
-                    // the keyboard.
+                    // existed. A live prompt takes the commit, as it does the
+                    // keyboard.
                     self.preedit = None;
                     self.preedit_shaped = None;
                     match self.prompts.front_mut() {
@@ -1894,7 +1898,7 @@ impl ApplicationHandler<UserEvent> for App<'_> {
                     self.push_access_tree();
                 }
                 accesskit_winit::WindowEvent::ActionRequested(request) => {
-                    // GU-13: read-only v1 — ignoring unsupported actions is
+                    // GU-13: read-only v1. Ignoring unsupported actions follows
                     // the trait's own contract.
                     log::trace!("access action ignored: {request:?}");
                 }
@@ -1907,11 +1911,11 @@ impl ApplicationHandler<UserEvent> for App<'_> {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         // The discrete-deadline half of GU-8: message timeout (G4-8) and
-        // blink flips merge into one `WaitUntil` — the loop sleeps to the
+        // blink flips merge into one `WaitUntil`, so the loop sleeps to the
         // nearest deadline, or forever when nothing is timed. An expired
         // deadline is detected by state comparison, never by which timer
         // fired, so spurious wakes are harmless. Continuous animation frames
-        // are *not* scheduled here — redraw-after-present paces those.
+        // are *not* scheduled here; redraw-after-present paces those.
         let mut next: Option<Instant> = None;
 
         match self.message_shown {

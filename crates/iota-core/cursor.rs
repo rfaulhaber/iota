@@ -1,13 +1,13 @@
 //! Cursors: a pair of marks (anchor, head) with a selection kind.
 //!
 //! A cursor is `(anchor: Mark, head: Mark, kind)` (DESIGN §3.1). Because both
-//! ends are [marks](crate::mark), a cursor remaps automatically across edits —
+//! ends are [marks](crate::mark), a cursor remaps automatically across edits,
 //! including edits made through *other* views of the same buffer. `head ==
 //! anchor` (same offset) means no selection.
 //!
-//! Cursors live in a [`View`](crate::view::View); their marks live in the
-//! view's [`Buffer`](crate::buffer::Buffer). Resolving or moving a cursor
-//! therefore requires the buffer that owns its marks.
+//! A [`View`](crate::view::View) holds its cursors, and the view's
+//! [`Buffer`](crate::buffer::Buffer) holds their marks. Resolving or moving a
+//! cursor therefore requires the buffer that owns its marks.
 
 use crate::buffer::Buffer;
 use crate::error::Result;
@@ -68,9 +68,10 @@ impl ResolvedCursor {
 /// A snapshot of a view's cursor set at a point in time.
 ///
 /// Undo/redo capture this for the acting view before and after an edit group
-/// (DESIGN §7) and replay it onto the view when navigating history. Restoring a
-/// snapshot is what reconstructs a caret that moved for command reasons mark
-/// remapping alone cannot reproduce (e.g. "delete word, then jump home").
+/// (DESIGN §7) and replay it onto the view when navigating history. Some
+/// commands move a caret in ways that mark remapping alone cannot reproduce
+/// (e.g. "delete word, then jump home"), and restoring a snapshot is what puts
+/// such a caret back.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CursorSnapshot {
     /// Resolved cursors in display order.
@@ -104,7 +105,7 @@ impl Cursor {
     pub fn from_resolved(buffer: &mut Buffer, resolved: &ResolvedCursor) -> Result<Self> {
         let anchor = buffer.create_mark(resolved.anchor, Bias::After)?;
         // Anchor and head can differ (the selection API takes both from the
-        // caller), so the head can fail while the anchor succeeded — free the
+        // caller), so the head can fail while the anchor succeeded. Free the
         // anchor rather than leak it.
         let head = match buffer.create_mark(resolved.head, Bias::After) {
             Ok(head) => head,

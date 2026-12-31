@@ -1,24 +1,24 @@
 //! Display-column math (G4-2, docs/text-units.org TU-7).
 //!
-//! `CursorMarker.column` on the wire is a char-scalar count — the documented
+//! `CursorMarker.column` on the wire is a char-scalar count, the documented
 //! render-coordinate approximation of a grapheme column (see `docs/tui.org`
-//! G4-2). How many terminal cells that many chars actually occupies is
-//! terminal knowledge, not editor knowledge, and the answer here is exactly
-//! the painter's: the text goes through ratatui's `Paragraph`, whose line
-//! truncator keeps one symbol per extended grapheme cluster, sized by the
-//! cluster's string width — combining marks add nothing, CJK and emoji
-//! sequences take two — and drops only zero-width clusters. Summing
-//! per-scalar widths instead put the caret up to six cells right of a ZWJ
-//! emoji family. `Paragraph` would hand a control character to the terminal
-//! as it is, so what reaches it is not always the text ([`painted`]): a
-//! control is spelled out (`^[`, `<9b>`) and takes the cells of its spelling,
-//! and `\t` is expanded to the next stop of the client's tab width
-//! (docs/documentation_and_polish.org DP-15), so a tab's cells depend on the
-//! column it starts at, and every function here takes the tab width to agree
-//! with that expansion. The conversion — and its inverse, for mapping a mouse
-//! click's screen column back to a char column — lives here, client-side,
-//! rather than on the wire. `render_text` keeps style-span edges on cluster
-//! boundaries so the painter never splits a cluster these sums count whole.
+//! G4-2). How many terminal cells that many chars occupy is terminal knowledge,
+//! not editor knowledge, and the answer here matches the painter's. The text
+//! goes through ratatui's `Paragraph`, whose line truncator keeps one symbol
+//! per extended grapheme cluster, sized by the cluster's string width
+//! (combining marks add nothing, CJK and emoji sequences take two), and drops
+//! only zero-width clusters. Summing per-scalar widths instead would put the
+//! caret up to six cells right of a ZWJ emoji family. `Paragraph` would hand a
+//! control character to the terminal as it is, so what reaches it is not always
+//! the text ([`painted`]). A control is spelled out (`^[`, `<9b>`) and takes
+//! the cells of its spelling. `\t` is expanded to the next stop of the client's
+//! tab width (docs/documentation_and_polish.org DP-15), so a tab's cells depend
+//! on the column it starts at, and every function here takes the tab width to
+//! agree with that expansion. The conversion, and its inverse for mapping a
+//! mouse click's screen column back to a char column, is done here on the
+//! client and not on the wire. `render_text` keeps style-span edges on cluster
+//! boundaries so the painter never splits a cluster that these sums count
+//! whole.
 
 use std::borrow::Cow;
 
@@ -28,8 +28,8 @@ use unicode_width::UnicodeWidthStr;
 /// The cells one cluster paints when it starts at display column `col`: a
 /// tab reaches the next multiple of `tab_width`, anything else the string
 /// width of what [`painted`] writes for it. A `tab_width` of 0 is treated as
-/// 1 (every column is a stop) so the math never divides by zero; the flag
-/// clamps to 1..16 long before this.
+/// 1 (every column is a stop) so the math never divides by zero; the flag is
+/// clamped to 1..16 long before this.
 pub(crate) fn cluster_width(cluster: &str, col: usize, tab_width: u16) -> usize {
     if cluster == "\t" {
         let stop = usize::from(tab_width.max(1));
@@ -66,7 +66,7 @@ pub(crate) fn painted_line(line: &str, tab_width: u16) -> String {
 
 /// The display width, in terminal cells, of the first `char_col` chars of
 /// `text`, with tabs expanded to stops of `tab_width`. A column inside a
-/// cluster counts the whole cluster — the caret sits after the glyph it
+/// cluster counts the whole cluster, so the caret sits after the glyph it
 /// would split. Saturates into `u16` (a terminal row is never wider than
 /// that).
 pub(crate) fn display_column(text: &str, char_col: u64, tab_width: u16) -> u16 {
@@ -86,9 +86,9 @@ pub(crate) fn display_column(text: &str, char_col: u64, tab_width: u16) -> u16 {
 /// The inverse of [`display_column`]: the char column of the cluster whose
 /// cell span contains `display_x`, for mapping a mouse click's screen column
 /// back to a char column. Any cell of a cluster targets the cluster's first
-/// char, so a click never lands inside one — every cell of an expanded tab
+/// char, so a click never lands inside one, and every cell of an expanded tab
 /// or a spelled-out control targets it. A cluster with no cells (a lone
-/// combining mark) is never the target — the click lands on the next cluster
+/// combining mark) is never the target: the click lands on the next cluster
 /// that paints. Past the line's total display width, returns the line's total
 /// char count (the end-of-line position).
 pub(crate) fn char_column_at(text: &str, display_x: u16, tab_width: u16) -> u64 {

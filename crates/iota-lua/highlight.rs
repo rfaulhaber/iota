@@ -32,8 +32,8 @@ pub struct LineSpan {
     pub style: u32,
 }
 
-/// How a run is underlined, engine-side (mirrors the protocol's kind set —
-/// GU-1 — without importing it).
+/// How a run is underlined, engine-side (mirrors the protocol's kind set,
+/// GU-1, without importing it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UnderlineKind {
     Line,
@@ -61,8 +61,8 @@ pub struct StyleDef {
 const RANGE_TAIL_THRESHOLD: usize = 256;
 
 /// VM-wide style interner. Id 0 is reserved for the client-default style, so
-/// interned entries start at 1. The log is append-only — `all[i]` is id
-/// `i + 1` — so each connection can track its own high-water mark and ask
+/// interned entries start at 1. The log is append-only (`all[i]` is id
+/// `i + 1`), so each connection can track its own high-water mark and ask
 /// for everything interned since its last look via [`styles_since`],
 /// independently of what any other connection has already seen (HL-4).
 /// Growth is bounded in practice: styles come from theme policy resolving a
@@ -97,9 +97,9 @@ struct LangHighlight {
 struct Highlighter {
     root: LangHighlight,
     /// Highlight state per injected-language layer, resolved lazily the first
-    /// time a layer of that language is seen in [`refresh`] (TS7-5 — `&Lua` is
-    /// in hand there, not in [`line_spans`]). `None` marks a language whose
-    /// grammar ships no highlights query: its layer renders root-styled.
+    /// time a layer of that language is seen in [`refresh`] (TS7-5: `&Lua` is
+    /// available there but not in [`line_spans`]). `None` marks a language
+    /// whose grammar ships no highlights query: its layer renders root-styled.
     layers: HashMap<String, Option<LangHighlight>>,
     /// Line → spans, valid only for the buffer version stamped below.
     cache: HashMap<usize, Vec<LineSpan>>,
@@ -130,10 +130,10 @@ fn with_store<R>(lua: &Lua, f: impl FnOnce(&mut HighlightStore) -> R) -> R {
 }
 
 /// Build highlight state for `id` after a language attach. A language with
-/// no bundled highlights query gets no highlighter — spans fall back to the
-/// default style, feature-testably. Raises on a malformed theme spec
-/// (programmer error); policy being absent entirely (core Lua not loaded)
-/// just resolves nothing.
+/// no bundled highlights query gets no highlighter, so its spans fall back to
+/// the default style, and callers can feature-test for that. Raises on a
+/// malformed theme spec (programmer error); policy being absent entirely
+/// (core Lua not loaded) just resolves nothing.
 pub(crate) fn attach(lua: &Lua, id: BufferId, language: &str) -> mlua::Result<()> {
     // A reparse of the previous attachment has nothing left to finish.
     syntax_jobs::forget(lua, id);
@@ -213,10 +213,10 @@ fn resolve_styles(lua: &Lua, query: &CompiledQuery) -> mlua::Result<HashMap<Stri
 }
 
 /// Resolve one theme group name to an interned style id through Lua policy
-/// (`iota.syntax.style_for_group`) — the non-capture resolution path overlays
-/// ride (docs/search.org §5): same registry, same style-table push, no query
-/// vocabulary. `None` when policy or the group is absent — the span then
-/// degrades to unpainted, like an unmapped capture.
+/// (`iota.syntax.style_for_group`). Overlays use this path for styles that do
+/// not come from captures (docs/search.org §5): same registry, same
+/// style-table push, no query vocabulary. `None` when policy or the group is
+/// absent, and the span then degrades to unpainted, like an unmapped capture.
 pub fn style_for_group(lua: &Lua, group: &str) -> mlua::Result<Option<u32>> {
     let Some(func) = policy_style_for_group(lua) else {
         return Ok(None);
@@ -237,7 +237,7 @@ fn policy_style_for_group(lua: &Lua) -> Option<Function> {
 
 /// Create the VM-wide style registry ahead of any interning. Every intern
 /// path below can still create it lazily, but a lazy creation runs
-/// `set_app_data`, which panics while *any* app data is borrowed — and a
+/// `set_app_data`, which panics while *any* app data is borrowed, and a
 /// render resolves styles between editor borrows. Installing the registry at
 /// bootstrap makes that path unreachable in a served runtime; the lazy
 /// fallback remains for bare fixtures that skip the install.
@@ -248,7 +248,7 @@ pub fn install(lua: &Lua) {
 }
 
 /// Intern one style through the VM-wide registry, creating it on first use
-/// (the same lazy-init dance `resolve_styles` performs for its batch).
+/// (lazily, as `resolve_styles` does for its batch).
 fn intern(lua: &Lua, def: StyleDef) -> u32 {
     if let Some(mut registry) = lua.app_data_mut::<StyleRegistry>() {
         return registry.intern(def);
@@ -261,7 +261,7 @@ fn intern(lua: &Lua, def: StyleDef) -> u32 {
 
 /// Resolve highlight state for an injected-language layer (TS7-5), the cold
 /// path taken once per language on first sight. `None` when the language ships
-/// no highlights query, or when policy resolution fails — the layer then
+/// no highlights query, or when policy resolution fails; the layer then
 /// renders root-styled rather than aborting a render (`refresh` cannot raise).
 fn resolve_layer(lua: &Lua, language: &str) -> Option<LangHighlight> {
     let source = iota_treesitter::highlights_query(language)?;
@@ -334,7 +334,7 @@ fn parse_hex(hex: &str) -> Option<(u8, u8, u8)> {
 
 /// Sync `id`'s tree and invalidate cached spans against `damage` (the render
 /// damage the caller drained) plus the reparse's changed lines. Returns the
-/// *extra* damage — lines whose highlighting changed without a text edit —
+/// *extra* damage (lines whose highlighting changed without a text edit)
 /// for the caller to merge into its delta (HL-2, HL-5). Cheap no-op for
 /// buffers with no syntax attached.
 ///
@@ -373,7 +373,7 @@ pub fn refresh(lua: &Lua, id: BufferId, damage: &Damage) -> Damage {
         Some(Ok(version)) => {
             let changed = syn.take_changed_lines();
             // Windows may hold this version already, drawn from an older
-            // structure or, with no version, unstyled for want of any.
+            // structure, or unstyled if there was no version yet.
             let drawn = hl.version.is_none_or(|drawn| drawn == version);
             if (late || drawn) && !repaint && changed != ChangedLines::Ranges(Vec::new()) {
                 bump_epoch(lua, id);
@@ -510,14 +510,14 @@ pub fn styles_since(lua: &Lua, mark: u32) -> (Vec<(u32, StyleDef)>, u32) {
 /// default style. A whole line is resent whenever anything on it changes, so
 /// its styled runs are a per-keystroke cost of querying, encoding, decoding
 /// and drawing. Measured on one-line JSON of 100 KB to 1 MB: 7–8 ms to render
-/// and encode, half a frame, against 13–15 ms at twice this and no bound
-/// without it. Only generated and minified text has such lines.
+/// and encode, half a frame, against 13–15 ms at twice this cap, and no bound
+/// without a cap. Only generated and minified text has such lines.
 const STYLED_LINE_MAX: usize = 32 * 1024;
 
 /// Spans for the missing lines: the root's captures first, then each injected
 /// layer's over its intersecting lines (TS7-6). One query run per source over
 /// each stretch of lines; captures are clamped per intersecting line and
-/// painted in result order, later paint winning (HL-6) — so layer spans
+/// painted in result order, later paint winning (HL-6), so layer spans
 /// override the root's `@none` fence interiors with no new paint machinery.
 fn compute_lines(
     syn: &Syntax,
@@ -596,7 +596,7 @@ fn paint_captures(
         // @text.literal` over the whole block *and* `(code_fence_content)
         // @none` over the interior; without honoring @none the outer literal
         // leaks onto the interior, so it would never be bare for a layer to
-        // repaint (TS7-6) — and an unknown-language fence would render literal
+        // repaint (TS7-6). An unknown-language fence would also render literal
         // rather than plain.
         let style = if capture.name == "none" {
             None
@@ -631,10 +631,11 @@ pub struct Paint {
 
 /// Lay `paints` over `spans` in order: each covers whatever it overlaps, so
 /// the latest paint wins and earlier ones survive where nothing covers them.
-/// The HL-6 merge primitive — shared by capture painting (root, then injection
-/// layers), diagnostics and the server's view-overlay pass (docs/search.org
-/// §5), so the merge stays one code path. `spans` must be disjoint; the result
-/// is disjoint and ascending. Touching runs of one style are left separate.
+/// This is the HL-6 merge primitive, shared by capture painting (root, then
+/// injection layers), diagnostics and the server's view-overlay pass
+/// (docs/search.org §5), so the merge stays one code path. `spans` must be
+/// disjoint; the result is disjoint and ascending. Touching runs of one style
+/// are left separate.
 ///
 /// One sweep over the starts, with the paints covering the current position in
 /// a heap: O(n log n) however many of them share a line.
@@ -656,7 +657,7 @@ pub fn paint_all(spans: &mut Vec<LineSpan>, paints: &[Paint]) {
 
     spans.clear();
     // The indices of the paints covering `at`, latest on top. One that ended
-    // is dropped when it surfaces.
+    // is dropped when it reaches the top.
     let mut covering: BinaryHeap<usize> = BinaryHeap::new();
     let mut upcoming = by_start.into_iter().peekable();
     let mut at = 0;
@@ -992,7 +993,7 @@ mod tests {
         assert_ne!(fn_kw.style, name.style, "keyword and function differ");
 
         // The layer's `fn` shares the VM-wide keyword style with a real rust
-        // buffer — proof the injected layer resolves the same theme policy.
+        // buffer: the injected layer resolves the same theme policy.
         let rust = attach_and_spans(&runtime, "fn other() {}\n", "rust", 0);
         let rust_kw = rust
             .iter()

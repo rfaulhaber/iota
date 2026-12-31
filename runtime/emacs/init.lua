@@ -3,16 +3,15 @@
 --
 -- Opt-in like vim and cua (keymap-state-mode.org §13): loaded on top of
 -- runtime/core + runtime/base with `require("emacs")`. It redefines the
--- `insert` state and stays there — prefixes (`C-x`, `C-c`, `M-g`, `C-h`) are
+-- `insert` state and stays in it. Prefixes (`C-x`, `C-c`, `M-g`, `C-h`) are
 -- trie nodes that wait forever, the ESC map mirrors every `M-` binding, the
 -- universal argument is package state (K-9), the region is a selection the
 -- server paints (K-10), the kill ring is policy over the register store
--- (K-12), and `last-command` is bookkeeping the package keeps for itself
--- (K-11). Nothing here patches Rust; nothing leaks into iota.keymap.base.
+-- (K-12), and the package does its own `last-command` bookkeeping (K-11). It
+-- changes no Rust code and adds nothing to iota.keymap.base.
 --
--- v1 gaps, stated: `C-l` recenter waits for a scroll primitive; no
--- rectangles or registers (`C-x r`); `M-t` transpose-words and `C-x C-o` are
--- unbound.
+-- v1 gaps: `C-l` recenter waits for a scroll primitive; no rectangles or
+-- registers (`C-x r`); `M-t` transpose-words and `C-x C-o` are unbound.
 
 -- ── Per-view bookkeeping ─────────────────────────────────────────────────────
 
@@ -34,7 +33,7 @@ end, { id = "emacs.view-closed" })
 -- (or `M-<digit>` / `C-<digit>` on their own) accumulate a literal count.
 -- `arg(ctx)` hands the value to the command that consumes it and clears it;
 -- a key that *feeds* the argument is marked `keeps_arg` so the wrapper
--- below leaves it standing.
+-- below does not clear it.
 
 -- The keymap engine's own limit on a count.
 local ARG_MAX = 99999999
@@ -62,7 +61,8 @@ local function feed_digit(ctx, digit)
   iota.status("C-u " .. tostring(args[id].value) .. "-")
 end
 
--- The pending argument (or `default`), consumed; its echo goes with it.
+-- The pending argument (or `default`). Consumes the argument and clears its
+-- echo.
 local function arg(ctx, default)
   local id = ctx.view:id()
   local a = args[id]
@@ -82,8 +82,8 @@ local function repeated(ctx, step)
   end
 end
 
--- `text` as many times as the argument says; nil, with a message, when that is
--- more than an insertion should be.
+-- `text` as many times as the argument says; nil, with a message, when the
+-- result would exceed REPEAT_MAX.
 local function repeated_text(ctx, text)
   local n = arg(ctx, 1)
   if n * #text > REPEAT_MAX then
@@ -164,11 +164,11 @@ local function cmd(name, fn, opts)
     if not opts.keeps_arg then args[id], last[id] = nil, name end
   end
   -- A free name is registered with this wrapper as its body and the key
-  -- binds it by name. A name already taken — by a core command, or by an
-  -- earlier key bound to the same emacs name — keeps that definition, and
-  -- this key stays a closure over its own wrapper, described as the name
-  -- is unless the key says otherwise (the K-3 rule by hand, since a
-  -- closure has no name for it to follow).
+  -- binds it by name. A name already taken (by a core command, or by an
+  -- earlier key bound to the same emacs name) keeps that definition, and
+  -- this key stays a closure over its own wrapper. It takes the name's
+  -- description unless the key gives its own. This applies the K-3 rule by
+  -- hand, since a closure has no name for the rule to follow.
   if iota.command.__defs[name] == nil then
     iota.command.define(name, run, { desc = opts.desc })
     return { run = name, desc = opts.desc }
@@ -282,7 +282,8 @@ local function paragraph_backward(buf, head, count)
   return buf:line_to_byte(line), false
 end
 
--- Pages: the view's height (a closure over `ctx.view`, the vim page seam).
+-- Pages: the view's height (a closure over `ctx.view`, as in vim's page
+-- motions).
 local function page(view, down)
   return function(buf, head, count)
     local height = math.max(view:viewport().height - 2, 1)
@@ -290,9 +291,9 @@ local function page(view, down)
   end
 end
 
--- `m` is the motion closure, or — under `opts.factory` — a function of
--- `ctx` that builds it per invocation: the page motions need the view's
--- height, which no motion signature carries.
+-- `m` is the motion closure. Under `opts.factory` it is instead a function of
+-- `ctx` that builds the closure per invocation, because the page motions need
+-- the view's height, which is not part of the motion signature.
 local function motion(name, m, opts)
   return cmd(name, function(ctx)
     local n = arg(ctx, 1)
@@ -309,7 +310,7 @@ end
 -- ── The mark and the region (K-10) ───────────────────────────────────────────
 
 local function set_mark(ctx)
-  -- `C-u C-SPC`: pop the mark ring — the window's jump list (KS-8).
+  -- `C-u C-SPC`: pop the mark ring, which is the window's jump list (KS-8).
   if args[ctx.view:id()] then
     arg(ctx, nil)
     if not iota.jumps.back(ctx) then iota.message("No mark set in this buffer") end
@@ -350,8 +351,9 @@ local function has_region(ctx)
 end
 
 -- ── The kill ring (K-12) ─────────────────────────────────────────────────────
--- A package-local ring whose head mirrors into the unnamed register and the
--- system clipboard (cua's write-through), so a kill here pastes anywhere.
+-- A package-local ring whose head is copied to the unnamed register and the
+-- system clipboard (cua's write-through), so killed text can be pasted
+-- anywhere.
 -- Consecutive kills append (or prepend, for backward kills) to one entry. A
 -- kill is charwise even when it ends in a newline, so a yank puts back exactly
 -- the text killed.
@@ -369,7 +371,8 @@ local function push_kill(ctx, slots, backward)
   local head = ring.entries[#ring.entries]
   if head and KILLS[last[id]] then
     -- Append to the entry the previous kill made (prepend for a backward
-    -- kill), slot by slot; a slot-count mismatch joins first.
+    -- kill), slot by slot; if the slot counts differ, each side is first
+    -- joined into one slot.
     if #head.slots ~= #slots then
       head.slots = { table.concat(head.slots, "\n") }
       slots = { table.concat(slots, "\n") }
@@ -481,8 +484,9 @@ local function backward_kill_word(ctx)
   end, true)
 end
 
--- Insert `entry` at every caret (slot i → cursor i, else joined) and remember
--- the inserted spans as marks so `M-y` can replace them.
+-- Insert `entry` at every caret (slot i goes to cursor i if the counts match;
+-- otherwise all slots are joined) and remember the inserted spans as marks so
+-- `M-y` can replace them.
 local function insert_entry(ctx, entry)
   local id = ctx.view:id()
   local old = yanked[id]
@@ -530,8 +534,8 @@ local function yank(ctx)
   insert_entry(ctx, entry)
 end
 
--- `M-y`: only after a yank — replace the yanked text with the next-older
--- entry, rotating.
+-- `M-y`: valid only after a yank. Replaces the yanked text with the next-older
+-- entry, rotating through the ring.
 local function yank_pop(ctx)
   local id = ctx.view:id()
   if last[id] ~= "yank" and last[id] ~= "yank-pop" then
@@ -627,10 +631,10 @@ local function case_word(transform)
       spans[i] = { from = math.max(cur.head, done), to = to }
       done = math.max(done, to)
     end
-    -- A case mapping may change the length, so each caret has to ride the
-    -- edits: last span first, the new text inserted behind the old before the
-    -- old is deleted, which ends the caret at its own span's end even where
-    -- the next span starts there.
+    -- A case mapping may change the length, so each caret has to be moved by
+    -- the edits. Spans are edited last first, and the new text is inserted
+    -- after the old before the old is deleted, which leaves the caret at its
+    -- own span's end even where the next span starts there.
     local edits, carets = {}, {}
     for i = #spans, 1, -1 do
       local from, to = spans[i].from, spans[i].to
@@ -644,7 +648,8 @@ local function case_word(transform)
   end
 end
 
--- Every word in `s` capitalized, a word being what the motions take it to be.
+-- Every word in `s` capitalized, with words defined as the motions define
+-- them.
 local function capitalize(s)
   local out, word = {}, {}
   local function flush()
@@ -688,12 +693,12 @@ end
 
 -- ── Files, buffers, windows, search, help ────────────────────────────────────
 
--- `write-file` is `save` under a path read in the command line, the
--- buffer's own path as the default (docs/commands.org §7). The shared `save`
--- command owns the rest: the overwrite question for a file that already
--- exists (async-loop.org §8.5) and the `buffer-save` hook. `M-%` and `C-x b`
--- bind the shared `replace-interactive` and `buffer` outright; their prompts
--- are the commands' own.
+-- `write-file` is `save` with a path read in the command line, defaulting to
+-- the buffer's own path (docs/commands.org §7). The shared `save` command
+-- handles the rest: the overwrite question for a file that already exists
+-- (async-loop.org §8.5) and the `buffer-save` hook. `M-%` and `C-x b` bind
+-- the shared `replace-interactive` and `buffer` directly, and use those
+-- commands' own prompts.
 iota.command.define("write-file", function(ctx, path)
   iota.command.run(ctx, "save", { path })
 end, {
@@ -783,8 +788,9 @@ local keymaps = {
   ["C-M-s"]     = cmd("isearch-forward-regexp", function(ctx) iota.search.start(ctx, { direction = "forward", regex = true, prefix = "Regexp I-search: " }) end, { keeps_mark = true, desc = "Incremental regexp search forward" }),
   ["C-M-r"]     = cmd("isearch-backward-regexp", function(ctx) iota.search.start(ctx, { direction = "backward", regex = true, prefix = "Regexp I-search backward: " }) end, { keeps_mark = true, desc = "Incremental regexp search backward" }),
   ["M-%"]       = { run = "replace-interactive", desc = "Replace matches one at a time" },
-  -- M-x keeps the argument: `C-u 3 M-x forward-char` is the count's command
-  -- (docs/commands.org §7), consumed when that command runs.
+  -- M-x keeps the argument: in `C-u 3 M-x forward-char` the count is for
+  -- `forward-char` (docs/commands.org §7) and is consumed when that command
+  -- runs.
   ["M-x"]       = cmd("execute-extended-command", function(ctx) iota.commandline.enter(ctx, "M-x ") end, { keeps_arg = true, keeps_mark = true, desc = "Run a command by name" }),
   -- Prefix maps: wait forever (timeout = false on the state).
   ["C-x"] = {
@@ -853,10 +859,10 @@ iota.state.define("insert", {
   keymaps = keymaps,
 })
 
--- `C-s` / `C-r` inside a search continue it — the search state's own map
--- gains the two keys (the `search-next`/`search-prev` commands act on the
+-- `C-s` / `C-r` inside a search continue it: the search state's own map
+-- gains the two keys. The `search-next`/`search-prev` commands act on the
 -- accepted search, so the in-session step is the state's history-free
--- accept-and-restart: accept, then start again in that direction).
+-- accept-and-restart (accept, then start again in that direction).
 do
   local search = iota.state.__defs.search
   if search and search.keymaps then
@@ -879,5 +885,5 @@ do
   end
 end
 
--- One-time legend, the cua precedent (G2-6).
+-- One-time key legend, as in cua (G2-6).
 iota.status("C-x C-s save · C-x C-f open · C-s search · C-x C-c quit · C-h k describe key")

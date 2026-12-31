@@ -69,7 +69,7 @@ pub enum ClientNotification {
 pub enum ClientResponse {
     /// Answer to [`ServerRequest::ClipboardRead`]; `None` if unavailable.
     Clipboard { text: Option<String> },
-    /// Answer to [`ServerRequest::Prompt`]; `None` if the user cancelled.
+    /// Answer to [`ServerRequest::Prompt`]; `None` if the user canceled.
     Prompt { answer: Option<String> },
     /// Acknowledgement for a request with no return payload (e.g. a write).
     Ack,
@@ -98,7 +98,7 @@ pub enum ServerNotification {
     LayoutUpdate(Layout),
     /// A view's buffer identity (G5-3): emitted immediately before the next
     /// render message whenever it differs from what this connection was last
-    /// told for that view — including the very first render.
+    /// told for that view, including the very first render.
     ViewInfo(ViewInfo),
     /// Show or refresh a view's server-painted panel (docs/completion.org
     /// CP-1). Added in (2, 1); suppressed on connections that negotiated an
@@ -112,8 +112,8 @@ pub enum ServerNotification {
 
 /// A server-initiated request expecting a [`ClientResponse`] (DESIGN §6.2).
 ///
-/// Used for affordances only the client owns: system clipboard access and modal
-/// prompts when the client renders the modal UI.
+/// Used for things only the client can do: access to the system clipboard, and
+/// modal prompts when the client renders the modal UI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ServerRequest {
     /// Read the system clipboard / a named register from the focused client.
@@ -150,7 +150,7 @@ pub struct HelloResult {
 /// A flat description of the client's window layout (DESIGN §2.1).
 ///
 /// A list of rectangular windows, each showing one view, plus which view holds
-/// focus (G3-3) — a multi-window client places its hardware cursor there. The
+/// focus (G3-3). A multi-window client places its hardware cursor there. The
 /// split-*tree* stays server-side Lua policy; the wire carries only rectangles.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Layout {
@@ -171,7 +171,7 @@ pub struct Window {
 
 /// A view's buffer identity (G5-3): the buffer's full path, or `None` for a
 /// scratch buffer. How to display it (basename, full path, a title bar, …)
-/// is client policy — the wire only carries the fact.
+/// is client policy; only the path is sent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewInfo {
     pub view: ViewId,

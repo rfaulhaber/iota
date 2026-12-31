@@ -2,15 +2,15 @@
 //!
 //! These run in the background domain (tokio worker threads). The interactive
 //! path never calls them directly; they are the job bodies behind the
-//! dispatcher's `io` yield effect (`docs/async-loop.org` §8) — a command
+//! dispatcher's `io` yield effect (`docs/async-loop.org` §8): a command
 //! parks at the yield, the scheduler runs the future, and the completion
 //! resumes the coroutine on the main thread.
 //!
-//! The functions are intentionally narrow: load constructs a `Buffer`, save
-//! transcribes one to disk atomically — refusing, unless forced, a file that
-//! changed on disk since the buffer recorded it (`docs/async-loop.org` §8.5).
+//! The functions are narrow: load constructs a `Buffer`, and save transcribes
+//! one to disk atomically. Unless forced, save refuses a file that changed on
+//! disk since the buffer recorded it (`docs/async-loop.org` §8.5).
 //! Higher-level concerns (where to save, when to save, what to do on failure)
-//! live in Lua.
+//! are handled in Lua.
 
 use std::time::SystemTime;
 
@@ -20,15 +20,15 @@ use crate::buffer::Buffer;
 use crate::encoding;
 use crate::error::{Error, Result};
 
-/// What a buffer believes about the file it was read from or last written
+/// What a buffer recorded about the file it was read from or last written
 /// to (docs/async-loop.org §8.5, F1-1): enough of the metadata to notice
-/// that another program wrote the file since. Recorded by [`load_buffer`]
+/// that another program has written the file since. Recorded by [`load_buffer`]
 /// before the read and by [`write_atomic`] from the temp file it renames
 /// into place (F1-2); compared by the write before it replaces the target
 /// (F1-3).
 ///
 /// Mtime alone misses a same-size rewrite within one timestamp tick; the
-/// size and, on Unix, the device/inode pair close most of that hole.
+/// size and, on Unix, the device/inode pair close most of that gap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileIdentity {
     modified: Option<SystemTime>,
@@ -78,9 +78,9 @@ impl FileIdentity {
     }
 
     /// Parse [`to_header`](Self::to_header)'s form; `None` for anything else.
-    /// A Unix build needs the device and inode — without them the identity
-    /// could never compare equal to a stat's — and any other build ignores
-    /// them.
+    /// A Unix build needs the device and inode, because without them the
+    /// identity could never compare equal to a stat's. Any other build
+    /// ignores them.
     pub fn from_header(field: &str) -> Option<Self> {
         let mut parts = field.split(',');
         let modified = match parts.next()? {
@@ -138,7 +138,7 @@ fn parse_header_time(text: &str) -> Option<SystemTime> {
 /// What a save expects to find at its target before replacing it (F1-3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Expected {
-    /// Replace whatever is there — a forced save.
+    /// Replace whatever is there: a forced save.
     Any,
     /// This file, which an earlier attempt was refused over and the user then
     /// agreed to replace, read-only or not. The answer is about the file they
@@ -197,9 +197,10 @@ fn check_expected(
 /// its metadata, without being opened.
 pub async fn load_buffer(path: &Utf8Path) -> Result<Buffer> {
     // The identity is taken *before* the bytes (F1-2): a foreign write landing
-    // between the two calls then pairs new bytes with an old identity — a
-    // spurious conflict on the next save, never a silent overwrite. Symlinks
-    // are followed, since the referent is what a save's rename replaces.
+    // between the two calls then pairs new bytes with an old identity, which
+    // causes a spurious conflict on the next save but never a silent
+    // overwrite. Symlinks are followed, since the referent is what a save's
+    // rename replaces.
     let metadata = fs_err::tokio::metadata(path).await?;
     if metadata.is_dir() {
         return Err(refuse(format!("{path} is a directory")));
@@ -253,15 +254,15 @@ pub async fn save_buffer(buffer: &mut Buffer, force: bool) -> Result<()> {
 /// # The save contract (Unix)
 ///
 /// A rename replaces a directory entry, so an atomic write is only safe as a
-/// *save* if it reproduces what the entry it replaces described. This function
-/// is the single choke point where that is decided — every save in the editor
-/// reaches it — and it holds to:
+/// *save* if it reproduces what the entry it replaces described. Every save
+/// in the editor goes through this function, so it is the one place where that
+/// is decided. The rules:
 ///
 /// - **An existing regular file keeps its permission bits** (`mode & 0o777`),
-///   set on the temp file before the rename so the mode lands with the
-///   content. The setuid, setgid and sticky bits are deliberately dropped: a
-///   text editor rewriting a file's contents must not carry privilege
-///   annotations onto bytes the user just changed.
+///   set on the temp file before the rename, so the mode takes effect
+///   together with the content. The setuid, setgid and sticky bits are
+///   deliberately dropped: a text editor rewriting a file's contents must not
+///   carry privilege annotations onto bytes the user just changed.
 /// - **An existing regular file keeps its owner and group** as far as the
 ///   process may set them. The group decides who the middle digit of the mode
 ///   admits: `0o640` under another group hands the file to different readers.
@@ -275,9 +276,9 @@ pub async fn save_buffer(buffer: &mut Buffer, force: bool) -> Result<()> {
 ///   unless the write is forced (`Expected::Any`) or the user agreed to
 ///   replace that very file (`Expected::Agreed`). The rename itself needs
 ///   only the directory, so without the check a read-only file would be
-///   replaced unasked. The kernel is asked, by opening the file for writing,
-///   since the mode bits say nothing of ACLs, immutable flags or root. A
-///   forced write keeps the read-only mode.
+///   replaced unasked. The check asks the kernel, by opening the file for
+///   writing, because the mode bits say nothing about ACLs, immutable flags
+///   or root. A forced write keeps the read-only mode.
 /// - **A symlink is followed, never replaced.** The link resolves through
 ///   `canonicalize`, the temp file is created beside the *referent* (same
 ///   filesystem, so the rename cannot fail with `EXDEV`), and the referent's
@@ -286,15 +287,16 @@ pub async fn save_buffer(buffer: &mut Buffer, force: bool) -> Result<()> {
 /// - **A new file is created like any other new file**: mode `0o666` filtered
 ///   by the process umask, never the `0o600` a bare temp file would carry.
 /// - **Anything else is refused**: a directory, fifo, socket or device target
-///   errs rather than being renamed over, and a metadata error propagates
-///   rather than falling back to a default mode.
+///   returns an error rather than being renamed over, and a metadata error
+///   propagates rather than falling back to a default mode.
 /// - **Hard links are not preserved.** The rename detaches the target from any
-///   other name sharing its inode, which then keeps the old contents — the
-///   same trade vim makes by default. Durability and atomicity are worth more
+///   other name sharing its inode, which then keeps the old contents. Vim
+///   makes the same trade by default. Durability and atomicity are worth more
 ///   here than link sharing.
-/// - **The parent directory is fsynced after the rename**, so the rename
-///   itself — not just the bytes — survives a crash. A filesystem that rejects
-///   fsync on a directory is logged, not failed: the save has already landed.
+/// - **The parent directory is fsynced after the rename**, so that the rename
+///   itself survives a crash, not just the bytes. A filesystem that rejects
+///   fsync on a directory is logged and does not fail the save, because the
+///   new file is already in place.
 ///
 /// Non-Unix targets keep the plain temp-and-persist behavior; ownership,
 /// permissions and symlink semantics there are a separate model, and a
@@ -304,11 +306,13 @@ pub async fn save_buffer(buffer: &mut Buffer, force: bool) -> Result<()> {
 /// before it writes anything and again right before the rename, since the
 /// fsync between them can take long enough for another program to write the
 /// file. A mismatch is `Error::ChangedOnDisk` with the target untouched. A
-/// conflict outranks a read-only file: agreeing to replace a read-only file
-/// must not also overwrite a change nobody was told about.
+/// conflict takes precedence over a read-only file: agreeing to replace a
+/// read-only file must not also overwrite a change the user was not told
+/// about.
 ///
 /// Returns the identity of the file it renamed into place, read off the temp
-/// file before the rename so it can describe nobody else's write (F1-2).
+/// file before the rename so it cannot describe another program's write
+/// (F1-2).
 pub async fn write_atomic(
     target: &Utf8Path,
     bytes: Vec<u8>,
@@ -326,9 +330,10 @@ pub async fn write_atomic(
     }
 }
 
-/// [`write_atomic`] for the editor's own state files: no identity to defend
-/// (`Expected::Any`), and on Unix the file lands owner-only (`0o600`) whether
-/// it is new or replaces one, since it holds the user's history and text.
+/// [`write_atomic`] for the editor's own state files: there is no recorded
+/// identity to check against (`Expected::Any`), and on Unix the file is
+/// written owner-only (`0o600`) whether it is new or replaces one, since it
+/// holds the user's history and text.
 pub async fn write_atomic_private(target: &Utf8Path, bytes: Vec<u8>) -> Result<FileIdentity> {
     let target_owned = target.to_owned();
     let join_result = tokio::task::spawn_blocking(move || {
@@ -366,7 +371,7 @@ fn refuse(message: String) -> Error {
     ))
 }
 
-/// Where an atomic write actually lands, and what is there now.
+/// The path an atomic write renames onto, and what is there now.
 #[cfg(unix)]
 struct WriteTarget {
     destination: Utf8PathBuf,
@@ -450,9 +455,9 @@ fn resolve_write_target(target: &Utf8Path) -> Result<WriteTarget> {
 #[cfg(unix)]
 fn sync_parent_dir(dir: &Utf8Path) {
     if let Err(err) = fs_err::File::open(dir).and_then(|handle| handle.sync_all()) {
-        // The rename is already visible; only its survival across a crash is
-        // at stake, and some filesystems simply reject fsync on a directory.
-        // Failing a save that landed would be the worse answer.
+        // The rename is already visible, so only its survival across a crash
+        // is at stake, and some filesystems reject fsync on a directory.
+        // Reporting failure for a save that succeeded would be worse.
         log::warn!("could not flush the directory {dir} after an atomic write: {err}");
     }
 }
@@ -503,7 +508,7 @@ fn keep_ownership(
 }
 
 /// The body of [`write_atomic`]. `synced` runs between the fsync and the last
-/// look at the target: a test's way into that window.
+/// check of the target, so a test can act in that window.
 #[cfg(unix)]
 fn write_atomic_blocking(
     target: &Utf8Path,
@@ -551,9 +556,10 @@ fn write_atomic_blocking(
         (None, None) => None,
     };
     if let Some(mode) = mode {
-        // `Builder::permissions` is filtered by the umask — right for a file
-        // being created, wrong for one whose mode is being reproduced, which
-        // must come back verbatim however restrictive this process's umask is.
+        // `Builder::permissions` is filtered by the umask. That is right for a
+        // file being created and wrong for one whose mode is being
+        // reproduced, which must come back verbatim however restrictive this
+        // process's umask is.
         fs_err::set_permissions(temp.path(), std::fs::Permissions::from_mode(mode))?;
     }
     temp.as_file().sync_all()?;
@@ -563,8 +569,8 @@ fn write_atomic_blocking(
         let now = resolve_write_target(target)?;
         let found = now.existing.map(|file| file.identity);
         check_expected(target, expected, found)?;
-        // A symlink pointed elsewhere meanwhile: the temp file sits beside a
-        // file `target` no longer names.
+        // If the symlink was pointed elsewhere meanwhile, the temp file is
+        // beside a file that `target` no longer names.
         if now.destination != destination {
             return Err(Error::ChangedOnDisk {
                 path: target.to_owned(),
@@ -636,9 +642,10 @@ pub fn create_private_dirs(dir: &Utf8Path) -> std::io::Result<()> {
 }
 
 /// Whether a file can be created in the state directory `dir`, making the
-/// directory if it is missing. Tried rather than looked up: permissions, a
-/// read-only filesystem and a file in the way all answer the same. Synchronous,
-/// for the one caller that needs the answer before going on (a quit, WS-21).
+/// directory if it is missing. This tries the creation instead of inspecting
+/// metadata, so that permissions, a read-only filesystem and a file in the way
+/// all give the same answer. Synchronous, for the one caller that needs the
+/// answer before going on (a quit, WS-21).
 pub fn can_write_private(dir: &Utf8Path) -> bool {
     create_private_dirs(dir).is_ok() && tempfile::NamedTempFile::new_in(dir).is_ok()
 }
@@ -694,7 +701,7 @@ pub enum JournalKind {
     Scratch { root: Option<Utf8PathBuf> },
 }
 
-/// A journal's first line: what the buffer was and what it believed about
+/// A journal's first line: what the buffer was and what it had recorded about
 /// its file, so a recovery restores the metadata as well as the text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JournalHeader {
@@ -769,7 +776,7 @@ impl JournalHeader {
             other => return Err(format!("bad lossy flag {other:?}")),
         };
         // An identity this build cannot compare (another platform's, say)
-        // costs only the disk check; the text is still the journal's.
+        // only loses the disk check. The journal's text is unaffected.
         let identity = match identity {
             "-" => None,
             field => FileIdentity::from_header(field),
@@ -792,11 +799,11 @@ fn malformed(path: &Utf8Path, reason: String) -> Error {
 
 /// Write a journal atomically: a temp file in the same directory, the
 /// header and the text, an fsync of the file, a rename. The directory is
-/// created (owner-only) if missing and the file lands owner-only, since it
-/// holds the user's text. Unlike [`write_atomic`] the directory is not
-/// fsynced after the rename: a journal that loses its last few seconds on
-/// power loss is still a journal (WS-20). A path or root holding a tab or a
-/// newline cannot be written into the one-line header and is refused.
+/// created (owner-only) if missing and the file is written owner-only, since
+/// it holds the user's text. Unlike [`write_atomic`] the directory is not
+/// fsynced after the rename, because losing the last few seconds of a journal
+/// on power loss is acceptable (WS-20). A path or root holding a tab or a
+/// newline cannot be written into the one-line header and is an error.
 pub async fn write_journal(
     path: &Utf8Path,
     header: &JournalHeader,
@@ -1092,8 +1099,8 @@ mod tests {
     #[tokio::test]
     async fn a_new_file_is_created_like_any_other_file() {
         let dir = tempdir();
-        // The control file goes through the ordinary create path, so it
-        // carries whatever this process's umask allows — the mode a save
+        // The control file goes through the ordinary create path, so it has
+        // whatever mode this process's umask allows, which is the mode a save
         // must produce too. Never read or set the umask here: the test
         // process is shared with every other concurrently running test.
         let control = path_in(&dir, "control.txt");
@@ -1247,8 +1254,8 @@ mod tests {
         fs_err::write(&path, b"original").unwrap();
         let mut buf = load_buffer(&path).await.unwrap();
         buf.insert(0, "mine: ").unwrap();
-        // Another program rewrites the file — with a different length, so
-        // the detection cannot hinge on a timestamp tick.
+        // Another program rewrites the file with a different length, so the
+        // detection cannot hinge on a timestamp tick.
         fs_err::write(&path, b"theirs, longer than before").unwrap();
 
         let err = save_buffer(&mut buf, false).await.unwrap_err();
@@ -1396,7 +1403,7 @@ mod tests {
         assert_eq!(fs_err::read(&path).unwrap(), b"theirs");
     }
 
-    /// The second look forgives what the first does: a file deleted
+    /// The second check allows what the first does: a file deleted
     /// meanwhile, and anything at all for a forced write.
     #[test]
     fn a_deletion_or_a_forced_write_passes_the_second_look() {
@@ -1419,7 +1426,7 @@ mod tests {
     }
 
     /// Agreeing to replace a file covers that file and no later one, at both
-    /// looks.
+    /// checks.
     #[tokio::test]
     async fn an_agreed_write_replaces_only_the_file_agreed_to() {
         let dir = tempdir();
@@ -1529,8 +1536,8 @@ mod tests {
         assert!(!buf.is_modified());
     }
 
-    /// One yes covers both reasons for a refusal, so the one that loses
-    /// somebody's text is the one asked about.
+    /// A single confirmation covers both reasons for refusing the save, so the
+    /// user is asked about the one that would lose text.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_conflict_outranks_a_read_only_file() {
@@ -1585,7 +1592,8 @@ mod tests {
         assert_eq!(fs_err::read(&path).unwrap(), b"my original");
     }
 
-    /// A group the process may not set takes its permission bits with it.
+    /// When the process may not set the group, that group's permission bits
+    /// are dropped as well.
     #[cfg(unix)]
     #[test]
     fn a_group_that_cannot_be_kept_loses_its_permissions() {

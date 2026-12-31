@@ -3,11 +3,11 @@
 //! A command is pure Lua and cannot reach the protocol; yet it must be able to
 //! report a status line ("wrote /tmp/x") or a transient message ("unknown
 //! command"), and to drive session lifecycle (leave, stop the server). This is
-//! the minimal surface for that: Lua calls `iota.status(s)` / `iota.message(s)`
+//! the minimal API for that: Lua calls `iota.status(s)` / `iota.message(s)`
 //! / `iota.quit()` / `iota.shutdown()`, the effect is queued in [`UiEffects`]
 //! (stored in the Lua VM's `app_data`), and the server
 //! [`drain`](UiEffects::drain)s the queue after each input, translating status
-//! and message effects into protocol notifications and the lifecycle verbs into
+//! and message effects into protocol notifications and the lifecycle calls into
 //! flow control (P4-19).
 //!
 //! `iota.status` / `iota.message` also take `{ buffer = handle }` to address the
@@ -16,8 +16,8 @@
 //! owner to answer to, and its result belongs to whoever is looking at the
 //! buffer (workspaces_sessions.org WS-18).
 //!
-//! This is deliberately small. The general "commands emit effects" system
-//! (keymap design §8) will subsume it; until then it keeps the server free of
+//! This module is kept small: the general "commands emit effects" system
+//! (keymap design §8) will subsume it. Until then it keeps the server free of
 //! any knowledge of *which* Lua command set a status.
 
 use iota_core::buffer::BufferId;
@@ -51,14 +51,14 @@ pub enum UiEffect {
     Shutdown,
     /// Drop every parked command and orphaned background artifact — the global
     /// C-g sweep (`docs/async-loop.org` §9). The server runs the sweep at the
-    /// end of the segment's tail, after this segment's parks have landed in
-    /// its ownership bookkeeping (CG1-3).
+    /// end of the segment's tail, after this segment's parks have been
+    /// recorded in its ownership bookkeeping (CG1-3).
     CancelPending,
     /// A view's caret shape is now `shape` (P4-25). Which mode gets which shape
-    /// is Lua paradigm policy, so the shape rides as a *string* — `iota-lua`
-    /// stays protocol-type-free; the server parses it to a `CursorShape` and
-    /// warns/skips on an unknown name. Routed like `ModeChanged`: every session
-    /// focused on `view`.
+    /// is Lua paradigm policy, so the shape is passed as a *string*: `iota-lua`
+    /// stays protocol-type-free, and the server parses it to a `CursorShape`
+    /// and warns/skips on an unknown name. Routed like `ModeChanged`: every
+    /// session focused on `view`.
     CursorStyle {
         view: ViewId,
         shape: String,
@@ -159,7 +159,8 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         lua.create_function(|lua, ()| push(lua, UiEffect::Shutdown))?,
     )?;
     // Whether the acting client's leaving ends the server and every buffer
-    // with it. An embedding that never said counts as its own last client.
+    // with it. An embedding that never calls `set_attached` counts as its own
+    // last client.
     iota.set(
         "__quit_stops_server",
         lua.create_function(|lua, ()| {
@@ -289,7 +290,7 @@ pub fn message(lua: &Lua, text: impl Into<String>) -> mlua::Result<()> {
     push(lua, UiEffect::Message(text.into()))
 }
 
-/// The one line of a Lua error worth echoing: its first line, without the
+/// The one line of a Lua error to echo: its first line, without the
 /// `runtime error: ` / `syntax error: ` kind prefix mlua prepends, so what is
 /// left is the chunk name, the line and the message. The traceback that may
 /// follow belongs in the log, not the echo (DP-11).

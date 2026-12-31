@@ -342,7 +342,7 @@ impl Fx {
 // ── The restore-time offer ─────────────────────────────────────────────────
 
 /// A journal equal to the buffer open for its file has nothing to recover: it
-/// is deleted without a question or a word.
+/// is deleted without a question or a message.
 #[tokio::test]
 async fn an_equal_journal_is_deleted_silently_at_restore() {
     let mut fx = fixture().await;
@@ -359,9 +359,9 @@ async fn an_equal_journal_is_deleted_silently_at_restore() {
     assert!(said(&fx.rt).is_empty());
 }
 
-/// Two different journals are one question; `y` puts each journal's text in
-/// its buffer, modified — the open one in place as one undo node, the one
-/// whose file was not open in a buffer of its own.
+/// Two different journals are asked about in one question. `y` puts each
+/// journal's text in its buffer, modified: the open one in place as one undo
+/// node, and the one whose file was not open in a buffer of its own.
 #[tokio::test]
 async fn one_prompt_for_n_buffers_and_yes_recovers_them_all() {
     let mut fx = fixture().await;
@@ -401,7 +401,7 @@ async fn one_prompt_for_n_buffers_and_yes_recovers_them_all() {
     assert_eq!(view_text(&fx.rt, fx.v), DISK, "undo returns the disk text");
 }
 
-/// One journal is one buffer, said in the singular.
+/// With one journal, the prompt and the status say "buffer" in the singular.
 #[tokio::test]
 async fn a_single_journal_is_asked_about_in_the_singular() {
     let mut fx = fixture().await;
@@ -499,8 +499,8 @@ async fn a_scratch_journal_comes_back_as_a_scratch_buffer() {
     assert!(in_workspace);
 }
 
-/// A scratch journal of another workspace's root is not this workspace's to
-/// offer.
+/// A scratch journal of another workspace's root is not offered by this
+/// workspace.
 #[tokio::test]
 async fn another_roots_scratch_journal_is_not_offered() {
     let mut fx = fixture().await;
@@ -618,7 +618,7 @@ async fn cancelling_while_the_prompt_waits_applies_nothing() {
 }
 
 /// A buffer typed into while the prompt waited is skipped, and its journal
-/// kept; the others are still recovered. The skip is said.
+/// kept; the others are still recovered. The skip is reported.
 #[tokio::test]
 async fn a_buffer_typed_into_while_the_prompt_waits_is_skipped() {
     let mut fx = fixture().await;
@@ -670,8 +670,8 @@ async fn a_buffer_closed_while_the_prompt_waits_is_skipped() {
     assert_eq!(fx.text(&b).as_deref(), Some("beta, crashed\n"));
 }
 
-/// A modified open buffer is left alone by the pass: its text is the newer
-/// word, and the journal stays.
+/// A modified open buffer is left alone by the pass: its text is newer, and
+/// the journal stays.
 #[tokio::test]
 async fn a_modified_open_buffer_is_left_alone_at_restore() {
     let mut fx = fixture().await;
@@ -762,8 +762,8 @@ async fn restore_offers_only_the_newest_journal_of_a_file() {
 }
 
 /// A file someone opened while the prompt waited is no longer the file that
-/// was checked: it is skipped, said, and its journal kept — not loaded a
-/// second time into a buffer of its own.
+/// was checked: it is skipped and reported, and its journal is kept. It is
+/// not loaded a second time into a buffer of its own.
 #[tokio::test]
 async fn a_file_opened_while_the_prompt_waits_is_skipped() {
     let mut fx = fixture().await;
@@ -807,7 +807,7 @@ async fn a_file_opened_while_the_prompt_waits_is_skipped() {
 }
 
 /// A journal whose file cannot be loaded (a directory stands there now) is
-/// kept and said; the others are still recovered and counted.
+/// kept and reported; the others are still recovered and counted.
 #[tokio::test]
 async fn a_journal_whose_file_cannot_be_loaded_is_kept() {
     let mut fx = fixture().await;
@@ -890,7 +890,7 @@ async fn edit_offers_a_foreign_journal_by_its_time() {
 }
 
 /// After `y` a save goes through: the recovered buffer is checked against
-/// today's disk, not refused as changed.
+/// the current disk, not refused as changed.
 #[tokio::test]
 async fn a_save_after_recovery_is_not_refused() {
     let mut fx = fixture().await;
@@ -939,7 +939,7 @@ async fn edit_no_keeps_the_journal_and_does_not_ask_again() {
     );
 }
 
-/// A journal equal to the file just loaded is deleted unasked.
+/// A journal equal to the file just loaded is deleted without asking.
 #[tokio::test]
 async fn edit_deletes_an_equal_journal_silently() {
     let mut fx = fixture().await;
@@ -988,7 +988,7 @@ async fn a_switch_to_an_open_buffer_does_not_ask() {
     assert!(journal.exists());
 }
 
-/// Without a state directory there is nothing to offer, and nothing to fail.
+/// Without a state directory nothing is offered and nothing fails.
 #[tokio::test]
 async fn edit_without_a_state_directory_does_not_ask() {
     let mut fx = fixture().await;
@@ -1054,9 +1054,9 @@ async fn a_client_that_left_while_the_edit_prompt_waited_leaves_the_journal_alon
     assert_eq!(fx.text(&a).as_deref(), Some(CRASHED));
 }
 
-/// A journal the buffer no longer fits — it was rebound to another file
-/// while the prompt waited — is refused by the engine; that is said, and the
-/// buffer is left as it was.
+/// A journal that no longer fits its buffer (the buffer was rebound to
+/// another file while the prompt waited) is refused by the engine. The
+/// refusal is reported, and the buffer is left as it was.
 #[tokio::test]
 async fn edit_reports_a_journal_the_buffer_no_longer_fits() {
     let mut fx = fixture().await;
@@ -1092,7 +1092,8 @@ async fn edit_reports_a_journal_the_buffer_no_longer_fits() {
 
 // ── The public surface ─────────────────────────────────────────────────────
 
-/// Every wrapper that parks refuses a context that cannot, and names itself.
+/// Every wrapper that parks raises in a context that cannot park, and the
+/// error names the wrapper.
 #[tokio::test]
 async fn the_parking_wrappers_refuse_a_context_that_cannot_park() {
     let fx = fixture().await;
@@ -1151,8 +1152,8 @@ async fn recover_applies_a_journal_and_leaves_the_buffer_readable() {
     assert!(line.starts_with("typed before"), "{line}");
 }
 
-/// A buffer edited or closed while its journal is being read is refused, not
-/// overwritten or raised on.
+/// Recovery returns an error for a buffer edited or closed while its journal
+/// is being read, without overwriting the buffer or raising.
 #[tokio::test]
 async fn recover_refuses_a_buffer_changed_while_the_journal_is_read() {
     for close in [false, true] {
@@ -1370,8 +1371,8 @@ async fn enter_refuses_a_buffer_with_unsaved_changes() {
     );
 }
 
-/// `recover-discard <path>` deletes that file's foreign journals, all of
-/// them, and no one else's.
+/// `recover-discard <path>` deletes all of that file's foreign journals and
+/// no others.
 #[tokio::test]
 async fn recover_discard_deletes_a_files_journals() {
     let mut fx = fixture().await;
@@ -1500,8 +1501,8 @@ async fn the_setting_keeps_one_buffer_out_of_the_journal() {
     assert!(!jb.exists(), "{:?}", names(&fx.journals()));
 }
 
-/// A results buffer is modified by construction and never the user's work:
-/// it is not journaled, though a buffer that is gets its journal.
+/// A results buffer is always modified but never holds the user's work, so it
+/// is not journaled, while a buffer that does hold work gets its journal.
 #[tokio::test]
 async fn a_results_buffer_is_never_journaled() {
     let mut fx = fixture().await;
@@ -1564,7 +1565,8 @@ async fn the_tick_saves_a_dirty_session_and_not_a_clean_one() {
     );
 }
 
-/// After a failed write the ticks stop trying, and the failure is said once.
+/// After a failed write the ticks stop trying, and the failure is reported
+/// once.
 #[tokio::test]
 async fn the_tick_stops_after_a_failed_write() {
     let mut fx = fixture().await;
@@ -1595,7 +1597,7 @@ async fn the_tick_stops_after_a_failed_write() {
     );
 }
 
-/// A write still landing is retried at the next tick without a word.
+/// A write still landing is retried at the next tick without a message.
 #[tokio::test]
 async fn a_write_in_flight_is_retried_quietly() {
     let mut fx = fixture().await;
@@ -1636,7 +1638,8 @@ async fn a_layout_change_alone_arms_the_tick() {
 
 // ── Hot exit ───────────────────────────────────────────────────────────────
 
-/// Quitting with unsaved changes says they are kept, in the singular for one.
+/// Quitting with unsaved changes reports that they are kept, using the
+/// singular for one buffer.
 #[tokio::test]
 async fn quitting_with_unsaved_changes_reports_them_kept() {
     let mut fx = fixture().await;
@@ -1664,9 +1667,8 @@ async fn quitting_with_unsaved_changes_reports_them_kept() {
     assert!(said(&fx.rt).contains(&"message: 2 unsaved buffers kept for recovery".to_owned()));
 }
 
-/// Only what the journal really keeps is counted: not a buffer with the
-/// setting off, not a results buffer, and nothing at all without a state
-/// directory.
+/// Only what the journal keeps is counted: not a buffer with the setting off,
+/// not a results buffer, and nothing at all without a state directory.
 #[tokio::test]
 async fn the_hot_exit_report_counts_only_journaled_buffers() {
     let mut fx = fixture().await;
@@ -1832,8 +1834,8 @@ async fn a_forced_quit_does_not_ask() {
     assert!(left(&fx), "outside a command");
 }
 
-/// Buffers holding nobody's work are not worth a question: an emptied scratch
-/// and a results buffer.
+/// Quit does not ask about buffers that hold no work: an emptied scratch and
+/// a results buffer.
 #[tokio::test]
 async fn quitting_does_not_ask_about_buffers_that_hold_no_work() {
     let mut fx = fixture().await;
@@ -1850,8 +1852,8 @@ async fn quitting_does_not_ask_about_buffers_that_hold_no_work() {
     assert_quit_is_silent(&mut fx, "no work").await;
 }
 
-/// A client leaving a server that goes on without it loses nothing; stopping
-/// that server does.
+/// A client leaving a server that keeps running loses nothing, whereas
+/// stopping that server does lose work.
 #[tokio::test]
 async fn only_the_end_of_the_server_asks() {
     let mut fx = fixture().await;
@@ -1902,8 +1904,8 @@ async fn a_buffer_modified_while_asked_is_asked_about_too() {
     assert!(!left(&fx));
 }
 
-/// Journaling turned on again is journaling: with no edit since, the quit
-/// writes the journal it speaks of.
+/// After journaling is turned back on, the quit writes the journal it
+/// reports, even with no edit since.
 #[tokio::test]
 async fn a_quit_after_journaling_came_back_on_writes_the_journal_it_reports() {
     let mut fx = fixture().await;
@@ -1941,7 +1943,7 @@ async fn a_quit_after_journaling_came_back_on_writes_the_journal_it_reports() {
     assert_eq!(journal_texts(&fx.journals()), vec![format!("X{DISK}")]);
 }
 
-/// Changing the setting is reason enough for a tick.
+/// Changing the setting takes effect at a tick, with no edit needed.
 #[tokio::test]
 async fn turning_journaling_on_or_off_takes_effect_without_an_edit() {
     let mut fx = fixture().await;
@@ -1963,7 +1965,7 @@ async fn turning_journaling_on_or_off_takes_effect_without_an_edit() {
 }
 
 /// Another server on the workspace recovered this one's journal and removed
-/// it: the quit puts it back before it calls the text kept.
+/// it: the quit writes it again before reporting the text as kept.
 #[tokio::test]
 async fn a_quit_writes_a_journal_that_vanished_again() {
     let mut fx = fixture().await;
@@ -1983,8 +1985,8 @@ async fn a_quit_writes_a_journal_that_vanished_again() {
     assert!(journal.exists());
 }
 
-/// The state directory takes an empty file and not the journal: only the
-/// write itself can tell, and the quit goes by it.
+/// The state directory accepts an empty file but not the journal. Only the
+/// write itself can detect that, so the quit acts on the result of the write.
 #[tokio::test]
 async fn a_quit_whose_journal_write_fails_asks() {
     let mut fx = fixture().await;
@@ -2013,7 +2015,7 @@ async fn a_quit_waits_a_bounded_time_and_the_editor_stays_live() {
     fx.open(&b).await;
     touch(&fx, &a);
     crate::journal::set_flush_wait(fx.rt.lua(), Duration::from_millis(200));
-    // The place `a`'s journal goes is held by a job that never ends.
+    // A job that never ends holds the path of `a`'s journal.
     let staging = crate::io_effects::handle(fx.rt.lua()).unwrap();
     assert!(crate::io_effects::claim_path(
         &staging,
@@ -2057,9 +2059,9 @@ async fn edits_after_the_question_are_flushed_at_the_exit() {
 
 // ── Lossy text and undo ────────────────────────────────────────────────────
 
-/// Undoing past a load that read clean text returns to the text that did not,
-/// and to the refusal to write it over the file: past a reload and past a
-/// recovery alike.
+/// Undoing past a load that read clean text returns to the earlier lossy
+/// text, and to the refusal to write that text over the file. This holds past
+/// a reload and past a recovery alike.
 #[tokio::test]
 async fn undo_past_a_load_brings_the_lossy_refusal_back() {
     for recovered in [false, true] {
@@ -2130,8 +2132,9 @@ async fn a_file_opened_in_a_results_window_survives_the_next_list() {
     assert_eq!(journal_texts(&fx.journals()), vec!["Xon disk\n"]);
 }
 
-/// Results saved to a file are a file from then on: counted and journaled,
-/// spared by the next list, and rid of the results keys.
+/// Results saved to a file are treated as that file from then on: they are
+/// counted and journaled, the next list leaves them alone, and they lose the
+/// results keys.
 #[tokio::test]
 async fn results_saved_to_a_file_are_that_file() {
     let mut fx = fixture().await;
@@ -2283,9 +2286,9 @@ async fn hot_exit(fx: &Fx) {
 }
 
 /// `<cr>` twice on one scratch row of `recover-list`: the second recovery is
-/// refused while the first buffer counts on that journal, and the first
-/// buffer's text is still journaled after the exit — under its own name,
-/// with the recovered file retired.
+/// refused while the first buffer depends on that journal, and the first
+/// buffer's text is still journaled after the exit, under its own name, with
+/// the recovered file retired.
 #[tokio::test]
 async fn a_journal_recovered_twice_is_refused_the_second_time() {
     let mut fx = fixture().await;
@@ -2349,7 +2352,7 @@ async fn two_buffers_on_one_path_keep_a_journal_each() {
 
 /// A journal discarded while its recovery prompt waits: `y` still recovers
 /// the text it read, and the exit journals it again, so the recovered and
-/// unsaved text is not left on disk nowhere.
+/// unsaved text still exists on disk.
 #[tokio::test]
 async fn a_journal_discarded_while_asked_is_journaled_again_after_the_recovery() {
     let mut fx = fixture().await;

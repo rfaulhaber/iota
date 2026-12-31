@@ -2,11 +2,11 @@
 //!
 //! `Editor` owns the buffers, views, and workspaces and the `buffer_views`
 //! reverse index (DESIGN §2.1). There is no global mutable state outside it.
-//! Cursors live in views; views reference buffers by id; workspaces scope
+//! Views hold cursors and reference buffers by id, and workspaces scope
 //! buffer membership (and, from Phase 3, settings).
 //!
-//! `ClientConn`/`clients` are intentionally absent until Phase 4, when the
-//! protocol exists and there is something concrete for a client to be.
+//! `ClientConn`/`clients` are left out until Phase 4, when the protocol
+//! exists and a client is a concrete thing.
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -37,11 +37,11 @@ pub struct Editor {
     /// (decision #9); the one that cannot be closed.
     default_workspace: WorkspaceId,
     /// The state label every freshly opened view starts in (G5-1). Opaque to
-    /// core, like [`View`]'s own state field; meaning lives in Lua. The
+    /// core, like [`View`]'s own state field; Lua defines what it means. The
     /// core (`View::new`) baseline of `"insert"` is right for a modeless
-    /// package (base/cua) and wrong for a modal one — `iota.state.set_default`
-    /// lets a package (vim) claim it once, at config load, before any view
-    /// exists to migrate.
+    /// package (base/cua) and wrong for a modal one, so
+    /// `iota.state.set_default` lets a package (vim) set it once, at config
+    /// load, before any view exists to migrate.
     default_view_state: String,
 }
 
@@ -50,7 +50,7 @@ pub struct Editor {
 pub const DEFAULT_COALESCE_IDLE: Duration = Duration::from_secs(2);
 
 /// The engine default for [`Editor::default_view_state`] until a package
-/// overrides it — matches [`View`]'s own modeless baseline.
+/// overrides it. It matches [`View`]'s own modeless baseline.
 const DEFAULT_VIEW_STATE: &str = "insert";
 
 impl Default for Editor {
@@ -134,7 +134,7 @@ impl Editor {
         }
         // The index names the one workspace the buffer is in, but the raw
         // `Workspace::add_buffer` is public (the Phase 1 forward-compat test
-        // uses it), so every set is swept rather than trusted.
+        // uses it), so every set is swept instead of relying on the index.
         self.buffer_workspace.remove(&id);
         for workspace in self.workspaces.values_mut() {
             workspace.remove_buffer(id);
@@ -158,7 +158,7 @@ impl Editor {
 
     /// Open a fresh view on a buffer, returning its id.
     ///
-    /// This is the default behaviour when a client opens a buffer: each gets
+    /// This is the default behavior when a client opens a buffer: each gets
     /// independent cursors and scroll (§3.2). To mirror an existing view,
     /// attach a window to its `ViewId` instead (Phase 4).
     pub fn open_view(&mut self, buffer_id: BufferId) -> Result<ViewId> {
@@ -178,8 +178,8 @@ impl Editor {
 
     /// Set the state label every subsequently opened view starts in (G5-1).
     /// Does not affect views already open. Core stores the label opaquely
-    /// and never interprets it — `iota.state.set_default` (keymap.lua)
-    /// validates the name is a defined state before calling through.
+    /// and never interprets it. `iota.state.set_default` (keymap.lua)
+    /// validates that the name is a defined state before calling through.
     pub fn set_default_view_state(&mut self, name: &str) {
         self.default_view_state = name.to_owned();
     }
@@ -228,8 +228,8 @@ impl Editor {
     }
 
     /// Borrow a view and its buffer together, for cursor operations that must
-    /// touch both. They live in separate maps, so this hands out two disjoint
-    /// mutable borrows.
+    /// touch both. They are stored in separate maps, so this hands out two
+    /// disjoint mutable borrows.
     pub fn view_and_buffer_mut(&mut self, view_id: ViewId) -> Option<(&mut View, &mut Buffer)> {
         let view = self.views.get_mut(view_id)?;
         let buffer = self.buffers.get_mut(view.buffer_id())?;
@@ -242,7 +242,8 @@ impl Editor {
     ///
     /// Snapshots the acting view's cursors, runs `f` (which performs the text
     /// edits via [`Buffer::apply`] and any cursor moves), and commits the
-    /// buffer's pending undo group before and after — one command, one node.
+    /// buffer's pending undo group before and after, so one command makes one
+    /// node.
     /// While the buffer's group is [held](Editor::begin_undo_group) by
     /// `view_id`, the transaction coalesces into the group instead.
     pub fn transact<F>(&mut self, view_id: ViewId, f: F) -> Result<()>
@@ -255,7 +256,7 @@ impl Editor {
     /// Run a command like [`transact`](Editor::transact), but coalesce its
     /// edits into the buffer's pending undo group (DESIGN §7).
     ///
-    /// The group breaks first — committing as its own node — if it has been
+    /// The group breaks first, committing as its own node, if it has been
     /// idle longer than `idle` (`None` = never; checked lazily, no timers) or
     /// if a different view drove it. Consecutive self-inserts routed through
     /// here form the decision-16 default of one node per typing burst.
@@ -389,7 +390,7 @@ impl Editor {
     }
 
     /// Commit the pending undo group because the view's cursors moved
-    /// (decision 16: motion breaks coalescing) — unless the group is held,
+    /// (decision 16: motion breaks coalescing). A held group is not committed,
     /// since an explicit group means "one node until release".
     pub fn undo_break_on_motion(&mut self, view_id: ViewId) -> Result<()> {
         let buffer_id = self
@@ -408,13 +409,14 @@ impl Editor {
         Ok(())
     }
 
-    /// Run a batch edit against `buffer_id` as its own undo step — the
-    /// view-less [`transact`](Editor::transact) for buffer-level batch
-    /// primitives (`replace_all`, docs/search.org §8.1) that must not join a
-    /// pending typing burst. Break-first and commit-after are hold-aware
-    /// exactly like [`transact`](Editor::transact); with no view there is no
-    /// cursor snapshot to stamp — cursors follow the edit through mark
-    /// remapping, and undo restores text without a cursor restore.
+    /// Run a batch edit against `buffer_id` as its own undo step.
+    ///
+    /// This is the view-less [`transact`](Editor::transact) for buffer-level
+    /// batch primitives (`replace_all`, docs/search.org §8.1) that must not
+    /// join a pending typing burst. Break-first and commit-after respect a
+    /// hold in the same way as [`transact`](Editor::transact). With no view
+    /// there is no cursor snapshot to stamp: cursors follow the edit through
+    /// mark remapping, and undo restores text without a cursor restore.
     pub fn transact_buffer<T, F>(&mut self, buffer_id: BufferId, f: F) -> Result<T>
     where
         F: FnOnce(&mut Buffer) -> Result<T>,
@@ -518,9 +520,11 @@ impl Editor {
         self.workspaces.keys()
     }
 
-    /// Remove a workspace. The default one is refused, and so is one that
-    /// still has buffers: closing or moving them is the caller's decision,
-    /// made where their views and journals are also settled (WS-1).
+    /// Remove a workspace.
+    ///
+    /// Removing the default one is an error, and so is removing one that still
+    /// has buffers: closing or moving them is the caller's decision, made
+    /// where their views and journals are also handled (WS-1).
     pub fn close_workspace(&mut self, id: WorkspaceId) -> Result<()> {
         if id == self.default_workspace {
             return Err(Error::DefaultWorkspace);
@@ -636,7 +640,7 @@ mod tests {
     }
 
     /// Invariant #4: N edits followed by N undos restores the text *and* the
-    /// acting view's cursor state — including caret moves that mark remapping
+    /// acting view's cursor state, including caret moves that mark remapping
     /// alone could not reconstruct.
     #[test]
     fn undo_restores_text_and_acting_cursors() {
@@ -752,8 +756,8 @@ mod tests {
     }
 
     /// `transact_buffer` (the view-less §8.1 transact) never joins a pending
-    /// coalesced group: one undo reverts the batch alone, a second reverts
-    /// the burst.
+    /// coalesced group: one undo reverts the batch alone, and a second
+    /// reverts the burst.
     #[test]
     fn transact_buffer_is_its_own_undo_step() {
         let mut ed = Editor::new();
@@ -789,7 +793,7 @@ mod tests {
     }
 
     /// Under an explicit hold, `transact_buffer` coalesces like everything
-    /// else — a hold means "one node until release".
+    /// else, because a hold means "one node until release".
     #[test]
     fn transact_buffer_respects_an_undo_hold() {
         let mut ed = Editor::new();
@@ -859,9 +863,10 @@ mod tests {
         assert_eq!(ed.buffer(b).unwrap().text(), "abc");
     }
 
-    /// The ordering regression: undoing while the coalesced group is still
-    /// open must restore the cursors recorded on *that group* — commit happens
-    /// inside undo, after the group's metadata was already merged.
+    /// Regression test for ordering: undoing while the coalesced group is
+    /// still open must restore the cursors recorded on *that group*. The
+    /// commit happens inside undo, after the group's metadata was already
+    /// merged.
     #[test]
     fn undo_with_open_group_restores_group_cursors() {
         let mut ed = Editor::new();
@@ -907,7 +912,7 @@ mod tests {
         let b = ed.create_buffer_from_text("");
         let v = ed.open_view(b).unwrap();
 
-        // Duration::ZERO: every elapsed time counts as idle → two nodes.
+        // Duration::ZERO: every elapsed time counts as idle, giving two nodes.
         insert_at(&mut ed, v, Some(Some(Duration::ZERO)), 0, "a");
         insert_at(&mut ed, v, Some(Some(Duration::ZERO)), 1, "b");
         assert!(ed.undo(v).unwrap());
@@ -915,7 +920,7 @@ mod tests {
         assert!(ed.undo(v).unwrap());
         assert_eq!(ed.buffer(b).unwrap().text(), "");
 
-        // idle = None: never breaks on time → one node.
+        // idle = None: never breaks on time, giving one node.
         insert_at(&mut ed, v, Some(None), 0, "a");
         insert_at(&mut ed, v, Some(None), 1, "b");
         assert!(ed.undo(v).unwrap());
@@ -1021,8 +1026,8 @@ mod tests {
     }
 
     // Forward-compatibility (decision #9): the workspace API is plural from
-    // Phase 1; un-ignored by Phase 11 (docs/workspaces_sessions.org PS-2)
-    // with the API it was written against unchanged.
+    // Phase 1. Phase 11 (docs/workspaces_sessions.org PS-2) un-ignored this
+    // test with the API it was written against unchanged.
     #[test]
     fn two_workspaces_isolate_buffer_membership() {
         let mut ed = Editor::new();
@@ -1110,7 +1115,7 @@ mod tests {
         let ws_b = ed.create_workspace(Workspace::new());
         let b = ed.create_buffer_in(ws_b, Buffer::from("x")).unwrap();
         // The raw set operation the forward-compat test uses puts the buffer
-        // in a second set behind the index's back; a close sweeps both.
+        // in a second set without updating the index; a close sweeps both.
         ed.workspace_mut(ed.default_workspace())
             .unwrap()
             .add_buffer(b);

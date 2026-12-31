@@ -4,14 +4,14 @@
 //! sync window around the anchor and calls `view:search_scan`, which
 //! snapshots the store and spawns a scheduler job that materializes and
 //! scans off the interactive thread; [`install_next`] drains completed scans
-//! on the main thread and lands each into the Lua session through
-//! `iota.search.__install`. Structural sibling of
-//! [`syntax_jobs`](crate::syntax_jobs), with two deliberate differences:
-//! there is no catch-up replay — a stale result is discarded and the scan
-//! respawned from a fresh snapshot (S-3: re-searching is µs; per-range remap
-//! is what the design rejects) — and a superseded job observes its
-//! cancellation token between matches instead of running to completion
-//! (S-12: typing is the real cancel signal).
+//! on the main thread and installs each into the Lua session through
+//! `iota.search.__install`. It is structured like
+//! [`syntax_jobs`](crate::syntax_jobs), with two differences. There is no
+//! catch-up replay: a stale result is discarded and the scan respawned from a
+//! fresh snapshot (S-3: re-searching is µs; the design rejects per-range
+//! remap). And a superseded job observes its cancellation token between
+//! matches instead of running to completion (S-12: typing is what cancels a
+//! scan).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -33,8 +33,8 @@ use crate::view::ViewHandle;
 /// search-state keystroke; larger ones scan a [`SEARCH_SYNC_MAX`]-sized
 /// window around the anchor and background the whole-buffer scan. Measured
 /// 2026-07-13 (`measure_search`, release, p50): copy + worst-pattern scan at
-/// 512 KiB is ≈ 40 µs sparse, and the term that dominates dense corpora —
-/// per-match enumeration — is bounded by `MATCH_CAP` at ≈ 0.4 ms here,
+/// 512 KiB is ≈ 40 µs sparse, and the term that dominates dense corpora
+/// (per-match enumeration) is bounded by `MATCH_CAP` at ≈ 0.4 ms here,
 /// inside the ~1 ms keystroke frame beside existing render work
 /// (`docs/search.org` §7).
 pub const SEARCH_SYNC_MAX: usize = 512 * 1024;
@@ -45,8 +45,9 @@ pub const SEARCH_SYNC_MAX: usize = 512 * 1024;
 type Waker = Arc<dyn Fn() + Send + Sync>;
 
 /// A completed background scan, carried from the scheduler job back to the
-/// main thread. A cancelled job sends nothing — its supersessor owns the
-/// pending slot — so every message here was, at spawn time, the newest scan.
+/// main thread. A canceled job sends nothing, because the scan that
+/// superseded it owns the pending slot, so every message here was, at spawn
+/// time, the newest scan.
 struct ScanDone {
     view: ViewId,
     buffer: BufferId,
@@ -61,7 +62,7 @@ struct ScanDone {
 /// the job to cancel on supersession, and what a respawn needs to rebuild
 /// the query. `client` is the connection that started the session (G3-2's
 /// `ctx.client`), returned at install so the server routes the async count
-/// echo to the typist.
+/// echo to the client that typed.
 struct Pending {
     generation: u64,
     job: JobId,
@@ -97,7 +98,7 @@ pub fn install(lua: &Lua, scheduler: Arc<Scheduler>) -> mlua::Result<()> {
     install_with_threshold(lua, scheduler, SEARCH_SYNC_MAX)
 }
 
-/// [`install`] with an explicit threshold — tests set a tiny one so small
+/// [`install`] with an explicit threshold: tests set a tiny one so small
 /// fixtures exercise the background path. The threshold is published to Lua
 /// as `iota.search.__sync_max`: the session needs it *before* the sync
 /// search (to pick whole-buffer vs window execution), so it is a value the
@@ -107,9 +108,9 @@ pub fn install_with_threshold(
     scheduler: Arc<Scheduler>,
     threshold: usize,
 ) -> mlua::Result<()> {
-    // The replace-gather staging (docs/search.org §8.1) rides the same
-    // install: `__sync_max` present ⟺ staging present, so the Lua tier can
-    // never route a replace to the background path without it.
+    // The replace-gather staging (docs/search.org §8.1) is installed here
+    // too: `__sync_max` present ⟺ staging present, so the Lua tier can never
+    // route a replace to the background path without it.
     crate::replace_jobs::install(lua);
     let (tx, rx) = unbounded();
     let waker: Waker = Arc::new(|| {});
@@ -146,9 +147,9 @@ pub fn set_waker(lua: &Lua, waker: Arc<dyn Fn() + Send + Sync>) {
 }
 
 /// Spawn (or supersede) the whole-buffer background scan for `view`.
-/// Compilation runs here, on the main thread — it is µs-scale and doubles as
+/// Compilation runs here, on the main thread: it is µs-scale and doubles as
 /// validation, so a typo'd pattern reports as the ordinary `Err` instead of
-/// dying silently on a worker. Raises when the machinery is not installed
+/// failing silently on a worker. Raises when the machinery is not installed
 /// (the session only takes this path after reading `__sync_max`) or the view
 /// is gone; both are programmer errors.
 pub(crate) fn scan(
@@ -184,17 +185,17 @@ pub(crate) fn scan(
     Ok(Ok(()))
 }
 
-/// Drop any in-flight scan for `view`: the session left, or a keystroke fell
-/// back to the sync path. The job's token flips so a running enumeration
-/// stops at its next between-match check.
+/// Drop any in-flight scan for `view`: the search session ended, or a
+/// keystroke fell back to the sync path. The job's token flips so a running
+/// enumeration stops at its next between-match check.
 pub(crate) fn cancel(lua: &Lua, view: ViewId) {
     forget_view(lua, view);
 }
 
 /// Release `view`'s pending scan, if any, when the view itself is destroyed
-/// (the server's `forget_view_state` seam). [`cancel`] delegates here — a
+/// (the server's `forget_view_state` seam). [`cancel`] delegates here. A
 /// destroyed view has no session left to fall back to the sync path, but the
-/// slot it might be occupying is exactly the one `cancel` clears.
+/// slot it might be occupying is the one `cancel` clears.
 pub fn forget_view(lua: &Lua, view: ViewId) {
     let Some(jobs) = lua.app_data_ref::<SearchJobs>() else {
         return;
@@ -204,8 +205,8 @@ pub fn forget_view(lua: &Lua, view: ViewId) {
     }
 }
 
-/// Register the new scan as `view`'s pending one — cancelling the scan it
-/// supersedes — and run it: materialize from the snapshot on the worker,
+/// Register the new scan as `view`'s pending one, canceling the scan it
+/// supersedes, and run it: materialize from the snapshot on the worker,
 /// enumerate with between-match token checks, send, ring the doorbell.
 #[allow(clippy::too_many_arguments)]
 fn spawn_scan(
@@ -231,7 +232,7 @@ fn spawn_scan(
     let job = jobs.scheduler.spawn(move |cancel| async move {
         let text = store.slice(0..store.len_bytes());
         let scanned = query.find_all_cancellable(&text, 0, MATCH_CAP, || cancel.is_cancelled());
-        // A cancelled scan sends nothing: its supersessor owns the slot, and
+        // A canceled scan sends nothing: its supersessor owns the slot, and
         // the generation gate would drop the result anyway.
         if let Some(matches) = scanned {
             let _ = tx.send(ScanDone {
@@ -257,10 +258,10 @@ fn spawn_scan(
 }
 
 /// Drain until one scan actually lands, install it into the Lua session, and
-/// report it for the server's force-render — or `None` when the channel has
+/// report it for the server's force-render, or `None` when the channel has
 /// nothing left that survives the gates. One result at a time so the server
-/// attributes each install's UI effects to its own owner (AL1-4), the
-/// `pump_one` shape.
+/// attributes each install's UI effects to its own owner (AL1-4), as with
+/// `pump_one`.
 pub fn install_next(lua: &Lua) -> Option<SearchInstall> {
     loop {
         let done = {
@@ -275,7 +276,7 @@ pub fn install_next(lua: &Lua) -> Option<SearchInstall> {
 
 fn install_one(lua: &Lua, done: ScanDone) -> Option<SearchInstall> {
     // Generation gate: a newer keystroke's scan or a cancel owns the view
-    // now — the discard that makes supersession the cancellation story.
+    // now. Discarding here is how supersession cancels a scan.
     let client = {
         let jobs = lua.app_data_ref::<SearchJobs>()?;
         let pending = jobs.pending.lock();
@@ -401,7 +402,7 @@ fn deliver(lua: &Lua, done: &ScanDone) {
     }
 }
 
-/// Whether `view` has a scan in flight — test observability only.
+/// Whether `view` has a scan in flight, for test observability only.
 #[cfg(test)]
 pub(crate) fn has_pending(lua: &Lua, view: ViewId) -> bool {
     lua.app_data_ref::<SearchJobs>()
@@ -420,7 +421,7 @@ mod tests {
     use crate::runtime::LuaRuntime;
 
     /// A threshold small enough that tiny fixtures take the background path.
-    /// The scan API itself never reads it — Lua does — but installing with it
+    /// The scan API itself never reads it (Lua does), but installing with it
     /// mirrors how the session tests configure the machinery.
     const TINY: usize = 8;
 
@@ -524,8 +525,8 @@ mod tests {
             .unwrap();
 
         drain_until_installed(&runtime).await;
-        // Only the dog scan owns the generation; a cat result — if its job
-        // outran the cancel — is discarded at the gate.
+        // Only the dog scan owns the generation; a cat result, if its job
+        // outran the cancel, is discarded at the gate.
         assert_eq!(recorded_ranges(&runtime), vec![(4, 7)]);
         let count: usize = runtime.eval("return #INSTALLS").unwrap();
         assert_eq!(count, 1, "the superseded scan must not install");
@@ -539,7 +540,8 @@ mod tests {
             .exec(r#"assert(v:search_scan({ pattern = "cat" }, 0))"#)
             .unwrap();
         // Edit while the scan is in flight: its snapshot version goes stale,
-        // so the drain discards the ranges and rescans — no catch-up replay.
+        // so the drain discards the ranges and rescans, with no catch-up
+        // replay.
         runtime.exec(r#"buf:insert(0, "cat ")"#).unwrap();
 
         drain_until_installed(&runtime).await;
