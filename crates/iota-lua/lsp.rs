@@ -1582,6 +1582,7 @@ fn take_response(lua: &Lua, token: u64) -> mlua::Result<mlua::MultiValue> {
             pending.instance,
             pending.utf16,
             &pending.flushed,
+            true,
         ),
         RequestKind::ExecuteCommand => {
             // The response payload is command-defined and nothing consumes
@@ -2427,13 +2428,16 @@ fn apply_to_buffers(
 /// Decide what a picked (or freshly resolved) code action means next:
 /// stage its edit, send its command, or park again on a resolve round
 /// trip, surfaced to Lua as `{ edit … }`, `{ command = token }`, or
-/// `{ resolve = token }` (`nil` when the action carries nothing).
+/// `{ resolve = token }` (`nil` when the action carries nothing). `resolved`
+/// says that the action is already the answer to a resolve. Asking again would
+/// get the same answer, so one that still carries nothing ends here.
 fn action_outcome(
     lua: &Lua,
     action: &Value,
     instance: u64,
     utf16: bool,
     flushed: &HashMap<BufferId, u64>,
+    resolved: bool,
 ) -> mlua::Result<mlua::MultiValue> {
     if action["edit"].is_object() {
         let files = match normalize_workspace_edit(&action["edit"]) {
@@ -2466,7 +2470,7 @@ fn action_outcome(
     }
     // Neither edit nor command: the action arrived lazy and needs the
     // resolve round trip to fill in its edit, which is another yield.
-    if action.is_object() && !action["title"].is_null() {
+    if !resolved && action.is_object() && !action["title"].is_null() {
         return match send_follow_up(
             lua,
             instance,
@@ -3632,7 +3636,14 @@ fn register_bindings(lua: &Lua) -> mlua::Result<()> {
             let Some(action) = index.checked_sub(1).and_then(|i| stash.actions.get(i)) else {
                 return lsp_failure(lua, "cancelled", "no such action".to_owned());
             };
-            action_outcome(lua, action, stash.instance, stash.utf16, &stash.flushed)
+            action_outcome(
+                lua,
+                action,
+                stash.instance,
+                stash.utf16,
+                &stash.flushed,
+                false,
+            )
         })?,
     )?;
 
@@ -6775,6 +6786,79 @@ mod tests {
         .unwrap();
         resolve_parked(&runtime, &mut dispatcher).await;
         assert!(ui_texts(&runtime).iter().any(|m| m == "executed: run it"));
+    }
+
+    /// The next request the client sends within `ms`, skipping notifications.
+    async fn next_request(peer: &mut ScriptedPeer, ms: u64) -> Option<(RequestId, String, Value)> {
+        loop {
+            match tokio::time::timeout(Duration::from_millis(ms), peer.recv()).await {
+                Ok(Some(Message::Request { id, method, params })) => {
+                    return Some((id, method, params));
+                }
+                Ok(Some(_)) => {}
+                _ => return None,
+            }
+        }
+    }
+
+    async fn respond(peer: &mut ScriptedPeer, id: RequestId, result: Value) {
+        peer.send(Message::Response {
+            id,
+            result: Ok(result),
+        })
+        .await
+        .unwrap();
+    }
+
+    /// The serve loop's wake cycle for a while: drain, then resume whatever is
+    /// ready, reporting a raised command the way the server does.
+    async fn wake_for_a_while(runtime: &LuaRuntime, dispatcher: &mut Dispatcher) {
+        for _ in 0..40 {
+            drain(runtime.lua());
+            if let Err(err) = dispatcher.pump_blocking(runtime.lua(), Duration::from_millis(5)) {
+                ui::report_error(runtime.lua(), "a resumed command", &err);
+            }
+        }
+    }
+
+    /// Pick the only action and answer every `codeAction/resolve` with
+    /// `reply`, giving up after `limit` of them.
+    async fn resolves_once(action: Value, reply: Value, limit: usize) {
+        let (runtime, mut dispatcher, _dir, _root, id, mut peer) =
+            ready_project(Duration::from_secs(60)).await;
+        let view = open_view(&runtime, id, "v1");
+        code_action_to_pick(&runtime, &mut dispatcher, &mut peer, view, json!([action])).await;
+        ui_texts(&runtime);
+        pick_key(&runtime, &mut dispatcher, view, "<cr>");
+        let mut resolves = 0;
+        while resolves < limit {
+            let Some((rid, method, _)) = next_request(&mut peer, 500).await else {
+                break;
+            };
+            assert_eq!(method, "codeAction/resolve");
+            resolves += 1;
+            respond(&mut peer, rid, reply.clone()).await;
+            wake_for_a_while(&runtime, &mut dispatcher).await;
+        }
+        assert_eq!(resolves, 1);
+        assert_eq!(dispatcher.parked_count(), 0);
+        assert_eq!(ui_texts(&runtime), ["nothing to apply"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_resolve_reply_with_neither_edit_nor_command_is_final() {
+        let action = json!({"title": "lazy", "data": 1});
+        resolves_once(action.clone(), action, 8).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_resolve_reply_with_an_empty_edit_is_final() {
+        resolves_once(
+            json!({"title": "lazy", "data": 1}),
+            json!({"title": "lazy", "data": 1, "edit": {"changes": {}}}),
+            8,
+        )
+        .await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
