@@ -7906,13 +7906,11 @@ mod tests {
         let (columns, rows) = iota_client::gallery::SIZE;
         running.resize(columns, rows).unwrap();
         running.execute_command("gallery", vec![]).unwrap();
-        while running
-            .primary_view()
-            .is_none_or(|(id, _)| running.panel(id).is_none())
-        {
-            running.tick().unwrap();
-        }
+        // One render answers each, and the command's brings all it shows.
+        running.tick().unwrap();
+        running.tick().unwrap();
         let sent = shown(&running);
+        assert!(sent.panel.is_some(), "no panel: {:?}", running.message());
         running.goodbye().unwrap();
         handle.join().unwrap().unwrap();
 

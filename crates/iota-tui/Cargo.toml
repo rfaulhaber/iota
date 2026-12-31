@@ -16,7 +16,7 @@ iota-client = { path = "../iota-client" }
 crossterm = "0.28"
 ratatui = "0.29"
 unicode-segmentation.workspace = true
-unicode-width = "0.2"
+unicode-width.workspace = true
 
 [dev-dependencies]
 iota-client = { path = "../iota-client", features = ["test-support"] }

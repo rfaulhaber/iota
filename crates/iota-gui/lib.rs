@@ -448,6 +448,60 @@ fn text_cell(
     Some((line, column))
 }
 
+/// How far `win`'s text is scrolled once it has settled on the primary caret
+/// of `view` (DP-16), from `current`. `extent_of` gives the px x and advance at
+/// a byte of a line, if that has been shaped; otherwise nothing moves.
+fn settled_left(
+    win: &paint::WinRect,
+    view: &ViewState,
+    current: f32,
+    extent_of: impl FnOnce(u64, &[StyledSpan], usize) -> Option<(f32, f32)>,
+) -> f32 {
+    let caret = view.primary_cursor().and_then(|cursor| {
+        let spans = view.lines.get(&cursor.line)?;
+        let text = view.line_text(cursor.line);
+        let byte = paint::byte_of_char_column(&text, cursor.column);
+        extent_of(cursor.line, spans, byte)
+    });
+    caret.map_or(current, |(x, advance)| {
+        paint::settle_px(current, x, advance, win.text_w())
+    })
+}
+
+/// What an assistive technology is told of `win`: its shaped `lines`, scrolled
+/// `left_px`, and its panel unless a prompt covers it.
+fn access_win(
+    client: &Client,
+    win: &paint::WinRect,
+    view: &ViewState,
+    left_px: f32,
+    lines: Vec<access::AccessLine>,
+    panels_show: bool,
+    m: metrics::CellMetrics,
+) -> access::AccessWin {
+    let cursor = view.primary_cursor().filter(|_| win.focused);
+    access::AccessWin {
+        key: win.id.unwrap_or(access::FALLBACK_WIN),
+        label: paint::basename_label(view.path.as_deref()).to_owned(),
+        rect: win.text_rect(),
+        left_px,
+        focused: win.focused,
+        cursor: cursor.map(|cursor| (cursor.line, cursor.column)),
+        lines,
+        panel: client
+            .panel(win.view)
+            .filter(|panel| panels_show && paint::panel_shows(panel, win, view.top_line, m))
+            .map(|panel| access::AccessPanel {
+                rows: panel
+                    .rows
+                    .iter()
+                    .map(|row| row.spans.iter().map(|s| s.text.as_str()).collect())
+                    .collect(),
+                selected: panel.selected.map(|row| row as usize),
+            }),
+    }
+}
+
 /// Background and decoration quads for one shaped line's spans — the style
 /// lookup is a parameter so document lines resolve through the server's
 /// palette and a composition-spliced line through its own side table (GC-3).
@@ -878,34 +932,9 @@ impl App<'_> {
                         chars,
                     });
                 }
-                let cursor = if win.focused {
-                    view.primary_cursor()
-                        .map(|cursor| (cursor.line, cursor.column))
-                } else {
-                    None
-                };
-                access_wins.push(access::AccessWin {
-                    key: win.id.unwrap_or(access::FALLBACK_WIN),
-                    label: paint::basename_label(view.path.as_deref()).to_owned(),
-                    rect: win.text_rect(),
-                    left_px: self.hscroll.get(&win.view).copied().unwrap_or(0.0),
-                    focused: win.focused,
-                    cursor,
-                    lines,
-                    panel: client
-                        .panel(win.view)
-                        .filter(|panel| {
-                            prompts.is_empty() && paint::panel_shows(panel, win, view.top_line, m)
-                        })
-                        .map(|panel| access::AccessPanel {
-                            rows: panel
-                                .rows
-                                .iter()
-                                .map(|row| row.spans.iter().map(|s| s.text.as_str()).collect())
-                                .collect(),
-                            selected: panel.selected.map(|row| row as usize),
-                        }),
-                });
+                let left = self.hscroll.get(&win.view).copied().unwrap_or(0.0);
+                let no_prompt = prompts.is_empty();
+                access_wins.push(access_win(client, win, view, left, lines, no_prompt, m));
             }
             let status = if client.message().is_empty() {
                 client.status()
@@ -1199,19 +1228,14 @@ impl App<'_> {
             .iter()
             .map(|win| {
                 let current = hscroll.get(&win.view).copied().unwrap_or(0.0);
-                let caret = client.view(win.view).and_then(|view| {
-                    let cursor = view.primary_cursor()?;
-                    let spans = view.lines.get(&cursor.line)?;
-                    let buffer = cache.get(win.view, cursor.line, spans)?;
-                    let text = view.line_text(cursor.line);
-                    let byte = paint::byte_of_char_column(&text, cursor.column);
+                let extent_of = |line, spans: &[StyledSpan], byte| {
+                    let buffer = cache.get(win.view, line, spans)?;
                     let advance = paint::advance_at_byte(buffer, byte).unwrap_or(m.cell_w);
                     Some((paint::x_of_byte(buffer, byte), advance))
-                });
-                let settled = match caret {
-                    Some((x, advance)) => paint::settle_px(current, x, advance, win.text_w()),
-                    None => current,
                 };
+                let settled = client
+                    .view(win.view)
+                    .map_or(current, |view| settled_left(win, view, current, extent_of));
                 hscroll.insert(win.view, settled);
                 settled
             })
@@ -1310,7 +1334,13 @@ impl App<'_> {
                 let hints = view.line_hints.get(line).map_or(&[][..], Vec::as_slice);
                 (*y, hints)
             });
-            let mut w_under = paint::fill_quads(win, hinted, |id| client.style(id), m.line_h);
+            under.extend(paint::fill_quads(
+                win,
+                hinted,
+                |id| client.style(id),
+                m.line_h,
+            ));
+            let mut w_under: Vec<gfx::Quad> = Vec::new();
             let mut w_over: Vec<gfx::Quad> = Vec::new();
 
             for (line, y) in &visible[wi] {
@@ -1474,7 +1504,7 @@ impl App<'_> {
                 under.push(paint::solid(
                     win.x,
                     text_bottom,
-                    win.w,
+                    win.edge - win.x,
                     win.h - win.text_h,
                     bg,
                 ));
@@ -1574,10 +1604,13 @@ impl App<'_> {
             let sign_x = win.text_x() - m.cell_w;
             let gutter_rows = visible[wi].iter().filter(|_| win.gutter_w > 0.0);
             for (line, y) in gutter_rows {
-                if let Some(number) = numbers.get(win.view, *line, &[]) {
+                if let Some(number) = numbers.get(win.view, *line, &[])
+                    && let Some(left) =
+                        paint::number_x(win, m, paint::x_of_byte(number, usize::MAX))
+                {
                     text_areas.push(glyphon::TextArea {
                         buffer: number,
-                        left: sign_x - paint::x_of_byte(number, usize::MAX),
+                        left,
                         top: *y,
                         scale: 1.0,
                         bounds: win.row_bounds(win.x, sign_x.ceil(), *y, m.line_h),
@@ -2239,6 +2272,47 @@ mod tests {
         assert_eq!(cell(200.0, (40.0, 50.0)), Some((2, 20)));
         // Below the window's text there is its status row or nothing.
         assert_eq!(cell(0.0, (55.0, 240.0)), None);
+    }
+
+    #[test]
+    fn the_scroll_settles_on_the_width_beside_the_gutter() {
+        let (client, _server) = gallery_client();
+        let win = gallery_win(&client);
+        let mut view = client.view(gallery::VIEW).unwrap().clone();
+        let mono = |_, _: &[StyledSpan], byte: usize| Some((byte as f32 * M.cell_w, M.cell_w));
+        // The text is 76 cells wide, in a window of 80.
+        assert_eq!(win.text_w(), 760.0);
+        let long = StyledSpan {
+            text: "x".repeat(100),
+            style: StyleId(0),
+        };
+        view.lines.insert(0, vec![long]);
+        let mut at = |line, column| {
+            view.cursors[0] = iota_protocol::CursorMarker {
+                line,
+                column,
+                primary: true,
+            };
+            settled_left(&win, &view, 0.0, mono)
+        };
+        assert_eq!(at(0, 75), 0.0);
+        assert_eq!(at(0, 76), 760.0 - 380.0);
+        // A caret on a line that is not at hand moves nothing.
+        assert_eq!(at(99, 76), 0.0);
+    }
+
+    #[test]
+    fn a_reader_is_told_where_the_text_is_without_its_gutter() {
+        let (client, _server) = gallery_client();
+        let win = gallery_win(&client);
+        let view = client.view(gallery::VIEW).unwrap();
+        let shown = access_win(&client, &win, view, 30.0, Vec::new(), true, M);
+        assert_eq!(shown.rect, (40.0, 0.0, 760.0, 240.0));
+        assert_eq!(shown.left_px, 30.0);
+        assert_eq!(shown.cursor, Some((2, 25)));
+        assert_eq!(shown.panel.unwrap().selected, Some(1));
+        let prompted = access_win(&client, &win, view, 30.0, Vec::new(), false, M);
+        assert!(prompted.panel.is_none());
     }
 
     #[test]

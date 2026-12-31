@@ -281,14 +281,10 @@ fn window_status_label(path: Option<&str>) -> String {
     basename.unwrap_or("[scratch]").to_owned()
 }
 
-/// A status line, message or window label as a widget: tabs expanded and
-/// control characters spelled out, line breaks left as `Paragraph` takes them.
+/// A status line, message or window label as a widget, on the one row it has:
+/// tabs expanded, line breaks blank and control characters spelled out.
 fn chrome(text: &str, tab_width: u16) -> Paragraph<'static> {
-    let lines: Vec<Line> = text
-        .lines()
-        .map(|line| Line::from(width::painted_line(line, tab_width)))
-        .collect();
-    Paragraph::new(lines)
+    Paragraph::new(Line::from(width::painted_line(text, tab_width)))
 }
 
 /// Render `view` into `area`: text in all rows but the last, `status` on the
@@ -1219,6 +1215,27 @@ mod tests {
             .unwrap();
         assert_no_control_cells(terminal.backend());
         assert_eq!(row_text(terminal.backend(), 2, 20).trim_end(), "a^[[2Jb");
+    }
+
+    #[test]
+    fn a_status_with_a_line_break_shows_the_rest_on_its_row() {
+        let mut terminal = Terminal::new(TestBackend::new(20, 3)).unwrap();
+        terminal
+            .draw(|frame| {
+                draw_view(
+                    frame,
+                    frame.area(),
+                    ViewId(1),
+                    &view("text", 0, 0),
+                    |_| ProtoStyle::default(),
+                    "closed one\n  7 two",
+                    None,
+                    &mut Display::new(8),
+                )
+            })
+            .unwrap();
+        let backend = terminal.backend();
+        assert_eq!(row_text(backend, 2, 20).trim_end(), "closed one   7 two");
     }
 
     #[test]

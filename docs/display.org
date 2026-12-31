@@ -157,7 +157,7 @@ Ryan decided the approach, that both clients are supported equally, the timing b
 ** What each hint means
 - DV-5 :: *=Fill= paints the style's background across the full text width of the line*, including the space after the text and every row the line wraps onto. It paints beneath span backgrounds, so a word-level highlight inside an added line stays visible. The gutter is not filled. On a panel row it covers the panel's width, and the selected row uses it in place of padding.
 
-- DV-6 :: *=Sign= is one cell in the gutter's last column*, between the line number and the text. That column exists in every view that has a gutter, so a sign appearing never shifts the text. A longer sign is cut to its first cell. If a line has two, the last wins.
+- DV-6 :: *=Sign= is one cell in the gutter's last column*, between the line number and the text. That column exists in every view that has a gutter, so a sign appearing never shifts the text. A longer sign is cut to its first cell, and one that begins with a character wider than that cell leaves it blank. If a line has two, the last wins.
 
 - DV-7 :: *=NoLineNumbers= removes the digits and keeps the sign column.* A generated screen gets a one-cell left margin, and a user who turns numbers off keeps their change marks. The TUI also leaves out the =~= on rows past the end of such a buffer. The TUI's existing rule stays: a window too narrow for its gutter plus one cell of text drops the gutter.
 

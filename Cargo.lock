@@ -1580,6 +1580,7 @@ dependencies = [
  "sys-locale",
  "thiserror 2.0.21",
  "unicode-segmentation",
+ "unicode-width 0.2.0",
  "wgpu",
  "winit",
 ]

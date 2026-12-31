@@ -14,6 +14,7 @@ use iota_protocol::{
     StyledSpan, ViewId,
 };
 use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 use crate::gfx::{DEFAULT_FG, Quad, base_attrs, lin};
 use crate::metrics::CellMetrics;
@@ -93,9 +94,9 @@ pub(crate) fn span_color(style: &ProtoStyle) -> glyphon::Color {
 }
 
 /// `text` with the characters the shaper would start another row at replaced.
-/// It splits rich text at every bidi paragraph separator, while an editor line
-/// ends only at LF, CRLF or a lone CR and may hold the rest, and a panel row
-/// may hold any of them. Each stand-in is a blank of the same byte length, so
+/// It splits text at every bidi paragraph separator, while an editor line ends
+/// only at LF, CRLF or a lone CR and may hold the rest, and a panel row or a
+/// message may hold any of them. Each stand-in is a blank of the same byte length, so
 /// glyph offsets still index the line.
 fn one_row(text: &str) -> Cow<'_, str> {
     let stand_in = |c: char| match c {
@@ -151,7 +152,8 @@ pub(crate) fn shape_line(
     buffer
 }
 
-/// Shape a single-color line of chrome text (status bar, preedit overlay).
+/// Shape a single-color line of chrome text (status bar, prompt question),
+/// kept to its one row whatever it holds.
 pub(crate) fn shape_plain(
     font_system: &mut glyphon::FontSystem,
     family: Option<&str>,
@@ -165,7 +167,7 @@ pub(crate) fn shape_plain(
     buffer.set_size(None, Some(line_h));
     buffer.set_tab_width(tab_width);
     buffer.set_text(
-        text,
+        &one_row(text),
         &base_attrs(family).color(color),
         glyphon::Shaping::Advanced,
         None,
@@ -542,6 +544,10 @@ pub(crate) struct WinRect {
     /// Width of the gutter at the window's left edge, whose last cell is the
     /// signs'.
     pub gutter_w: f32,
+    /// Where the window's backgrounds end. That is `x + w`, a whole number of
+    /// cells, except in the rightmost windows: they go on to the edge of the
+    /// surface, which may be part of a cell further.
+    pub edge: f32,
     pub focused: bool,
 }
 
@@ -579,6 +585,13 @@ impl WinRect {
     pub fn clip_to_text(&self, quad: Quad) -> Option<Quad> {
         let (x, y, w, h) = self.text_rect();
         clip_quad_rect(quad, x, y, x + w, y + h)
+    }
+
+    /// Cut a quad of a line's fill to the text's rows, between the gutter and
+    /// the window's edge.
+    fn clip_to_fill(&self, quad: Quad) -> Option<Quad> {
+        let bottom = self.y + self.text_h;
+        clip_quad_rect(quad, self.text_x(), self.y, self.edge, bottom)
     }
 
     /// Cut a quad of the gutter to the gutter.
@@ -635,12 +648,15 @@ pub(crate) fn layout_win_rects<'a>(
                 h: layout_h,
                 text_h: layout_h,
                 gutter_w: 0.0,
+                edge: width,
                 focused: true,
             };
             vec![win.with_gutter(view_of(view), m)]
         });
     };
     let split = layout.windows.len() >= 2;
+    let right = |window: &iota_protocol::Window| window.x.saturating_add(window.width);
+    let rightmost = layout.windows.iter().map(right).max();
     layout
         .windows
         .iter()
@@ -662,6 +678,11 @@ pub(crate) fn layout_win_rects<'a>(
                 h,
                 text_h,
                 gutter_w: 0.0,
+                edge: if rightmost == Some(right(window)) {
+                    width
+                } else {
+                    x + w
+                },
                 focused: window.view == layout.focused,
             };
             Some(win.with_gutter(view_of(window.view), m))
@@ -947,8 +968,8 @@ pub(crate) fn solid(x: f32, y: f32, w: f32, h: f32, color: Rgb) -> Quad {
 
 /// The quads under a window's text to start from: a line's fill in one
 /// rectangle from the gutter to the window's right edge (docs/display.org
-/// DV-5), for each of `rows`, a y and its line's hints. What spans paint is
-/// added after, so it lies on the fill.
+/// DV-5), for each of `rows`, a y and its line's hints, cut to the window.
+/// What spans paint is added after, so it lies on the fill.
 pub(crate) fn fill_quads<'a>(
     win: &WinRect,
     rows: impl IntoIterator<Item = (f32, &'a [LineHint])>,
@@ -958,17 +979,29 @@ pub(crate) fn fill_quads<'a>(
     rows.into_iter()
         .filter_map(|(y, hints)| {
             let bg = style_of(fill_of(hints)?).bg?;
-            Some(solid(win.text_x(), y, win.text_w(), line_h, bg))
+            let x = win.text_x();
+            win.clip_to_fill(solid(x, y, win.edge - x, line_h, bg))
         })
         .collect()
 }
 
-/// The sign beside `line`, cut to its first grapheme cluster. A cluster wider
-/// than the gutter's cell is cut again by its clip.
+/// Where a line number `width` px wide starts, right-aligned before the signs'
+/// cell. `None` when the gutter has no room for all of its digits: it is as
+/// wide as the lines at rest need, and one with more may be sliding out of the
+/// window. A part of a number would name another line.
+pub(crate) fn number_x(win: &WinRect, m: CellMetrics, width: f32) -> Option<f32> {
+    let x = win.text_x() - m.cell_w - width;
+    (x > win.x - 0.5).then_some(x)
+}
+
+/// The sign beside `line`, cut to its first grapheme cluster. A cluster that
+/// is not one cell wide leaves the cell blank, as in the TUI: half of it says
+/// nothing.
 pub(crate) fn sign_cell(view: &ViewState, line: u64) -> Option<StyledSpan> {
     let sign = sign_of(view.line_hints.get(&line)?)?;
-    Some(StyledSpan {
-        text: sign.text.graphemes(true).next()?.to_owned(),
+    let first = sign.text.graphemes(true).next()?;
+    (first.width() == 1).then(|| StyledSpan {
+        text: first.to_owned(),
         style: sign.style,
     })
 }
@@ -1133,6 +1166,12 @@ mod tests {
         });
         assert_eq!(shaped.lines.len(), 1);
         assert_eq!(shaped.layout_runs().count(), 1);
+        assert_eq!(char_column_at_x(&shaped, text, f32::MAX), 12);
+
+        // A status, a label and a prompt's question are one row too.
+        let color = glyphon::Color::rgb(0, 0, 0);
+        let shaped = shape_plain(&mut fonts, None, 14.0, 18.0, 8, text, color);
+        assert_eq!(shaped.lines.len(), 1);
         assert_eq!(char_column_at_x(&shaped, text, f32::MAX), 12);
     }
 
@@ -1523,6 +1562,58 @@ mod tests {
     }
 
     #[test]
+    fn fills_reach_the_edge_past_the_last_whole_cell() {
+        let l = layout(
+            vec![window(1, V1, 0, 0, 50, 12), window(2, V2, 50, 0, 50, 12)],
+            V1,
+        );
+        let view = end_of(9, 11);
+        // 100 cells and 7 px, and 10 rows of the next window's height.
+        let wins = layout_win_rects(Some(&l), None, M, 1007.0, 240.0, |_| Some(&view));
+        assert_eq!((wins[0].edge, wins[1].edge), (500.0, 1007.0));
+        // The text keeps to its cells.
+        assert_eq!((wins[1].w, wins[1].text_w()), (500.0, 460.0));
+        assert_eq!(wins[1].text_bounds(0.0, 20.0).right, 1000);
+
+        let bg = Rgb { r: 9, g: 0, b: 0 };
+        let style_of = |_| ProtoStyle {
+            bg: Some(bg),
+            ..ProtoStyle::default()
+        };
+        let filled = [LineHint::Fill(StyleId(1))];
+        // At rest, and half scrolled out above and below.
+        let rows = [(20.0, &filled[..]), (-10.0, &filled), (210.0, &filled)];
+        let quads = |win| -> Vec<_> {
+            let quads = fill_quads(win, rows, style_of, M.line_h);
+            quads.iter().map(|quad| (quad.pos, quad.size)).collect()
+        };
+        let expected = |x, w| {
+            [
+                ([x, 20.0], [w, 20.0]),
+                ([x, 0.0], [w, 10.0]),
+                ([x, 210.0], [w, 10.0]),
+            ]
+        };
+        assert_eq!(quads(&wins[0]), expected(40.0, 460.0));
+        assert_eq!(quads(&wins[1]), expected(540.0, 467.0));
+
+        let solo = solo(&view, 807.0);
+        assert_eq!(solo.edge, 807.0);
+    }
+
+    #[test]
+    fn a_number_wider_than_its_gutter_is_not_drawn() {
+        // The gutter fits the lines at rest; a line above them may still be on
+        // its way out.
+        let win = solo(&end_of(999, 12), 800.0);
+        assert_eq!(number_x(&win, M, 30.0), Some(0.0));
+        assert_eq!(number_x(&win, M, 10.0), Some(20.0));
+        assert_eq!(number_x(&win, M, 40.0), None);
+        // Three advances need not add up to three cells exactly.
+        assert!(number_x(&win, M, 30.001).is_some());
+    }
+
+    #[test]
     fn a_sign_covers_the_gutters_last_cell() {
         let win = solo(&end_of(9, 12), 800.0);
         let bg = Rgb { r: 9, g: 0, b: 0 };
@@ -1551,6 +1642,9 @@ mod tests {
             ("e\u{301}x", Some("e\u{301}")),
             ("\u{1b}[", Some("\u{1b}")),
             ("", None),
+            // Wider than the cell there is for it.
+            ("漢", None),
+            ("\u{1f44d}\u{1f3fb}", None),
         ] {
             view.line_hints
                 .insert(3, vec![LineHint::Sign(span(text, 1))]);
@@ -1688,6 +1782,7 @@ mod tests {
             h: 120.0,
             text_h: 100.0,
             gutter_w: 40.0,
+            edge: 400.0,
             focused: false,
         };
         let text = |line| PanelAnchor::Text { line, col: 9 };
@@ -1722,6 +1817,7 @@ mod tests {
             h: 100.0,
             text_h: 100.0,
             gutter_w: 0.0,
+            edge: 300.0,
             focused: true,
         };
         let padded = |x, w| pad([x, 20.0, w, 40.0], &win, 10.0);
