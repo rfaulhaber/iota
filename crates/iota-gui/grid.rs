@@ -6,6 +6,8 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use glyphon::cosmic_text::fontdb;
+use glyphon::cosmic_text::skrifa::FontRef;
+use glyphon::cosmic_text::skrifa::raw::TableProvider;
 use iota_client::width::{cluster_width, painted};
 use iota_protocol::{Rgb, Style as ProtoStyle, StyleId, StyledSpan};
 use unicode_segmentation::UnicodeSegmentation;
@@ -237,7 +239,7 @@ impl ClusterCache {
     }
 }
 
-/// What a line of a cell grid is laid out with.
+/// What lines are shaped with, and those of a cell grid laid out.
 pub(crate) struct GridFont<'a> {
     pub font_system: &'a mut glyphon::FontSystem,
     pub clusters: &'a mut ClusterCache,
@@ -303,13 +305,25 @@ impl GridFont<'_> {
         faces.extend(self.font_system.db().faces().map(|face| face.id));
         text.chars().any(|c| {
             let font = faces.iter().copied().find(|&id| {
+                let index = self.font_system.db().face(id).map_or(0, |face| face.index);
                 let font = self.font_system.get_font(id, weight);
-                font.is_some_and(|font| font.as_swash().charmap().map(c) != 0)
+                font.is_some_and(|font| maps(font.data(), index, c))
             });
             self.clusters.face = font.or(self.clusters.face);
             font.is_some() || can_be_replaced(c)
         })
     }
+}
+
+/// Whether the font at `index` in `data` gives `c` a glyph, by a map of any format
+/// the shaper reads: swash, which draws the glyphs, reads two of those only.
+fn maps(data: &[u8], index: u32, c: char) -> bool {
+    let font = FontRef::from_index(data, index);
+    font.and_then(|font| font.cmap()).is_ok_and(|cmap| {
+        let tables = cmap.encoding_records().iter();
+        let mut tables = tables.filter_map(|record| record.subtable(cmap.offset_data()).ok());
+        tables.any(|table| table.map_codepoint(c).is_some_and(|id| id.to_u32() != 0))
+    })
 }
 
 /// Whether the shaper has other ways than a glyph to write `c`: it leaves out
@@ -412,11 +426,14 @@ pub(crate) fn grid_geometry(line: &GridLine, text: &str) -> Vec<(usize, f32, f32
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
+    use iota_client::ViewState;
+    use iota_protocol::CursorShape;
+
     use super::*;
-    use crate::paint::tests::{BG, FG, Wrapper, attrs, fixture, span};
+    use crate::paint::tests::{BG, FG, Wrapper, attrs, fixture, solo, span};
     use crate::paint::{
-        advance_at_byte, byte_of_char_column, char_column_at_x, char_geometry, cluster_under_caret,
-        line_width, on_fill, shape_line, span_extents, text_color, x_of_byte,
+        advance_at_byte, byte_of_char_column, caret_extent, char_column_at_x, char_geometry,
+        cluster_under_caret, line_width, on_fill, shape_line, span_extents, text_color, x_of_byte,
     };
 
     /// Lays lines out in the cells of the host's monospace font.
@@ -612,6 +629,21 @@ mod tests {
         // The letter is in the cell the caret takes, and is repainted on it.
         assert_eq!(cluster_under_caret(&line, 0, 0.0), Some((2, 3, 0.0)));
         assert_eq!(cluster_under_caret(&line, 2, 0.0), Some((2, 3, 0.0)));
+
+        // Of a wide one only the half in that cell is.
+        let line = grid.plain("\u{301}漢");
+        let whole = "\u{301}漢".len();
+        assert_eq!(cluster_under_caret(&line, 0, 0.0), Some((2, whole, 0.0)));
+        let win = solo(&ViewState::default(), 400.0);
+        let covered = |byte| {
+            let at = Some((&line, byte));
+            let (_, x, advance) = caret_extent(&win, 0.0, CursorShape::Block, at, 0, grid.m);
+            let bounds = win.caret_bounds((x, 0.0), advance, 20.0);
+            let start = win.text_x();
+            [bounds.left, bounds.right].map(|edge| ((edge as f32 - start) / cell).round())
+        };
+        assert_eq!(covered(0), [0.0, 1.0]);
+        assert_eq!(covered(2), [0.0, 2.0]);
     }
 
     /// Each client-side form of a line has the mixed color in it, while text that
@@ -741,6 +773,59 @@ mod tests {
             let searched = shape_line(font.font_system, None, 14.0, 20.0, 8, None, &spans, plain);
             let shaped = font.shape(&c, false, false);
             assert_eq!(glyphs(&shaped), glyphs(&searched), "{c:?}");
+        }
+    }
+
+    /// The bytes of a font of this host with `map` for its character map, or
+    /// `None` where there is none in a file of its own.
+    fn font_with_map(fonts: &glyphon::FontSystem, map: &[u8]) -> Option<Vec<u8>> {
+        let u16_at = |data: &[u8], at: usize| u16::from_be_bytes([data[at], data[at + 1]]);
+        let mut ids = fonts.db().faces().map(|face| face.id);
+        ids.find_map(|id| {
+            let alone = |data: &[u8], _| (!data.starts_with(b"ttcf")).then(|| data.to_vec());
+            let mut data = fonts.db().with_face_data(id, alone)??;
+            // Where the table is follows its name and its checksum.
+            let tables = 0..usize::from(u16_at(&data, 4));
+            let mut records = tables.map(|table| 12 + 16 * table);
+            let record = records.find(|&at| data[at..].starts_with(b"cmap"))?;
+            data.resize(data.len().next_multiple_of(4), 0);
+            for (at, value) in [(record + 8, data.len()), (record + 12, map.len())] {
+                data[at..at + 4].copy_from_slice(&u32::try_from(value).ok()?.to_be_bytes());
+            }
+            data.extend(map);
+            Some(data)
+        })
+    }
+
+    /// A font can map its characters in ways that only few do, and the shaper
+    /// knows them.
+    #[test]
+    fn a_character_is_found_whatever_format_its_font_maps_it_in() {
+        let Some(grid) = Grid::new() else { return };
+        // U+E123 to glyph 5, by a trimmed table and by a range of one glyph.
+        let formats: [&[u16]; 3] = [
+            &[6, 12, 0, 0xe123, 1, 5],
+            &[10, 0, 0, 22, 0, 0, 0, 0xe123, 0, 1, 5],
+            &[13, 0, 0, 28, 0, 0, 0, 1, 0, 0xe123, 0, 0xe123, 0, 5],
+        ];
+        for format in formats {
+            // One table, for all of Unicode on Windows, after this header.
+            let words = [&[0, 1, 3, 10, 0, 12], format].concat();
+            let map: Vec<u8> = words.iter().flat_map(|word| word.to_be_bytes()).collect();
+            let Some(data) = font_with_map(&grid.fonts, &map) else {
+                return;
+            };
+            let mut db = fontdb::Database::new();
+            db.load_font_data(data);
+            let mut grid = Grid {
+                fonts: glyphon::FontSystem::new_with_locale_and_db("en-US".to_owned(), db),
+                clusters: ClusterCache::new(),
+                m: grid.m,
+            };
+            let mut font = grid.font();
+            let shaped = font.shape("\u{e123}", false, false);
+            assert_eq!(rows(&shaped)[0].glyphs[0].glyph_id, 5, "{format:?}");
+            assert!(!font.has_glyph("\u{e124}", glyphon::Weight::NORMAL));
         }
     }
 

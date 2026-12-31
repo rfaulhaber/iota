@@ -286,7 +286,7 @@ impl Gfx {
         })
     }
 
-    /// What to lay the lines of a cell grid out with.
+    /// What to shape lines with, in a cell grid or not.
     pub fn grid_font(&mut self) -> GridFont<'_> {
         GridFont {
             font_system: &mut self.font_system,

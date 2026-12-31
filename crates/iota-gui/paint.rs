@@ -936,6 +936,16 @@ impl WinRect {
     pub fn text_bounds(&self, y: f32, h: f32) -> glyphon::TextBounds {
         self.row_bounds(self.text_x(), self.x + self.w, y, h)
     }
+
+    /// [`row_bounds`](Self::row_bounds) of what a block caret at `(x, y)`,
+    /// `advance` wide, covers. The cluster under it can go on outside the block, on
+    /// the left where the caret is held inside the window and on the right where
+    /// it stands on a cluster of no cells, and keeps its own color there.
+    pub fn caret_bounds(&self, (x, y): (f32, f32), advance: f32, h: f32) -> glyphon::TextBounds {
+        let left = x.max(self.text_x());
+        let right = (x + advance).min(self.x + self.w);
+        self.row_bounds(left, right.round(), y, h)
+    }
 }
 
 /// Resolve the cached `Layout` to clamped pixel window rects — or, before the
@@ -1165,19 +1175,6 @@ pub(crate) fn panel_at(panels: &[PaintedPanel], px: f32, py: f32) -> Option<&Pai
         let [x, y, w, h] = panel.frame;
         px >= x && px < x + w && py >= y && py < y + h
     })
-}
-
-/// Whether `panel` has a place in `win`, for a reader that needs no geometry.
-/// `anchor_at` is that of [`PaintedPanel::lay_out`].
-pub(crate) fn panel_shows(
-    panel: &Panel,
-    win: &WinRect,
-    m: CellMetrics,
-    anchor_at: impl FnOnce(u64, u64) -> Option<(usize, f32)>,
-) -> bool {
-    panel_spot(panel.anchor, win, m, anchor_at)
-        .and_then(|spot| panel_rect(win, m, spot, 0.0, panel.rows.len()))
-        .is_some()
 }
 
 /// `win` above its status row in whole cells, its gutter included. A window's
@@ -1907,7 +1904,7 @@ pub(crate) mod tests {
     }
 
     /// The only window of a client `width` px wide and 12 rows high.
-    fn solo(view: &ViewState, width: f32) -> WinRect {
+    pub(crate) fn solo(view: &ViewState, width: f32) -> WinRect {
         layout_win_rects(None, Some(V1), M, width, 240.0, |_| at_top(view))[0]
     }
 

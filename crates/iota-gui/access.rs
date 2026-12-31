@@ -84,6 +84,9 @@ pub(crate) struct AccessWin {
 /// A floating panel (docs/display.org DV-11), one string per row. It never
 /// owns focus: the keys that move its selection go to the text.
 pub(crate) struct AccessPanel {
+    /// The box its rows are in, in physical px: x, y, width and height. It can
+    /// be too low for all of them.
+    pub rect: [f32; 4],
     pub rows: Vec<String>,
     pub selected: Option<usize>,
 }
@@ -306,15 +309,22 @@ pub(crate) fn build_tree(
             focus = id;
         }
         if let Some(panel) = &win.panel {
+            let [x, y, w, h] = panel.rect;
             let mut options: Vec<NodeId> = Vec::with_capacity(panel.rows.len());
             for (row, text) in panel.rows.iter().enumerate() {
                 let mut option = Node::new(Role::ListBoxOption);
                 option.set_label(text.as_str());
                 option.set_selected(panel.selected == Some(row));
+                let top = row as f32 * line_h;
+                if top + line_h <= h + 0.5 {
+                    option.set_bounds(rect(x, y + top, x + w, y + top + line_h));
+                }
                 options.push(option_id(win.key, row));
                 nodes.push((option_id(win.key, row), option));
             }
             let mut list = Node::new(Role::ListBox);
+            list.set_label(format!("Panel over {}", win.label));
+            list.set_bounds(rect(x, y, x + w, y + h));
             list.set_children(options);
             nodes.push((panel_id(win.key), list));
             root_children.push(panel_id(win.key));
@@ -631,23 +641,33 @@ mod tests {
 
         let mut with = win(vec![line(0, "sa")], Some((0, 2)));
         with.panel = Some(AccessPanel {
-            rows: vec!["save".into(), "say".into()],
+            rect: [30.0, 40.0, 60.0, 40.0],
+            rows: vec!["save".into(), "say".into(), "sail".into()],
             selected: Some(1),
         });
         let update = build_tree(&[with], "", None, 20.0);
         let list = node_of(&update, panel_id(7));
         assert_eq!(list.role(), Role::ListBox);
+        assert_eq!(list.label(), Some("Panel over alpha.txt"));
+        assert_eq!(list.bounds(), Some(rect(30.0, 40.0, 90.0, 80.0)));
         let options: Vec<_> = list
             .children()
             .iter()
             .map(|&id| node_of(&update, id))
-            .map(|node| (node.role(), node.label(), node.is_selected()))
+            .map(|node| {
+                assert_eq!(node.role(), Role::ListBoxOption);
+                (node.label(), node.is_selected(), node.bounds())
+            })
             .collect();
+        let first = rect(30.0, 40.0, 90.0, 60.0);
+        let second = rect(30.0, 60.0, 90.0, 80.0);
         assert_eq!(
             options,
             [
-                (Role::ListBoxOption, Some("save"), Some(false)),
-                (Role::ListBoxOption, Some("say"), Some(true)),
+                (Some("save"), Some(false), Some(first)),
+                (Some("say"), Some(true), Some(second)),
+                // There is no room for it on the screen.
+                (Some("sail"), Some(false), None),
             ]
         );
         let root = node_of(&update, ROOT);
