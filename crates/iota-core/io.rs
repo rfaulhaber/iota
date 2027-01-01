@@ -12,7 +12,7 @@
 //! Higher-level concerns (where to save, when to save, what to do on failure)
 //! are handled in Lua.
 
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use camino::{Utf8Path, Utf8PathBuf};
 
@@ -300,7 +300,8 @@ pub async fn save_buffer(buffer: &mut Buffer, force: bool) -> Result<()> {
 ///
 /// Non-Unix targets keep the plain temp-and-persist behavior; ownership,
 /// permissions and symlink semantics there are a separate model, and a
-/// read-only file there fails the rename itself.
+/// read-only file there fails the rename itself. On Windows an open file does
+/// too, and the write waits up to two seconds for it to be closed.
 ///
 /// On every platform the write checks the target against `expected`
 /// before it writes anything and again right before the rename, since the
@@ -606,9 +607,45 @@ fn write_atomic_blocking(
     temp.as_file().sync_all()?;
     let landed = FileIdentity::from_metadata(&temp.as_file().metadata()?);
     synced();
-    check()?;
-    temp.persist(target).map_err(|e| Error::Io(e.error))?;
+    replace(temp, target, check)?;
     Ok(landed)
+}
+
+/// How long a write waits for other programs to close the file it replaces.
+const IN_USE_LIMIT: Duration = Duration::from_secs(2);
+
+/// Rename `temp` to `target` if `check` allows it. Windows replaces no file that
+/// is open, and a virus scanner or an indexer can have any file open for a
+/// moment, so there this tries again for a while. Whoever has the file open may
+/// be writing it, which is why every try is checked. Blocks the thread.
+fn replace(
+    mut temp: tempfile::NamedTempFile,
+    target: &Utf8Path,
+    check: impl Fn() -> Result<()>,
+) -> Result<()> {
+    let deadline = Instant::now() + IN_USE_LIMIT;
+    loop {
+        check()?;
+        match temp.persist(target) {
+            Ok(_) => return Ok(()),
+            Err(err) if may_be_in_use(&err.error, target) && Instant::now() < deadline => {
+                temp = err.file;
+                std::thread::park_timeout(Duration::from_millis(20));
+            }
+            Err(err) => return Err(Error::Io(err.error)),
+        }
+    }
+}
+
+/// Whether `err`, from replacing `target`, can mean that the file is open. The
+/// same error stands for what no wait changes: a read-only file, a directory.
+fn may_be_in_use(err: &std::io::Error, target: &Utf8Path) -> bool {
+    const ACCESS_DENIED: i32 = 5;
+    const SHARING_VIOLATION: i32 = 32;
+    cfg!(windows)
+        && matches!(err.raw_os_error(), Some(ACCESS_DENIED | SHARING_VIOLATION))
+        && fs_err::metadata(target)
+            .is_ok_and(|found| found.is_file() && !found.permissions().readonly())
 }
 
 /// Pick a directory for the temp file: the parent of `target`, or `.`.
@@ -840,8 +877,7 @@ fn write_journal_blocking(target: &Utf8Path, line: &str, text: &str) -> Result<(
     std::io::Write::write_all(&mut temp, line.as_bytes())?;
     std::io::Write::write_all(&mut temp, text.as_bytes())?;
     temp.as_file().sync_all()?;
-    temp.persist(target).map_err(|e| Error::Io(e.error))?;
-    Ok(())
+    replace(temp, target, || Ok(()))
 }
 
 /// Read a whole journal. A file past the size cap, or one that is not a
@@ -1422,6 +1458,99 @@ mod tests {
         })
         .unwrap();
         assert_eq!(fs_err::read(&path).unwrap(), b"forced");
+    }
+
+    /// Windows replaces no file that is open.
+    #[cfg(windows)]
+    mod in_use {
+        use std::io::Write;
+
+        use super::*;
+
+        const A_MOMENT: Duration = Duration::from_millis(150);
+
+        /// Run `then` after a moment, on a thread of its own.
+        fn in_a_moment(then: impl FnOnce() + Send + 'static) {
+            std::thread::spawn(move || {
+                std::thread::park_timeout(A_MOMENT);
+                then();
+            });
+        }
+
+        #[test]
+        fn a_save_waits_for_another_program_to_close_the_file() {
+            let dir = tempdir();
+            let path = path_in(&dir, "a.txt");
+            fs_err::write(&path, b"original").unwrap();
+            let expected = Expected::File(identity_of(&path));
+            write_atomic_blocking(&path, b"mine", expected, None, || {
+                let reader = fs_err::File::open(&path).unwrap();
+                in_a_moment(move || drop(reader));
+            })
+            .unwrap();
+            assert_eq!(fs_err::read(&path).unwrap(), b"mine");
+        }
+
+        #[test]
+        fn a_journal_waits_too() {
+            let dir = tempdir();
+            let path = path_in(&dir, "a.journal");
+            fs_err::write(&path, b"original").unwrap();
+            let reader = fs_err::File::open(&path).unwrap();
+            in_a_moment(move || drop(reader));
+            write_journal_blocking(&path, "header\n", "text").unwrap();
+            assert_eq!(fs_err::read(&path).unwrap(), b"header\ntext");
+        }
+
+        #[test]
+        fn what_is_written_during_the_wait_is_a_conflict() {
+            let dir = tempdir();
+            let path = path_in(&dir, "a.txt");
+            fs_err::write(&path, b"original").unwrap();
+            let expected = Expected::File(identity_of(&path));
+            let err = write_atomic_blocking(&path, b"mine", expected, None, || {
+                let mut file = fs_err::OpenOptions::new().append(true).open(&path).unwrap();
+                in_a_moment(move || {
+                    file.write_all(b", and theirs").unwrap();
+                    in_a_moment(move || drop(file));
+                });
+            })
+            .unwrap_err();
+            assert!(matches!(err, Error::ChangedOnDisk { .. }), "{err}");
+        }
+
+        #[test]
+        fn a_file_that_stays_open_is_an_error_and_keeps_its_text() {
+            let dir = tempdir();
+            let path = path_in(&dir, "a.txt");
+            fs_err::write(&path, b"original").unwrap();
+            let reader = fs_err::File::open(&path).unwrap();
+            let err = write_atomic_blocking(&path, b"mine", Expected::Any, None, || {});
+            assert!(matches!(err, Err(Error::Io(_))), "{err:?}");
+            drop(reader);
+            assert_eq!(fs_err::read(&path).unwrap(), b"original");
+            assert_eq!(fs_err::read_dir(dir.path()).unwrap().count(), 1);
+        }
+
+        #[test]
+        fn a_read_only_file_is_refused_at_once() {
+            let dir = tempdir();
+            let path = path_in(&dir, "a.txt");
+            fs_err::write(&path, b"original").unwrap();
+            let set = |read_only| {
+                let mut permissions = fs_err::metadata(&path).unwrap().permissions();
+                permissions.set_readonly(read_only);
+                fs_err::set_permissions(&path, permissions).unwrap();
+            };
+            set(true);
+            let begun = Instant::now();
+            let err = write_atomic_blocking(&path, b"mine", Expected::Any, None, || {});
+            let took = begun.elapsed();
+            // The directory of the test cannot be removed with it.
+            set(false);
+            assert!(matches!(err, Err(Error::Io(_))), "{err:?}");
+            assert!(took < Duration::from_secs(1), "{took:?}");
+        }
     }
 
     /// Agreeing to replace a file covers that file and no later one, at both

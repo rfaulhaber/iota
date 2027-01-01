@@ -203,6 +203,8 @@ The read job detects the file's encoding, decodes it and stages the result. =app
 
 Elsewhere the write is a temporary file and a rename, and the rename onto a read-only file fails by itself. Private state files are always =0o600=.
 
+Windows does not replace a file that any program has open, and virus scanners and indexers open files for a moment. A write there, recovery journals included, tries again for up to two seconds before it fails, and compares the target with what the caller expects before every try.
+
 ** Changes made by other programs
 
 A buffer records the identity of its file: modification time, size and, on Unix, device and inode. Loading records it, taking the metadata before the content, so that a write landing in between causes a needless prompt and never a silent overwrite. A successful save records it from the temporary file before the rename, so it cannot describe another program's write. A new or scratch buffer has none, and changing a buffer's path drops it.
