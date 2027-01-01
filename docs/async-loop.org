@@ -181,7 +181,7 @@ Only one write to a path can be in flight, and saves, =iota.fs= and recovery jou
 
 A save to another file changes the buffer's path only when the write lands. A save that fails or is declined leaves the buffer on the file it had, and if the buffer was renamed meanwhile, the write counts as a copy. Another spelling of the buffer's own path is not another file; a symlink to the buffer's file is.
 
-The =save= command (=C-s=) runs the =buffer-save= hook after a successful write.
+The =save= command (=C-s=) runs the =buffer-save= hook after a successful write, and then shows the status.
 
 ** Opening
 

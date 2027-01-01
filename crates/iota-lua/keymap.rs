@@ -997,7 +997,7 @@ impl InputRouter {
             return Ok(());
         };
         let ctx = build_context(lua, client, view, None, None, None, None, &[])?;
-        dispatcher.dispatch_function(lua, hook, Value::Table(ctx))?;
+        run_state_hook(lua, dispatcher, &state, "settle", hook, ctx);
         Ok(())
     }
 
@@ -1007,6 +1007,7 @@ impl InputRouter {
     /// `set_state`.
     /// A hook may transition again, so this loops until the queue drains, bounded
     /// by [`MAX_HOOK_DRAIN`] so a ping-ponging pair of hooks cannot hang input.
+    /// A hook that raises is reported, and the rest still run.
     fn fire_state_hooks(
         &mut self,
         lua: &Lua,
@@ -1041,7 +1042,7 @@ impl InputRouter {
                 if let Some(hook) = state_hook(lua, &transition.from, "on_exit")? {
                     let ctx =
                         build_context(lua, client, transition.view, None, None, None, None, &[])?;
-                    dispatcher.dispatch_function(lua, hook, Value::Table(ctx))?;
+                    run_state_hook(lua, dispatcher, &transition.from, "on_exit", hook, ctx);
                 }
                 // The destination's declared caret shape (`cursor = "bar" |
                 // "block" | "underline"`, docs/keymap-state-mode.org) is
@@ -1062,7 +1063,7 @@ impl InputRouter {
                 if let Some(hook) = state_hook(lua, &transition.to, "on_enter")? {
                     let ctx =
                         build_context(lua, client, transition.view, None, None, None, None, &[])?;
-                    dispatcher.dispatch_function(lua, hook, Value::Table(ctx))?;
+                    run_state_hook(lua, dispatcher, &transition.to, "on_enter", hook, ctx);
                 }
             }
         }
@@ -1517,6 +1518,23 @@ fn state_hook(lua: &Lua, name: &str, hook: &str) -> mlua::Result<Option<Function
     match def.get::<Value>(hook)? {
         Value::Function(hook) => Ok(Some(hook)),
         _ => Ok(None),
+    }
+}
+
+/// Run a state's `which` hook in a coroutine of its own, reporting an error it
+/// raises. The command that led here has run, and so must the hooks after this
+/// one, which other packages may own. An error of the command's own is reported
+/// after this and is the message left showing.
+fn run_state_hook(
+    lua: &Lua,
+    dispatcher: &mut Dispatcher,
+    state: &str,
+    which: &str,
+    hook: Function,
+    ctx: Table,
+) {
+    if let Err(err) = dispatcher.dispatch_function(lua, hook, Value::Table(ctx)) {
+        crate::ui::report_error(lua, &format!("the {which} hook of state {state:?}"), &err);
     }
 }
 
@@ -7199,6 +7217,49 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(rt.eval::<String>("LANG").unwrap(), "lua");
         assert_eq!(rt.eval::<String>("ACTIVE").unwrap(), "lua");
+    }
+
+    /// A save under a new name gives the buffer that name's modes and drops the
+    /// old name's, but not a mode something else made active.
+    #[tokio::test]
+    async fn saving_under_a_new_name_swaps_the_detected_modes() {
+        let (rt, mut d, mut r, v) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| format!("{}/{name}", dir.path().display());
+        runtime_define(&rt, PROBE_MODE);
+        runtime_define(
+            &rt,
+            r#"
+            ENTERS = 0
+            iota.hook.add("mode-enter", function() ENTERS = ENTERS + 1 end)
+            iota.mode.define("by-hand", { category = "ui" })
+            iota.command.define("hand", function(ctx)
+              iota.mode.__set_active(ctx.buffer:id(), { "by-hand" })
+            end)
+            iota.command.define("type", function(ctx) ctx.view:insert("x") end)
+        "#,
+        );
+        cmd(&mut r, &rt, &mut d, v, "hand", &[]);
+        for (name, active, lang, enters) in [
+            ("new.rs", "by-hand,rust", "rust", 1),
+            ("new.rs", "by-hand,rust", "rust", 1),
+            ("new.md", "by-hand,markdown", "markdown", 2),
+            ("new.txt", "by-hand", "nil", 2),
+        ] {
+            cmd(&mut r, &rt, &mut d, v, "type", &[]);
+            ui_effects(&rt);
+            cmd(&mut r, &rt, &mut d, v, "save", &[&at(name)]);
+            drive_io(&rt, &mut d).await;
+            let status = ui_effects(&rt).into_iter().rev().find_map(|e| match e {
+                ui::UiEffect::Status(text) => Some(text),
+                _ => None,
+            });
+            assert!(status.is_some_and(|s| s.contains(name)), "{name}");
+            cmd(&mut r, &rt, &mut d, v, "probe_mode", &[]);
+            assert_eq!(rt.eval::<String>("return tostring(LANG)").unwrap(), lang);
+            assert_eq!(rt.eval::<String>("return ACTIVE").unwrap(), active);
+            assert_eq!(rt.eval::<i64>("return ENTERS").unwrap(), enters, "{name}");
+        }
     }
 
     #[tokio::test]
@@ -17726,5 +17787,60 @@ pub(crate) mod tests {
                 .is_err()
         );
         assert!(rt.eval::<bool>("return ENTERED == true").unwrap());
+    }
+
+    /// A state hook that raises is reported and stops nothing: the hooks due
+    /// after it, the next state's caret shape and `settle` all still come.
+    #[tokio::test]
+    async fn a_state_hook_that_raises_does_not_stop_the_others() {
+        let (rt, mut d, mut r, v) = setup();
+        runtime_define(
+            &rt,
+            r#"
+            LOG = {}
+            local function log(text) LOG[#LOG + 1] = text end
+            iota.state.define("broken", {
+              on_enter = function(ctx) ctx.view:set_state("last"); error("bad enter") end,
+              on_exit = function() log("exit"); error("bad exit") end,
+            })
+            iota.state.define("last", {
+              cursor = "bar",
+              on_enter = function() log("enter") end,
+              settle = function() log("settle"); error("bad settle") end,
+            })
+            iota.command.define("switch", function(ctx) ctx.view:set_state("broken") end)
+            iota.command.define("stay", function() log("stay") end)
+        "#,
+        );
+        ui_effects(&rt);
+
+        r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "switch", &[])
+            .unwrap();
+
+        assert_eq!(
+            rt.eval::<String>("return table.concat(LOG, ' ')").unwrap(),
+            "exit enter settle"
+        );
+        let mut said = Vec::new();
+        let mut shape = None;
+        for effect in ui_effects(&rt) {
+            match effect {
+                ui::UiEffect::Message(text) => said.push(text),
+                ui::UiEffect::CursorStyle { shape: s, .. } => shape = Some(s),
+                _ => {}
+            }
+        }
+        assert_eq!(said.len(), 3, "{said:?}");
+        for (text, want) in said.iter().zip(["bad enter", "bad exit", "bad settle"]) {
+            assert!(text.contains(want), "{said:?}");
+        }
+        assert_eq!(shape.as_deref(), Some("bar"));
+
+        r.feed_command(rt.lua(), &mut d, TEST_CLIENT, v, "stay", &[])
+            .unwrap();
+        assert_eq!(
+            rt.eval::<String>("return table.concat(LOG, ' ')").unwrap(),
+            "exit enter settle stay settle"
+        );
     }
 }

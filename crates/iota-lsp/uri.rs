@@ -17,9 +17,8 @@
 //! `MAX_PATH` and path normalization; it is stripped, not reproduced.
 //! [`encode`]/[`decode`] take the platform as a `windows` flag rather than
 //! reading `cfg!` themselves, so both branches type-check and are unit-tested
-//! on every host. `iota-protocol`'s `platform_socket_name` takes a `cfg!`
-//! result for the same reason. [`file_uri`]/[`uri_to_path`] pass
-//! `cfg!(windows)` for real use.
+//! on every host. [`file_uri`]/[`uri_to_path`] pass `cfg!(windows)` for real
+//! use.
 
 use camino::{Utf8Path, Utf8PathBuf};
 

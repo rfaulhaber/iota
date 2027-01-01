@@ -177,34 +177,62 @@ local function file_info(payload)
   }
 end
 
--- Recompute the desired mode set for `payload` (`{ view, buffer, path }`, the
--- `buffer-open` shape) and diff it against what is active: exit the
--- modes that no longer match, enter the new ones, and store the new ordered
--- set. Re-opening the same type is a no-op; switching type swaps the modes.
-function iota.mode.__redetect(payload)
+-- buffer id -> `{ path, modes }`: the file name detection last ran for, and the
+-- set of modes it chose.
+local detected = {}
+
+-- Recompute the modes that match `payload` (`{ view, buffer, path }`, the
+-- `buffer-open` shape) and diff them against the ones detection chose before:
+-- exit those that no longer match, enter the new ones, and store the new
+-- ordered set. A mode that something else made active stays. Re-opening the
+-- same type is a no-op; switching type swaps the modes.
+local function redetect(payload)
   local buffer, view = payload.buffer, payload.view
   if not buffer then return end
   local bufid = buffer:id()
 
-  local desired = order_modes(iota.mode.detect(file_info(payload)))
-  local desired_set = {}
-  for _, n in ipairs(desired) do desired_set[n] = true end
+  local matching = iota.mode.detect(file_info(payload))
+  local chosen = {}
+  for _, n in ipairs(matching) do chosen[n] = true end
 
-  local current = iota.mode.__active[bufid] or {}
-  local current_set = {}
-  for _, n in ipairs(current) do current_set[n] = true end
-
-  for _, n in ipairs(current) do
-    if not desired_set[n] then iota.mode.exit(view, buffer, n) end
+  local before = detected[bufid] and detected[bufid].modes or {}
+  local current, kept = {}, {}
+  for _, n in ipairs(iota.mode.active(buffer)) do
+    current[n] = true
+    if not chosen[n] then
+      if before[n] then iota.mode.exit(view, buffer, n) else kept[#kept + 1] = n end
+    end
   end
-  for _, n in ipairs(desired) do
-    if not current_set[n] then iota.mode.enter(view, buffer, n) end
+  for _, n in ipairs(order_modes(matching)) do
+    if not current[n] then iota.mode.enter(view, buffer, n) end
   end
 
-  iota.mode.__set_active(bufid, desired)
+  detected[bufid] = { path = buffer:file_path(), modes = chosen }
+  iota.mode.__set_active(bufid, order_modes(table.move(kept, 1, #kept, #matching + 1, matching)))
 end
 
-iota.hook.add("buffer-open", iota.mode.__redetect, { id = "mode-activation" })
+iota.hook.add("buffer-open", redetect, { id = "mode-activation" })
+
+-- A save that gave the buffer another name may have given it another type.
+iota.hook.add("buffer-save", function(payload)
+  local buffer = payload.buffer
+  if not buffer then return end
+  local path, last = buffer:file_path(), detected[buffer:id()]
+  if last == nil or last.path ~= path then
+    redetect({ view = payload.view, buffer = buffer, path = path })
+  end
+end, { id = "mode-save" })
+
+-- Take `name`, which detection did not choose, out of the buffer's active modes.
+function iota.mode.__drop(view, buffer, name)
+  local rest = {}
+  for _, n in ipairs(iota.mode.active(buffer)) do
+    if n ~= name then rest[#rest + 1] = n end
+  end
+  if #rest == #iota.mode.active(buffer) then return end
+  iota.mode.exit(view, buffer, name)
+  iota.mode.__set_active(buffer:id(), rest)
+end
 
 -- The keymap candidate maps an open buffer's active modes contribute, highest
 -- category priority first (the stored order). Consulted by `iota.keymap.walk`

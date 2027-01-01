@@ -75,14 +75,14 @@ end, { id = "lsp-ensure", after = { "mode-activation" } })
 
 -- The buffer-save event (fired by the save command): flush pending changes,
 -- then didSave (one of document sync's flush points). A save that moved the
--- buffer to another path re-ensures first, and that can fail to start a
--- server.
+-- buffer to another path re-ensures first, once the modes have attached the
+-- new name's language, and that can fail to start a server.
 iota.hook.add("buffer-save", function(payload)
   if payload.buffer and iota.lsp.__did_save then
     local _, err = iota.lsp.__did_save(payload.buffer)
     if err then iota.message("lsp: " .. err.message) end
   end
-end, { id = "lsp-did-save" })
+end, { id = "lsp-did-save", after = { "mode-save" } })
 
 -- The primary cursor. Diagnostics navigation acts on it alone, following the
 -- multiple-cursor policy (docs/multiple-cursor-semantics.org).
