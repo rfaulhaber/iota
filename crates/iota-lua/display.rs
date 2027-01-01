@@ -450,10 +450,10 @@ mod tests {
         let runtime = Utf8Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
         let mut files = Vec::new();
         walk(&runtime, &mut files);
-        let writers: Vec<String> = files
+        let writers: Vec<&Utf8Path> = files
             .iter()
             .filter(|path| !active_mode_writes(&fs_err::read_to_string(path).unwrap()).is_empty())
-            .map(|path| path.strip_prefix(&runtime).unwrap().to_string())
+            .map(|path| path.strip_prefix(&runtime).unwrap())
             .collect();
         assert_eq!(writers, ["core/mode.lua"]);
 

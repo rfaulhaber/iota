@@ -2263,7 +2263,8 @@ pub(crate) mod tests {
     fn a_reader_gets_each_wrapped_characters_row() {
         let Some(mut w) = Wrapper::new() else { return };
         let text = "aaaa 漢字 bbbb";
-        let shaped = w.shape(text, 6);
+        // No room behind the blank, whether or not a font here has 漢 in two cells.
+        let shaped = w.shape(text, 5);
         let chars: Vec<(usize, i32, i32)> = char_geometry(&shaped, text)
             .into_iter()
             .map(|(row, x, advance)| w.cells((row, x, advance)))
@@ -2354,20 +2355,35 @@ pub(crate) mod tests {
         assert_eq!(rows_of(&one, 4), [0, 0, 0, 0, 1, 1, 1, 1]);
         let two = [span("שלום", 0), span("עולם", 1)];
         assert_eq!(rows_of(&two, 4), [1, 1, 1, 1, 0, 0, 0, 0]);
-        assert_eq!(rows_of(&[span("ש漢字", 0)], 1), [0, 1, 3]);
+        // With room for no character in any font.
+        assert_eq!(rows_of(&[span("ש漢字", 0)], 0), [0, 1, 3]);
         // The parts of a letter with marks can be on two rows. It is on the first.
         let marked = [span("ש", 1), span("שָׁa", 0)];
-        assert_eq!(rows_of(&marked, 2), [1, 0, 0, 0, 2]);
+        let rows = rows_of(&marked, 0);
+        assert_eq!(rows[1..4], [0, 0, 0]);
+        assert!(rows[0] > 1, "control: its parts are on two rows: {rows:?}");
+        assert_eq!(rows[4], rows[0] + 1);
+        for columns in 1..=5 {
+            let rows = rows_of(&marked, columns);
+            assert_eq!(rows[1..4], [0, 0, 0], "{columns} columns");
+        }
 
         // A background covers a row's part of its span, wherever the row is.
         let shaped = w.shape_spans(&two, 4);
-        let pieces = |start, len| -> Vec<(usize, i32, i32)> {
-            let pieces = span_extents(&shaped, start, len);
-            pieces.into_iter().map(|piece| w.cells(piece)).collect()
+        let pieces = |start, len| span_extents(&shaped, start, len);
+        let [upper, lower] = pieces(0, 16)[..] else {
+            panic!("{:?}", pieces(0, 16));
         };
-        assert_eq!(pieces(0, 16), [(0, 0, 4), (1, 0, 4)]);
-        assert_eq!(pieces(0, 8), [(1, 0, 4)]);
-        assert_eq!(pieces(8, 4), [(0, 2, 4)]);
+        assert_eq!((upper.0, lower.0), (0, 1));
+        assert_eq!(pieces(0, 8), [lower]);
+        assert_eq!(pieces(8, 8), [upper]);
+        // The first half of a word is the right one.
+        let (_, left, right) = upper;
+        let [(0, middle, end)] = pieces(8, 4)[..] else {
+            panic!("{:?}", pieces(8, 4));
+        };
+        assert!(left < middle && middle < right && end == right);
+        assert_eq!(pieces(12, 4), [(0, left, middle)]);
     }
 
     #[test]

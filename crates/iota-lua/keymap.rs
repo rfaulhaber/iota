@@ -16524,7 +16524,7 @@ pub(crate) mod tests {
         let seen = messages(&rt);
         assert!(
             seen.iter()
-                .any(|m| m.starts_with("saved ") && m.contains("sessions/b-")),
+                .any(|m| m.starts_with("saved ") && m.replace('\\', "/").contains("sessions/b-")),
             "{seen:?}"
         );
     }
