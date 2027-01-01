@@ -6,6 +6,8 @@
 use std::sync::Arc;
 
 use glyphon::cosmic_text::fontdb;
+use glyphon::cosmic_text::skrifa::FontRef;
+use glyphon::cosmic_text::skrifa::raw::TableProvider;
 use winit::window::Window;
 
 use crate::GuiError;
@@ -62,11 +64,36 @@ pub(crate) fn base_attrs(family: Option<&str>) -> glyphon::Attrs<'_> {
 /// and codepoint coverage alone, ignoring style, so a family's italic face
 /// can win for upright text purely by load order.
 pub(crate) fn load_font_system() -> glyphon::FontSystem {
-    let locale = sys_locale::get_locale().unwrap_or_else(|| "en-US".to_owned());
     let mut db = fontdb::Database::new();
     db.load_system_fonts();
+    font_system_over(db)
+}
+
+fn font_system_over(mut db: fontdb::Database) -> glyphon::FontSystem {
+    let locale = sys_locale::get_locale().unwrap_or_else(|| "en-US".to_owned());
+    drop_unscaled(&mut db);
     resolve_monospace(&mut db);
     glyphon::FontSystem::new_with_locale_and_db(locale, db)
+}
+
+/// Remove the faces that do not say how many units an em has, as Apple's
+/// bitmap-only ones do not: they have a `bhed` table and no `head`. The shaper
+/// divides every advance by that number and takes such a face where no other has
+/// a character, and the text after it is then at no position at all.
+fn drop_unscaled(db: &mut fontdb::Database) {
+    let scaled = |data: &[u8], index| {
+        let head = FontRef::from_index(data, index).and_then(|font| font.head());
+        head.is_ok_and(|head| head.units_per_em() > 0)
+    };
+    let faces = db.faces().map(|face| (face.id, &face.post_script_name));
+    let unscaled: Vec<_> = faces
+        .filter(|&(id, _)| db.with_face_data(id, scaled) == Some(false))
+        .map(|(id, name)| (id, name.clone()))
+        .collect();
+    for (id, name) in unscaled {
+        log::info!("font: {name:?} has no scale and is not used");
+        db.remove_face(id);
+    }
 }
 
 /// Point the generic monospace family at an installed one: fontconfig's
@@ -610,6 +637,48 @@ mod tests {
             ),
             "resolved monospace family {name:?} has no upright face"
         );
+    }
+
+    /// The bytes of a font of this host with its `head` table under the name it
+    /// has in Apple's bitmap-only fonts, or `None` where no font in a file of its
+    /// own has one.
+    fn font_without_scale(db: &fontdb::Database) -> Option<Vec<u8>> {
+        let renamed = |data: &[u8], _| {
+            if data.starts_with(b"ttcf") {
+                return None;
+            }
+            let mut data = data.to_vec();
+            // The directory: 16 bytes for each table, in the order of their names.
+            let tables = usize::from(u16::from_be_bytes([data[4], data[5]]));
+            let directory = &mut data[12..12 + tables * 16];
+            let mut records: Vec<Vec<u8>> = directory.chunks(16).map(<[u8]>::to_vec).collect();
+            let mut names = records.iter_mut().map(|record| &mut record[..4]);
+            names
+                .find(|name| *name == b"head")?
+                .copy_from_slice(b"bhed");
+            records.sort();
+            directory.copy_from_slice(&records.concat());
+            Some(data)
+        };
+        let mut ids = db.faces().map(|face| face.id);
+        ids.find_map(|id| db.with_face_data(id, renamed)?)
+    }
+
+    #[test]
+    fn a_font_without_a_scale_is_not_used() {
+        let mut db = fontdb::Database::new();
+        db.load_system_fonts();
+        let Some(data) = font_without_scale(&db) else {
+            return;
+        };
+        let scaled = font_system_over(db.clone()).db().len();
+        db.load_font_data(data);
+        let id = db.faces().last().unwrap().id;
+        assert!(db.len() > scaled, "control: the database takes it");
+        let font_system = font_system_over(db);
+        assert!(font_system.db().face(id).is_none());
+        assert_eq!(font_system.db().len(), scaled);
+        assert!(scaled > 0);
     }
 
     /// The alias walk mirrors fontconfig's list construction.
