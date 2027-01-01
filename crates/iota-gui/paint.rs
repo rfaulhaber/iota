@@ -565,10 +565,46 @@ pub(crate) fn row_of_byte<'a>(line: impl Into<Laid<'a>>, byte: usize) -> usize {
     found.0
 }
 
-/// The glyph cluster covering `byte`.
-fn glyph_at_byte(buffer: &glyphon::Buffer, byte: usize) -> Option<&LayoutGlyph> {
+/// A glyph cluster on a row: its bytes, its left edge and its width.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct RowCluster {
+    start: usize,
+    end: usize,
+    x: f32,
+    w: f32,
+}
+
+impl RowCluster {
+    /// The cluster drawn by `glyphs`. There can be several, the first of them
+    /// rightmost in a row that reads from the right, and some without a width.
+    fn of(glyphs: &[LayoutGlyph]) -> Option<Self> {
+        let first = glyphs.first()?;
+        let x = glyphs.iter().map(|g| g.x).fold(first.x, f32::min);
+        let right = glyphs.iter().map(|g| g.x + g.w).fold(x, f32::max);
+        Some(RowCluster {
+            start: first.start,
+            end: first.end,
+            x,
+            w: right - x,
+        })
+    }
+}
+
+/// The clusters of a row's `glyphs`, in the order they were laid out in.
+fn clusters(glyphs: &[LayoutGlyph]) -> impl Iterator<Item = RowCluster> {
+    let clusters = glyphs.chunk_by(|a, b| a.start == b.start);
+    clusters.filter_map(RowCluster::of)
+}
+
+/// The cluster of `glyphs` covering `byte`.
+fn cluster_in(glyphs: &[LayoutGlyph], byte: usize) -> Option<RowCluster> {
+    clusters(glyphs).find(|cluster| (cluster.start..cluster.end).contains(&byte))
+}
+
+/// The glyph cluster covering `byte`, on the row that is for it.
+fn cluster_at_byte(buffer: &glyphon::Buffer, byte: usize) -> Option<RowCluster> {
     let row = rows(buffer).get(row_of_byte(buffer, byte))?;
-    row.glyphs.iter().find(|g| (g.start..g.end).contains(&byte))
+    cluster_in(&row.glyphs, byte)
 }
 
 /// The caret position for `byte`: its row and the left edge of the glyph
@@ -585,7 +621,7 @@ pub(crate) fn x_of_byte<'a>(line: impl Into<Laid<'a>>, byte: usize) -> (usize, f
     };
     let row = row_of_byte(buffer, byte);
     let end_x = || rows(buffer).get(row).map_or(0.0, row_end_x);
-    let x = glyph_at_byte(buffer, byte).map_or_else(end_x, |glyph| glyph.x);
+    let x = cluster_at_byte(buffer, byte).map_or_else(end_x, |cluster| cluster.x);
     (row, x)
 }
 
@@ -599,7 +635,7 @@ pub(crate) fn line_width<'a>(line: impl Into<Laid<'a>>) -> f32 {
 /// `None` past the end of the line and on a blank it broke at.
 pub(crate) fn advance_at_byte<'a>(line: impl Into<Laid<'a>>, byte: usize) -> Option<f32> {
     match line.into() {
-        Laid::Text(buffer) => glyph_at_byte(buffer, byte).map(|glyph| glyph.w),
+        Laid::Text(buffer) => cluster_at_byte(buffer, byte).map(|cluster| cluster.w),
         Laid::Grid(line) => {
             let k = line.cluster_at(byte)?;
             // A caret on a cluster of no cells has to show.
@@ -631,12 +667,13 @@ pub(crate) fn cluster_under_caret<'a>(
         }
     };
     let (row, own_x) = x_of_byte(buffer, byte);
-    let glyph = if own_x - x < 0.5 {
-        glyph_at_byte(buffer, byte)?
+    let cluster = if own_x - x < 0.5 {
+        cluster_at_byte(buffer, byte)?
     } else {
-        glyph_at_x(rows(buffer).get(row)?, x + 0.5)?
+        let row = rows(buffer).get(row)?;
+        cluster_in(&row.glyphs, glyph_at_x(row, x + 0.5)?.start)?
     };
-    Some((glyph.start, glyph.end, glyph.x))
+    Some((cluster.start, cluster.end, cluster.x))
 }
 
 /// The glyph cluster of `row` whose pixel span contains `x`.
@@ -726,10 +763,8 @@ pub(crate) fn span_extents<'a>(
 /// the characters it covers (a ligature's chars split it, and a wide glyph's
 /// one char takes it all). A blank the line broke at has no width, at the end
 /// of the row it follows. Positions are line-origin-relative, `x_of_byte`'s
-/// frame. Complex clusters shaped as several glyphs over one byte range keep
-/// the last glyph's share (approximate, accepted). RTL runs break the LTR
-/// monotonicity the AT assumes (value and caret stay correct, geometry is
-/// approximate).
+/// frame. RTL runs break the LTR monotonicity the AT assumes (value and caret
+/// stay correct, geometry is approximate).
 pub(crate) fn char_geometry<'a>(line: impl Into<Laid<'a>>, text: &str) -> Vec<(usize, f32, f32)> {
     let buffer = match line.into() {
         Laid::Text(buffer) => buffer,
@@ -739,13 +774,13 @@ pub(crate) fn char_geometry<'a>(line: impl Into<Laid<'a>>, text: &str) -> Vec<(u
     let mut placed: Vec<Option<(usize, f32, f32)>> = vec![None; bytes.len()];
     let rows = rows(buffer);
     for (r, row) in rows.iter().enumerate() {
-        for glyph in &row.glyphs {
-            let lo = bytes.partition_point(|&byte| byte < glyph.start);
-            let hi = bytes.partition_point(|&byte| byte < glyph.end);
-            let each = glyph.w / hi.saturating_sub(lo).max(1) as f32;
+        for cluster in clusters(&row.glyphs) {
+            let lo = bytes.partition_point(|&byte| byte < cluster.start);
+            let hi = bytes.partition_point(|&byte| byte < cluster.end);
+            let each = cluster.w / hi.saturating_sub(lo).max(1) as f32;
             for (k, slot) in placed[lo..hi].iter_mut().enumerate() {
                 if slot.is_none_or(|(on, ..)| on == r) {
-                    *slot = Some((r, glyph.x + each * k as f32, each));
+                    *slot = Some((r, cluster.x + each * k as f32, each));
                 }
             }
         }
@@ -2238,6 +2273,38 @@ pub(crate) mod tests {
         assert_eq!((chars[5].0, chars[5].1), (1, 0));
         assert_eq!(chars[6].0, 1);
         assert_eq!(chars[8..], [(2, 0, 1), (2, 1, 1), (2, 2, 1), (2, 3, 1)]);
+    }
+
+    /// A font can draw a character with several glyphs, one of them without a
+    /// width. In a row that reads from the right the first is the rightmost.
+    #[test]
+    fn a_cluster_of_several_glyphs_has_the_extent_of_them_all() {
+        let Some(mut w) = Wrapper::new() else { return };
+        let shaped = w.shape("abc", None);
+        let glyphs = &rows(&shaped)[0].glyphs;
+        let part = |start: usize, end: usize, x: f32, w: f32| LayoutGlyph {
+            start,
+            end,
+            x,
+            w,
+            ..glyphs[0].clone()
+        };
+        let cluster = |start, end, x, w| Some(RowCluster { start, end, x, w });
+        let right = [
+            part(0, 1, 30.0, 5.0),
+            part(1, 5, 30.0, 0.0),
+            part(1, 5, 20.0, 10.0),
+            part(5, 6, 12.0, 8.0),
+        ];
+        assert_eq!(cluster_in(&right, 0), cluster(0, 1, 30.0, 5.0));
+        for byte in 1..5 {
+            assert_eq!(cluster_in(&right, byte), cluster(1, 5, 20.0, 10.0));
+        }
+        assert_eq!(cluster_in(&right, 5), cluster(5, 6, 12.0, 8.0));
+        assert_eq!(cluster_in(&right, 6), None);
+        // Parts next to each other, from the left.
+        let left = [part(0, 4, 0.0, 9.0), part(0, 4, 9.0, 9.0)];
+        assert_eq!(cluster_in(&left, 2), cluster(0, 4, 0.0, 18.0));
     }
 
     /// What has to hold for every line however it was broken: each character is
