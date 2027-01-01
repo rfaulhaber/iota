@@ -70,7 +70,8 @@ globally. A /Default/ in braces is a Lua table literal.
 | =panel.max_height=          | integer            | =10=                                | buffer    | Rows a hover, signature-help or pick panel shows at most                                                          |
 | =panel.max_width=           | integer            | =60=                                | buffer    | Characters per panel row before clipping                                                                          |
 | =recovery.journal=          | boolean            | =true=                              | buffer    | Journal this buffer's unsaved changes so a crash does not lose them                                               |
-| =session.restore=           | string             | =auto=                              | workspace | Restore a workspace's saved session at startup: auto, prompt (ask first) or never                                 |
+| =session.autosave=          | boolean            | =true=                              | workspace | Save a workspace's session automatically; session-save works either way                                           |
+| =session.restore=           | string             | =auto=                              | workspace | Restore a workspace's saved session when it opens: auto, prompt (ask first) or never                              |
 | =tab_width=                 | integer            | =8=                                 | buffer    | columns a tab in this buffer is written for; the clients paint tabs at their own --tab-width                      |
 | =which_key.delay=           | integer or boolean | =400=                               | buffer    | Milliseconds a pending prefix waits before its continuations show (0 = at once, false = never)                    |
 | =workspace.markers=         | table              | ={ ".git", ".hg", ".jj", ".svn", }= | global    | Directory entries that mark a project root, walked up from a path                                                 |
@@ -221,6 +222,8 @@ switches to another, =workspace-list= lists them, =describe-workspace=
 names the current one, and =workspace-close= closes one with its
 buffers.
 
+Each workspace has its own windows. =workspace-open= replaces what is on screen with the windows you last had in that project, and going back brings the others back as they were. A file of another project opened with =edit= only takes the current window. =workspace-close= returns you to the project you came from.
+
 #+begin_src lua
 iota.settings.set("workspace.markers", { ".git", "Cargo.toml", "flake.nix" })
 #+end_src
@@ -229,11 +232,20 @@ Each workspace has a session in the state directory
 (=$IOTA_STATE=, on the [[file:getting_started.org][Getting started]]
 page): the windows and their layout, the open files, every file's
 last caret positions, and the command and search history. The editor
-writes it on quit and, while running, a few seconds after anything in it
-changes. The next launch in that workspace restores it. The
+writes the sessions of all open workspaces on quit and, while running, a
+few seconds after anything in them changes. The next launch in a
+workspace restores it, and so does the first =workspace-open=. The
 =session.restore= setting makes that automatic (=auto=), a question
 (=prompt=) or off (=never=). =session-save= writes the session now;
 =session-restore= restores it by hand.
+
+Set =session.autosave= to false to stop the automatic saving. The session then stays as =session-save= last wrote it, and the project opens the same way every time. Unsaved text is still kept for recovery after a crash. In =init.lua= the setting covers every workspace; =set-workspace-option session.autosave false= covers the current one until you quit.
+
+#+begin_src lua
+iota.settings.set("session.autosave", false)
+#+end_src
+
+If files are already open in a workspace whose saved session was not restored, the editor says so and keeps the saved one until you run =session-save=.
 
 When another program changes a file you have open, the editor reloads it if the buffer has no unsaved changes (=file.autoread=). Otherwise it tells you, and =reload= or =reload!= takes the version on disk. It also tells you when a file is removed from disk. Saving a buffer over a changed file, or over one you have no write permission for, asks first.
 

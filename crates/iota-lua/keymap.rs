@@ -9689,6 +9689,7 @@ pub(crate) mod tests {
         edit(&mut r, &rt, &mut d, v, file.as_str(), "a\n").await;
         drain_layouts(&rt);
         cmd(&mut r, &rt, &mut d, v, "workspace-open", &[other.as_str()]);
+        drive_io(&rt, &mut d).await;
         let (_c, on_other, _w) = last_layout(&rt);
         if save_other {
             mx(&mut r, &rt, &mut d, on_other, "session-save").await;
@@ -9741,8 +9742,8 @@ pub(crate) mod tests {
     }
 
     /// With `other`'s session saved by an earlier run, open its file from the
-    /// default workspace (by a relative path if `relative`), `workspace-open`
-    /// it and `session-restore`. Returns the text of the focused window.
+    /// default workspace (by a relative path if `relative`) and `workspace-open`
+    /// it. Returns the text of the focused window.
     async fn restore_beside_an_open_file(relative: bool) -> String {
         let (rt, mut d, mut r, v) = setup_cua();
         let (dir, _root) = session_fixture(&rt);
@@ -9752,6 +9753,7 @@ pub(crate) mod tests {
         fs_err::create_dir_all(other.join(".git")).unwrap();
         let file = other.join("f.txt");
         cmd(&mut r, &rt, &mut d, v, "workspace-open", &[other.as_str()]);
+        drive_io(&rt, &mut d).await;
         let (_c, on_other, _w) = last_layout(&rt);
         edit(&mut r, &rt, &mut d, on_other, file.as_str(), "the file\n").await;
         cmd(&mut r, &rt, &mut d, on_other, "session-save", &[]);
@@ -9771,14 +9773,10 @@ pub(crate) mod tests {
         assert_eq!(view_text(&rt, v), "the file\n", "control: opened");
         drain_layouts(&rt);
         cmd(&mut r, &rt, &mut d, v, "workspace-open", &[other.as_str()]);
-        let (_c, scratch, _w) = last_layout(&rt);
-        cmd(&mut r, &rt, &mut d, scratch, "session-restore", &[]);
         drive_io(&rt, &mut d).await;
         let (seen, layout) = statuses_and_layout(&rt);
-        assert!(
-            seen.iter().any(|s| s == "restored 1 buffers (0 missing)"),
-            "control: {seen:?}"
-        );
+        let opened = format!("opened other: {other} (1 buffer)");
+        assert!(seen.contains(&opened), "control: {seen:?}");
         view_text(&rt, layout.unwrap().1)
     }
 
@@ -9801,6 +9799,7 @@ pub(crate) mod tests {
         edit(&mut r, &rt, &mut d, v, file.as_str(), "a\n").await;
         drain_layouts(&rt);
         cmd(&mut r, &rt, &mut d, v, "workspace-open", &[other.as_str()]);
+        drive_io(&rt, &mut d).await;
         let (_c, on_other, _w) = last_layout(&rt);
         key(&mut r, &rt, &mut d, on_other, "C-q");
         drive_io(&rt, &mut d).await;
@@ -10095,7 +10094,7 @@ pub(crate) mod tests {
         assert!(
             effects.iter().any(|e| matches!(
                 e,
-                ui::UiEffect::Message(s) if s == "session: not restored: files were opened meanwhile"
+                ui::UiEffect::Message(s) if s.starts_with("session: not restored: files were opened meanwhile")
             )),
             "{effects:?}"
         );
@@ -16412,7 +16411,7 @@ pub(crate) mod tests {
     /// Project roots `a` (the default workspace) and `b`, each holding a
     /// `shared.txt` that names its own root. Returns `b`'s root and the
     /// view of the window showing workspace `b`.
-    fn two_workspaces(
+    async fn two_workspaces(
         rt: &LuaRuntime,
         d: &mut Dispatcher,
         r: &mut InputRouter,
@@ -16426,6 +16425,7 @@ pub(crate) mod tests {
         }
         install_project_search(rt, v, &a);
         cmd(r, rt, d, v, "workspace-open", &[b.as_str()]);
+        drive_io(rt, d).await;
         let (_, w, _) = last_layout(rt);
         set_state(rt, w, "normal");
         (b, w)
@@ -16437,7 +16437,7 @@ pub(crate) mod tests {
             let (rt, mut d, mut r, v) = setup();
             let dir = tempfile::tempdir().unwrap();
             let base = fixture_root(&dir);
-            let (_b, w) = two_workspaces(&rt, &mut d, &mut r, v, &base);
+            let (_b, w) = two_workspaces(&rt, &mut d, &mut r, v, &base).await;
             if via_list {
                 cmd(&mut r, &rt, &mut d, w, "list-commands", &["project-search"]);
                 let (results, _, text) = results_window(&rt);
@@ -16472,7 +16472,7 @@ pub(crate) mod tests {
     async fn describe_workspace_from_list_commands_describes_the_acting_one() {
         let (rt, mut d, mut r, v) = setup();
         let dir = tempfile::tempdir().unwrap();
-        let (_b, w) = two_workspaces(&rt, &mut d, &mut r, v, &fixture_root(&dir));
+        let (_b, w) = two_workspaces(&rt, &mut d, &mut r, v, &fixture_root(&dir)).await;
         cmd(&mut r, &rt, &mut d, w, "describe-workspace", &[]);
         assert!(
             statuses(&rt).iter().any(|s| s.starts_with("b: ")),
@@ -16486,7 +16486,7 @@ pub(crate) mod tests {
     async fn workspace_close_from_list_commands_closes_the_acting_one() {
         let (rt, mut d, mut r, v) = setup();
         let dir = tempfile::tempdir().unwrap();
-        let (_b, w) = two_workspaces(&rt, &mut d, &mut r, v, &fixture_root(&dir));
+        let (_b, w) = two_workspaces(&rt, &mut d, &mut r, v, &fixture_root(&dir)).await;
         let outcome = run_row(&rt, &mut d, &mut r, w, "workspace-close");
         assert!(outcome.is_ok(), "{outcome:?}");
     }
@@ -16495,7 +16495,7 @@ pub(crate) mod tests {
     async fn set_workspace_option_from_list_commands_sets_the_acting_workspace() {
         let (rt, mut d, mut r, v) = setup();
         let dir = tempfile::tempdir().unwrap();
-        let (_b, w) = two_workspaces(&rt, &mut d, &mut r, v, &fixture_root(&dir));
+        let (_b, w) = two_workspaces(&rt, &mut d, &mut r, v, &fixture_root(&dir)).await;
         let _ = ui_effects(&rt);
         run_row(&rt, &mut d, &mut r, w, "set-workspace-option").unwrap();
         type_line(&mut r, &rt, &mut d, w, "indent_width");
@@ -16517,7 +16517,7 @@ pub(crate) mod tests {
             .set("STATE", base.join("state").as_str())
             .unwrap();
         rt.exec("iota.paths.state = STATE").unwrap();
-        let (_b, w) = two_workspaces(&rt, &mut d, &mut r, v, &base);
+        let (_b, w) = two_workspaces(&rt, &mut d, &mut r, v, &base).await;
         let _ = ui_effects(&rt);
         run_row(&rt, &mut d, &mut r, w, "session-save").unwrap();
         drive_io(&rt, &mut d).await;
@@ -16552,10 +16552,20 @@ pub(crate) mod tests {
         press(&mut r, &rt, &mut d, results, &["C-w", "w"]);
         let (_, back, _) = last_layout(&rt);
         assert_eq!(back, v, "control: the origin window has focus");
-        cmd(&mut r, &rt, &mut d, v, "workspace-open", &[b.as_str()]);
-        let (_, w, _) = last_layout(&rt);
-        set_state(&rt, w, "normal");
-        cmd(&mut r, &rt, &mut d, w, "project-search", &["needle"]);
+        rt.lua().globals().set("B", b.as_str()).unwrap();
+        rt.exec("iota.workspace.open(B)").unwrap();
+        cmd(
+            &mut r,
+            &rt,
+            &mut d,
+            v,
+            "edit",
+            &[b.join("shared.txt").as_str()],
+        );
+        drive_io(&rt, &mut d).await;
+        assert_eq!(view_text(&rt, v), "needle in B", "control: loaded in place");
+        set_state(&rt, v, "normal");
+        cmd(&mut r, &rt, &mut d, v, "project-search", &["needle"]);
         drive_io(&rt, &mut d).await;
         let shown = view_text(&rt, results);
         assert!(shown.contains("needle in B"), "control: {shown:?}");
@@ -16574,7 +16584,7 @@ pub(crate) mod tests {
     async fn a_search_from_list_commands_opens_the_file_its_row_shows() {
         let (rt, mut d, mut r, v) = setup();
         let dir = tempfile::tempdir().unwrap();
-        let (_b, w) = two_workspaces(&rt, &mut d, &mut r, v, &fixture_root(&dir));
+        let (_b, w) = two_workspaces(&rt, &mut d, &mut r, v, &fixture_root(&dir)).await;
         run_row(&rt, &mut d, &mut r, w, "project-search").unwrap();
         type_line(&mut r, &rt, &mut d, w, "needle");
         drive_io(&rt, &mut d).await;
