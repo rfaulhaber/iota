@@ -770,9 +770,8 @@ functions take the acting ~ctx~ because the tree is the client's.
   from a saved table. Leaf paths resolve against open buffers; an
   unresolved leaf gets an empty scratch buffer and its path is
   returned in a list for the caller to load. Malformed tables raise.
-- ~iota.window.layout_client(preferred)~ :: The client whose tree
-  describes the session: ~preferred~ when it has one, else the client
-  laid out most recently, else nil.
+- ~iota.window.layout_client(preferred)~ :: ~preferred~ when that
+  client has windows, else the client laid out most recently, else nil.
 - ~iota.window.is_departed(client)~ :: Whether ~client~ has disconnected: a command of theirs resuming afterwards must not create a new window tree.
 - ~iota.window.mouse_click(ctx)~ :: The click-to-caret command body: ~ctx.view~ is the clicked view, and a click in another window focuses that window.
 - ~iota.jumps.push(ctx, at)~ :: Record the focused window's position
@@ -791,6 +790,7 @@ buffers; there is always a default one.
 - ~iota.workspace.of(buffer)~ :: The workspace ~buffer~ belongs to.
 - ~iota.workspace.create(root)~ :: The raw constructor: a workspace rooted at ~root~, created unconditionally. ~open~ applies policy on top of it.
 - ~iota.workspace.open(root)~ :: The workspace rooted at ~root~'s detected project root (else at ~root~ itself), created if there is none. Returns the handle and whether it is new.
+- ~iota.workspace.switch(ctx, ws)~ :: Put ~ws~'s windows on ~ctx~'s client in place of the ones it shows [yields]: the =workspace-open= body, given a handle. The first time, the workspace's saved session is restored; later it brings back the windows the client had there.
 - ~iota.workspace.detect(path)~ :: The nearest ancestor of ~path~
   (itself included) holding one of the =workspace.markers=, or nil.
 - ~iota.workspace.for_path(path)~ :: The workspace whose root is the
@@ -827,8 +827,9 @@ buffers; there is always a default one.
   the state directory, named from the root's last component and its
   key; nil without a state directory or a root.
 - ~iota.session.save(ctx)~ :: Write the acting workspace's session
-  [yields]: the layout of ~ctx~'s client, else of the client laid out
-  most recently. Returns true, or ~nil, err~ (~unavailable~,
+  [yields], whatever =session.autosave= says: the layout of ~ctx~'s
+  client when it is on that workspace's windows, else the workspace's
+  latest. Returns true, or ~nil, err~ (~unavailable~,
   ~write_in_flight~).
 - ~iota.session.restore(ctx, file)~ :: Restore the workspace's saved
   session, then open ~file~ if given [yields]: the =session-restore=
@@ -836,8 +837,7 @@ buffers; there is always a default one.
   =session.restore= setting says never (or prompt, declined), or the
   workspace already has a file open. Everything that yields comes
   before anything is applied.
-- ~iota.session.is_dirty()~ :: Whether anything a session records
-  changed since it was last saved.
+- ~iota.session.is_dirty(ws)~ :: Whether anything the session of ~ws~ (default: the default workspace) records changed since it was last saved.
 - ~iota.session.positions.record(view)~ :: Remember where ~view~'s
   cursors are, under its buffer's path.
 - ~iota.session.positions.record_cursors(path, rows)~ :: Remember

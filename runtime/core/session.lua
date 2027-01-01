@@ -20,22 +20,29 @@ iota.settings.define{
   name = "session.restore",
   type = "string",
   default = "auto",
-  doc = "Restore a workspace's saved session at startup: auto, prompt (ask first) or never",
+  doc = "Restore a workspace's saved session when it opens: auto, prompt (ask first) or never",
+  scope = "workspace",
+}
+
+iota.settings.define{
+  name = "session.autosave",
+  type = "boolean",
+  default = true,
+  doc = "Save a workspace's session automatically; session-save works either way",
   scope = "workspace",
 }
 
 local VERSION = 1
 local POSITION_CAP = 500
 
--- Whether anything a session records has changed since the default workspace's
--- last save. That is the one session saved automatically: the journal tick
--- saves only when this is set, and a session-end save does not consult it once
--- the file has been written, since a caret move never sets it.
-local dirty = false
--- Set by a failed write to the state directory, cleared by one that succeeds.
--- The timer stops saving meanwhile rather than report the same failure every
--- few seconds; the save at a session's end is still tried.
-local write_failed = false
+-- Workspace id -> whether anything its session records has changed since the
+-- last save. The journal tick saves only these, and a session-end save does not
+-- consult it once the file has been written, since a caret move never sets it.
+local dirty = {}
+-- Session file -> whether the last write to it failed. The timer stops saving
+-- that file meanwhile rather than report the same failure every few seconds; the
+-- save at a session's end is still tried.
+local write_failed = {}
 -- session file -> the body last written to it: the serialized session without
 -- its `saved` stamp, which changes on every save and so cannot show whether
 -- the state changed.
@@ -44,6 +51,13 @@ local last_body = {}
 -- there renames the file aside instead of replacing it, since it may be a
 -- newer iota's, or worth repairing by hand.
 local refused = {}
+-- session file -> what an automatic save may do with it: OURS for one this
+-- process restored, wrote, found missing or was told not to restore, KEPT for
+-- one it left unrestored because files were open. nil means nobody has looked.
+local OURS, KEPT = "ours", "kept"
+local standing = {}
+-- workspace id -> true once a restore of it has run to its end.
+local entered = {}
 -- `{ path, cursors, at }` records for files no longer open, most recent first.
 local positions = {}
 
@@ -56,20 +70,29 @@ local function state_dir()
   return iota.paths and iota.paths.state
 end
 
--- Something the session records changed. The journal's tick is what saves it.
--- Edits are not the only changes that need that timer, so this arms it.
-local function mark_dirty()
-  dirty = true
+-- Something the session of `ws` records changed. The journal's tick is what
+-- saves it. Edits are not the only changes that need that timer, so this arms
+-- it. History and some positions belong to no workspace; they count for the one
+-- the user is in, since marking every workspace would rewrite every file.
+local function mark_dirty(ws)
+  ws = ws or iota.window.__acting_workspace() or iota.workspace.current()
+  dirty[ws:id()] = true
   local recovery = iota.recovery
   if recovery and recovery.__arm then recovery.__arm() end
 end
 
-function iota.session.__touch()
-  mark_dirty()
+function iota.session.__touch(ws)
+  mark_dirty(ws)
 end
 
-function iota.session.is_dirty()
-  return dirty
+-- Whether `ws`'s session (default: the default workspace's) may have changed
+-- since it was last serialized.
+function iota.session.is_dirty(ws)
+  return dirty[(ws or iota.workspace.current()):id()] == true
+end
+
+local function autosaves(ws)
+  return iota.settings.get("session.autosave", { workspace = ws }) ~= false
 end
 
 -- ── Positions ───────────────────────────────────────────────────────────────
@@ -108,7 +131,7 @@ function iota.session.positions.record_cursors(path, rows)
   end
   table.insert(positions, 1, { path = path, cursors = rows, at = os.time() })
   while #positions > POSITION_CAP do positions[#positions] = nil end
-  mark_dirty()
+  mark_dirty(iota.workspace.for_path(path))
 end
 
 -- Remember where `view`'s cursors are, under its buffer's path.
@@ -234,32 +257,60 @@ local function prepare(ctx)
     return iota.serialize(data), body
   end)
   if not ok then return nil, { code = "serialize", message = tostring(text) } end
-  if ws == iota.workspace.current() then dirty = false end
+  dirty[ws:id()] = nil
   return file, text, body
 end
 
--- Write a prepared session [yields].
-local function write(file, text, body)
+-- Write a prepared session of `ws` [yields].
+local function write(ws, file, text, body)
   local called, ok, err = pcall(iota.fs.write, file, text, { backup = refused[file] })
   if not called then ok, err = nil, { code = "unavailable", message = tostring(ok) } end
   if not ok then
-    mark_dirty()
+    mark_dirty(ws)
     return nil, err
   end
   last_body[file] = body
   refused[file] = nil
-  write_failed = false
+  standing[file] = OURS
+  write_failed[file] = nil
   return true
 end
 
--- Write `ws`'s session [yields]: the layout of `ctx`'s client, else of the
--- client laid out most recently. Returns `true`, or `nil, { code, message }`
+-- Whether an automatic save of `ws` may write `file` [yields]. A session that
+-- this process has not restored is not its to replace: what is open now is not
+-- where the user left the project. A file nobody has looked at is looked for,
+-- and one that cannot be read is renamed aside, as after a restore.
+local function may_replace(ws, file)
+  if standing[file] == nil then
+    if iota.settings.get("session.restore", { workspace = ws }) == "never" then return true end
+    local text, err = iota.fs.read(file)
+    if text then return standing[file] == OURS end
+    if standing[file] == nil then
+      standing[file] = OURS
+      refused[file] = err.code ~= "not_found" or nil
+    end
+  end
+  return standing[file] == OURS
+end
+
+-- Write `ctx`'s workspace's session [yields]: the layout of `ctx`'s client if it
+-- is on the workspace's windows, else the workspace's latest. It writes whatever
+-- `session.autosave` says. Returns `true`, or `nil, { code, message }`
 -- (`unavailable` without a state directory or root; `write_in_flight` when a
 -- write to the file is still landing).
 function iota.session.save(ctx)
   local file, text, body = prepare(ctx)
   if not file then return nil, text end
-  return write(file, text, body)
+  return write(acting_workspace(ctx), file, text, body)
+end
+
+-- The save made when `ctx`'s workspace closes [yields]. Returns what `save`
+-- does, and `true` for a session that is not saved automatically.
+function iota.session.__save_closing(ctx)
+  local ws = ctx.workspace
+  local file = iota.session.file(ws)
+  if file and not (autosaves(ws) and may_replace(ws, file)) then return true end
+  return iota.session.save(ctx)
 end
 
 -- Report an automatic save that failed. No client asked for it, and the one
@@ -270,46 +321,60 @@ local function report_unsaved(why)
   iota.__announce(text)
 end
 
--- The save made at a session's end (from a hook). Nothing saves after it, so
--- it is prepared even when only a caret moved, which `dirty` does not see. The
--- write is skipped when the state is what the file last received. Before this
--- process has written the file, an untouched session is skipped instead, so
--- that one that was never restored or edited does not replace the saved one.
--- Returns the prepared `file, text, body`, or nil.
-local function stage_final(ctx)
-  local touched = dirty
-  local file, text, body = prepare(ctx)
+-- `ws`'s session made ready for an automatic save, as `{ ws, file, text, body }`,
+-- or nil after reporting a failure.
+local function stage(ws, client)
+  local file, text, body = prepare({ client = client, workspace = ws })
   if not file then
     if text.code ~= "unavailable" then report_unsaved(text.message) end
     return nil
   end
-  local last = last_body[file]
-  if last == body or (last == nil and not touched) then return nil end
-  return file, text, body
+  return { ws = ws, file = file, text = text, body = body }
 end
 
--- Write a prepared session [yields], reporting a failure. A caller that will
+-- The saves made when `client`'s session ends (from a hook), one per workspace.
+-- Nothing saves after them, so each is prepared even when only a caret moved,
+-- which `dirty` does not see. A write is skipped when the state is what the file
+-- last received. Before this process has written the file, an untouched session
+-- is skipped instead, so that one that was never restored or edited does not
+-- replace the saved one.
+local function stage_final(client)
+  local staged = {}
+  for _, ws in ipairs(iota.workspace.list()) do
+    if autosaves(ws) then
+      local touched = iota.session.is_dirty(ws)
+      local save = stage(ws, client)
+      local last = save and last_body[save.file]
+      if save and last ~= save.body and (last ~= nil or touched) then staged[#staged + 1] = save end
+    end
+  end
+  return staged
+end
+
+-- Write a staged session [yields], reporting a failure. A caller that will
 -- try again anyway (`retried`) gets no message about a write still landing.
-local function publish(file, text, body, retried)
-  local ok, err = write(file, text, body)
+local function publish(save, retried)
+  local id = save.ws:id()
+  if not may_replace(save.ws, save.file) then
+    -- Still unsaved. The timer is not armed: it would only find the same.
+    dirty[id] = true
+    return
+  end
+  local ok, err = write(save.ws, save.file, save.text, save.body)
   if ok then return end
   if err.code == "write_in_flight" then
     if retried then return end
   else
-    write_failed = true
+    write_failed[save.file] = true
   end
   report_unsaved(err.message)
 end
 
--- The save the journal's tick makes [yields]. `write` marks the session
+-- The save of `ws` the journal's tick makes [yields]. `write` marks the session
 -- dirty again when the file is still being written, and that arms the next tick.
-local function tick_save()
-  local file, text, body = prepare(nil)
-  if not file then
-    if text.code ~= "unavailable" then report_unsaved(text.message) end
-    return
-  end
-  publish(file, text, body, true)
+local function tick_save(ws)
+  local save = stage(ws)
+  if save then publish(save, true) end
 end
 
 -- ── Restore ─────────────────────────────────────────────────────────────────
@@ -406,69 +471,76 @@ local function refill_ring(name, saved)
   iota.history.replace(name, merged)
 end
 
--- Restore the workspace's saved session, then open `file` if one is given
--- [yields]: the body of `session-restore`. It restores nothing, and just opens
--- `file`, when there is no state directory or saved session, when the setting
--- is "never" (or "prompt" and declined), or when the workspace already has a
--- file open, which is how a second client of a running server arrives. A
--- session this iota cannot read is reported and left in place, and the next
--- save renames it rather than write over it. Everything that yields (the
--- read, the prompt, one load per file) comes before anything is applied, so a
--- C-g leaves the layout and the file untouched. What the gather saw is checked
--- again just before the apply, since other commands ran while it was parked.
--- Whatever was restored, a crash's unsaved changes are then offered back
--- before `file` opens.
-function iota.session.restore(ctx, file)
-  local ws = acting_workspace(ctx)
-
-  -- The paths the session file lists, once it has been read: journals for
-  -- them are offered even when a file lies outside the workspace root.
-  local listed = {}
-
-  -- Every exit but a departed client's ends here, so a crash's unsaved
-  -- changes are offered back whatever the session did or did not restore,
-  -- before the file argument opens.
-  local function open_file()
-    if iota.recovery and iota.recovery.offer_workspace then
-      iota.recovery.offer_workspace(ctx, ws, listed)
-    end
-    -- The offer parks on a prompt; the client may have left meanwhile.
-    if file and not iota.window.is_departed(ctx.client) then
-      iota.command.run(ctx, "edit", { file })
-    end
+-- Load and apply the saved session of `ctx.workspace` [yields]. It restores
+-- nothing when there is no state directory or saved session, when the setting is
+-- "never" (or "prompt" and declined), or when the workspace already has a file
+-- open, which is how a second client of a running server arrives. A session this
+-- iota cannot read is reported and left in place, and the next save renames it
+-- rather than write over it. Everything that yields (the read, the prompt, one
+-- load per file) comes before anything is applied, so a C-g leaves the layout
+-- and the file untouched. What the gather saw is checked again just before the
+-- apply, since other commands ran while it was parked.
+--
+-- Returns `{ restored, opened, missing, listed }`, or nil when the client left
+-- meanwhile. `opened` and `missing` count files, and `listed` is the set of
+-- paths the session names: journals for them are offered even when a file lies
+-- outside the workspace root.
+local function load_session(ctx)
+  local ws = ctx.workspace
+  local outcome = { restored = false, opened = 0, missing = 0, listed = {} }
+  local function finish()
+    entered[ws:id()] = true
+    return outcome
   end
 
   local session_file = iota.session.file(ws)
   local mode = iota.settings.get("session.restore", { workspace = ws })
-  if not session_file or mode == "never" or has_pathed_buffer(ws) then return open_file() end
+  if not session_file or mode == "never" then return finish() end
+
+  -- Files were open first, so the saved session stays as it is, and automatic
+  -- saves leave it alone unless it is this process's own by now.
+  local function keep(why)
+    standing[session_file] = standing[session_file] or KEPT
+    iota.message("session: not restored: " .. why
+      .. (standing[session_file] == KEPT and "; the saved one is kept until session-save" or ""))
+    return finish()
+  end
+  if has_pathed_buffer(ws) and standing[session_file] then return finish() end
 
   local function refuse(why)
     refused[session_file] = true
+    standing[session_file] = OURS
     iota.message("session: " .. why .. "; left " .. session_file
       .. " in place (the next save keeps it beside the new one, as .bak)")
-    return open_file()
+    return finish()
   end
   local text, err = iota.fs.read(session_file)
-  if not text then
-    if err.code == "not_found" then return open_file() end
-    return refuse("cannot read it: " .. err.message)
+  if not text and err.code == "not_found" then
+    standing[session_file] = OURS
+    return finish()
   end
+  if has_pathed_buffer(ws) then return keep("files are already open") end
+  if not text then return refuse("cannot read it: " .. err.message) end
   local data, why = decode(text)
   if not data then return refuse(why) end
   if type(data.buffers) == "table" then
     for _, entry in ipairs(data.buffers) do
       if type(entry) == "table" and type(entry.path) == "string" then
-        listed[resolve(entry.path)] = true
+        outcome.listed[resolve(entry.path)] = true
       end
     end
   end
 
   if mode == "prompt" then
     local answer = iota.prompt("Restore session? (y/n) ")
-    if not (answer and answer:match("^%s*[yY]")) then return open_file() end
+    if answer == nil then return keep("no answer") end
+    if not answer:match("^%s*[yY]") then
+      standing[session_file] = OURS
+      return finish()
+    end
     -- The answer can take any amount of time, and a client may have opened
     -- files meanwhile.
-    if has_pathed_buffer(ws) then return open_file() end
+    if has_pathed_buffer(ws) then return keep("files were opened meanwhile") end
   end
 
   -- Gather: every file the session names, buffers first, then any the layout
@@ -524,7 +596,10 @@ function iota.session.restore(ctx, file)
   end
   -- A client that left during the gather has no windows to restore into, and
   -- nothing shows the buffers it loaded.
-  if iota.window.is_departed(ctx.client) then return discard() end
+  if iota.window.is_departed(ctx.client) then
+    discard()
+    return nil
+  end
 
   -- Positions and history outlive the buffers they came from. A session with
   -- nothing left to open must still take them over, or the next save drops
@@ -536,18 +611,19 @@ function iota.session.restore(ctx, file)
       refill_ring("search", data.history.search)
     end
   end
+  outcome.missing = missing
   if #opened == 0 then
     adopt_memory()
-    if missing > 0 then iota.status(string.format("restored 0 buffers (%d missing)", missing)) end
-    return open_file()
+    standing[session_file] = OURS
+    return finish()
   end
   if has_pathed_buffer(ws) then
     discard()
-    iota.message("session: not restored: files were opened meanwhile")
-    return open_file()
+    return keep("files were opened meanwhile")
   end
 
   -- Apply, without yielding from here.
+  standing[session_file] = OURS
   layout = trim_layout(layout, loaded) or { path = opened[1], focused = true }
   adopt_memory()
   -- Every buffer's cursors go into the store first: a window whose leaf has
@@ -559,7 +635,12 @@ function iota.session.restore(ctx, file)
       end
     end
   end
-  iota.window.restore(ctx, layout)
+  -- A file that was open already may be in another workspace, from before this
+  -- one existed. The session of the one it is in now would not list it.
+  for _, buf in pairs(loaded) do
+    iota.workspace.place(buf, buf:file_path(), iota.workspace.of(buf))
+  end
+  iota.window.__restore_session(ctx, layout)
   for _, buf in pairs(loaded) do restoring[buf:id()] = nil end
 
   -- What `edit` does for a file it loads, once per buffer, for a window that
@@ -573,14 +654,43 @@ function iota.session.restore(ctx, file)
     iota.hook.run("buffer-open", { view = view_of[path], buffer = loaded[path], path = path })
   end
 
-  iota.status(string.format("restored %d buffers (%d missing)", #opened, missing))
-  return open_file()
+  outcome.restored, outcome.opened = true, #opened
+  return finish()
 end
+
+-- Restore the acting workspace's saved session, then open `file` if one is given
+-- [yields]: the body of `session-restore`. Whatever was restored, a crash's
+-- unsaved changes are offered back before `file` opens, so that the two cannot
+-- race. A client that leaves meanwhile ends it.
+function iota.session.restore(ctx, file)
+  local ws = acting_workspace(ctx)
+  local acting = setmetatable({ workspace = ws }, { __index = ctx })
+  local outcome = load_session(acting)
+  if not outcome then return end
+  if outcome.restored or outcome.missing > 0 then
+    iota.status(string.format("restored %d buffers (%d missing)", outcome.opened, outcome.missing))
+  end
+  if iota.recovery and iota.recovery.offer_workspace then
+    iota.recovery.offer_workspace(ctx, ws, outcome.listed)
+  end
+  -- The offer parks on a prompt; the client may have left meanwhile.
+  if file and not iota.window.is_departed(ctx.client) then
+    iota.command.run(ctx, "edit", { file })
+  end
+end
+
+-- Whether no restore of `ws` has run to its end yet.
+function iota.session.__is_new(ws)
+  return not entered[ws:id()]
+end
+
+-- `load_session`, for the workspace switch.
+iota.session.__load = load_session
 
 -- ── Hooks and commands ──────────────────────────────────────────────────────
 
-iota.hook.add("buffer-open", function()
-  mark_dirty()
+iota.hook.add("buffer-open", function(ev)
+  mark_dirty(ev and ev.buffer and iota.workspace.of(ev.buffer))
 end, { id = "session.buffer-open" })
 
 -- The snapshot is what the server read from a view just before closing it. It
@@ -593,29 +703,36 @@ iota.hook.add("view-closed", function(ev)
 end, { id = "session.view-closed" })
 
 -- The departing client's views are still alive here, so its layout is read
--- before its tree goes. The write is spawned rather than awaited: a handler
+-- before its tree goes. The writes are spawned rather than awaited: a handler
 -- that parks holds every later `client-detach` handler behind it, past the
 -- teardown.
 iota.hook.add("client-detach", function(ev)
   local client = ev and ev.client
   if client == nil then return end
-  local file, text, body = stage_final({ client = client })
+  local staged = stage_final(client)
   -- A daemon goes on saving with nobody attached, and keeps the windows of the
   -- client that left last.
   if iota.window.layout_client(client) == client then iota.window.__remember_layout(client) end
   iota.window.__forget_client(client)
-  if file then iota.command.spawn(function() publish(file, text, body) end) end
+  for _, save in ipairs(staged) do
+    iota.command.spawn(function() publish(save) end)
+  end
 end, { id = "session.client-detach" })
 
 iota.hook.add("before-quit", function(ev)
-  local file, text, body = stage_final({ client = ev and ev.client })
-  if file then publish(file, text, body) end
+  for _, save in ipairs(stage_final(ev and ev.client)) do publish(save) end
 end, { id = "session.before-quit" })
 
--- The tick fires outside any coroutine and the write parks, so it is spawned.
+-- The tick fires outside any coroutine and the writes park, so they are spawned.
 iota.hook.add("journal-tick", function()
-  if not dirty or write_failed then return end
-  iota.command.spawn(tick_save)
+  for _, ws in ipairs(iota.workspace.list()) do
+    if iota.session.is_dirty(ws) and autosaves(ws) then
+      local file = iota.session.file(ws)
+      if file and not write_failed[file] then
+        iota.command.spawn(function() tick_save(ws) end)
+      end
+    end
+  end
 end, { id = "session.journal-tick" })
 
 iota.command.define("session-save", function(ctx)

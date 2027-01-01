@@ -130,7 +130,7 @@ The window code never closes a view itself. The server closes a view once no cli
 ** Saving and restoring a layout
 =iota.window.save(ctx, opts)= returns the tree as a plain table with no userdata. A leaf is ={ path, focused }=, plus =cursors= with =opts.cursors=, and a split is ={ dir, weights, children }=.
 
-=iota.window.restore(ctx, layout)= rebuilds it. It does no file I/O. Each path is matched against the open buffers. A leaf whose path is not open, or has none, gets an empty scratch buffer, which is never given that path, so that saving it cannot truncate the real file. The unmatched paths are returned for the caller to open. New views take the acting view's state. Cursor sets are applied, the first focused leaf gets the focus, and a malformed table raises an error. Sessions use these two functions (=docs/workspaces_sessions.org=).
+=iota.window.restore(ctx, layout)= rebuilds it. It does no file I/O. Each path is matched against the open buffers. A leaf whose path is not open, or has none, gets an empty scratch buffer, which is never given that path, so that saving it cannot truncate the real file. The unmatched paths are returned for the caller to open. New views take the focused window's state. Cursor sets are applied, the first focused leaf gets the focus, and a malformed table raises an error. Sessions use the same table. Each workspace has its own windows, which a switch brings back with their jump lists (=docs/workspaces_sessions.org=).
 
 ** Buffers in a window
 Changing the buffer a window shows gives the window a new view. The carets of the buffer left behind are remembered as marks, so the next window to show it starts there. Each window also remembers its previous buffer.

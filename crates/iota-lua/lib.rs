@@ -61,3 +61,6 @@ pub mod view;
 pub mod watch;
 pub mod word_jobs;
 pub mod workspace;
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod workspace_sessions;

@@ -90,11 +90,13 @@ end
 
 -- ── Commands ────────────────────────────────────────────────────────────────
 
--- The buffer to show when a window switches to `ws`: its most recently
--- created member, else a fresh scratch placed there.
+-- The buffer to show in `ws` when it has no windows to bring back: its most
+-- recently created member, else a fresh scratch placed there.
 local function landing_buffer(ws)
   local members = ws:buffers()
-  if #members > 0 then return members[#members] end
+  for i = #members, 1, -1 do
+    if not iota.buffer.is_transient(members[i]) then return members[i] end
+  end
   return iota.create_buffer("", { workspace = ws })
 end
 
@@ -118,10 +120,32 @@ function iota.workspace.resolve(what)
   return nil, "more than one workspace named " .. tostring(what)
 end
 
+-- Switch this client's windows to those of `ws` [yields the first time]: the
+-- ones it had there, else the workspace's latest, else one window on a buffer of
+-- the workspace. The first time, its saved session is restored instead, and a
+-- crash's unsaved changes are offered back, as at startup. A C-g before that is
+-- done leaves the windows as they were, and the next switch tries again.
+function iota.workspace.switch(ctx, ws)
+  local acting = setmetatable({ workspace = ws }, { __index = ctx })
+  local first = iota.session ~= nil and iota.session.__is_new(ws)
+  local outcome
+  if first then
+    outcome = iota.session.__load(acting)
+    if not outcome then return end
+  end
+  if not (outcome and outcome.restored) then
+    iota.window.__show_workspace(acting, ws, landing_buffer)
+  end
+  local missing = outcome and outcome.missing or 0
+  iota.status((first and "opened " or "switched to ") .. describe(ws)
+    .. (missing > 0 and string.format(", %d missing", missing) or ""))
+  if first and iota.recovery and iota.recovery.offer_workspace then
+    iota.recovery.offer_workspace(acting, ws, outcome.listed)
+  end
+end
+
 iota.command.define("workspace-open", function(ctx, dir)
-  local ws, created = iota.workspace.open(dir)
-  iota.buffer.show(ctx, landing_buffer(ws))
-  iota.status((created and "opened " or "switched to ") .. describe(ws))
+  iota.workspace.switch(ctx, (iota.workspace.open(dir)))
 end, {
   desc = "Open (or switch to) the workspace at a directory's project root",
   params = { { "dir", type = "path", prompt = "Workspace: " } },
@@ -139,7 +163,7 @@ iota.command.define("workspace-list", function(ctx)
     local ws = index and iota.workspace.list()[index]
     if not ws then iota.message("no workspace on this line"); return end
     if s.origin_view then iota.window.focus_view(sctx, s.origin_view:id()) end
-    iota.buffer.show(sctx, landing_buffer(ws))
+    iota.workspace.switch(sctx, ws)
   end })
   iota.status(#lines .. (#lines == 1 and " workspace" or " workspaces"))
 end, { desc = "List the workspaces; <cr> switches to one" })
@@ -158,9 +182,10 @@ local function refuse_modified(ws)
   return true
 end
 
--- Close a workspace: every member buffer is killed (each window showing one
--- falls back the way `kill-buffer` does), then the workspace is closed.
--- Refused with a count while any member is modified, unless forced.
+-- Close a workspace: clients on its windows go back to the workspace they came
+-- from, every member buffer is killed (a window elsewhere that shows one falls
+-- back the way `kill-buffer` does), then the workspace is closed. Refused with a
+-- count while any member is modified, unless forced.
 local function close_workspace(ctx, what, force)
   local ws, err
   if what then
@@ -178,13 +203,14 @@ local function close_workspace(ctx, what, force)
   -- The session is written while its buffers still exist, so the
   -- workspace reopens where it was left; a failed write is only reported.
   if iota.session then
-    local saved, serr = iota.session.save({ client = ctx.client, workspace = ws })
+    local saved, serr = iota.session.__save_closing({ client = ctx.client, workspace = ws })
     if not saved and serr.code ~= "unavailable" then
       iota.message("session: not saved: " .. serr.message)
     end
     -- The save parks, and the buffers stay editable meanwhile.
     if not force and refuse_modified(ws) then return end
   end
+  iota.window.__leave_workspace(ws, landing_buffer)
   for _, buf in ipairs(ws:buffers()) do
     -- A results buffer reads as modified but is never the user's work.
     local ok, why = iota.buffer.kill(ctx, buf, force or iota.buffer.is_transient(buf))

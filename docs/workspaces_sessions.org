@@ -57,7 +57,21 @@ Detection runs at startup and on =workspace-open=, never when a file is opened: 
 
 When a file is opened or loaded, its buffer goes to the workspace with the longest root that contains the path, compared by whole path components. A file under no root joins the acting workspace. A relative path is resolved against the server's directory for this, and the buffer keeps the spelling it was given. Opening a file that is already open switches to its buffer, whatever workspace that is in, also when the new path leads there through a symlink. A new empty buffer that a command makes, such as a results buffer, joins the acting workspace, and the one a window falls back to after =kill-buffer= joins the killed buffer's.
 
-Placement happens only at that moment. Saving under another name, or taking another path with =reload <path>=, leaves the buffer where it is, and opening a workspace does not move buffers that are already open.
+Placement happens only at that moment. Saving under another name, or taking another path with =reload <path>=, leaves the buffer where it is. Opening a workspace does not move buffers that are already open, except those under its root that its restored session lists, since a session records only the workspace's own.
+
+** Windows
+
+Each workspace has its own windows, and switching workspaces replaces everything a client has on screen. A client's windows belong to the workspace it switched to last, or at first to that of the buffer it began with. Opening a file of another project in one of them does not change that: the window then shows a buffer of the other workspace, and commands run from it act on that workspace, but the layout is still the first one's. =runtime/core/window.lua= keeps the latest layout of each workspace, per client and overall.
+
+Switching gives the client the first of these that exists:
+
+1. The windows it had in that workspace, with their cursors, jump lists and alternate buffers.
+2. The latest windows any client had there, for a client that has not been there itself.
+3. One window on the workspace's newest buffer, or on a new empty one.
+
+Windows whose buffer was closed meanwhile are left out, and so are results windows. If the text of a file has changed since, a window on it goes to the position held for the buffer, which follows edits, so two windows on that file no longer have separate positions.
+
+The first switch to a workspace in a process restores its saved session instead and then offers unsaved changes back, as at startup (see Restore below). =C-g= before the session is applied leaves the windows as they were, and the next switch tries again.
 
 ** Workspace settings
 
@@ -65,9 +79,9 @@ Settings can be set per workspace. A setting resolves from the buffer, then the 
 
 ** Commands
 
-- =workspace-open <dir>= :: Finds the project root of =dir=, or uses =dir= itself when there is none, then switches to the workspace with that root, creating it if needed. The focused window shows the workspace's last buffer in buffer order, or a new empty one. The command does not restore that workspace's session; run =session-restore= from the empty buffer for that.
+- =workspace-open <dir>= :: Finds the project root of =dir=, or uses =dir= itself when there is none, then switches to the workspace with that root, creating it if needed. The status line reads =opened= the first time and =switched to= after that, with the workspace's name, root and buffer count, and how many of the session's files are missing.
 - =workspace-list= :: Lists the workspaces in a results window, one per line, with index, a =*= on the acting one, name, buffer count and root. =<cr>= switches to the workspace.
-- =workspace-close [name]= :: Closes the named workspace (by name or list index), or the acting one. The default workspace cannot be closed. The command refuses while the workspace has modified buffers, results buffers aside, and says how many. It saves the session first (a failed save is reported and the close goes on), checks for modified buffers again because the save yields, then kills every buffer in the workspace and removes it. The empty buffers that windows fall back to are moved to the default workspace.
+- =workspace-close [name]= :: Closes the named workspace (by name or list index), or the acting one. The default workspace cannot be closed. The command refuses while the workspace has modified buffers, results buffers aside, and says how many. It saves the session first if that is automatic (a failed save is reported and the close goes on) and checks for modified buffers again because the save yields. Then each client on the workspace's windows goes back to the workspace it was on before, or to the default one, and every buffer in the workspace is killed. Empty buffers that other windows fall back to are moved to the default workspace. Opening the workspace again restores its session.
 - =workspace-close! [name]= :: The same without the check. Unsaved changes are discarded, along with their journals.
 - =describe-workspace= :: Shows the acting workspace's name, root and buffer count.
 
@@ -82,6 +96,7 @@ Settings can be set per workspace. A setting resolves from the buffer, then the 
 | ~iota.workspace.create(root)~                  | a new workspace at =root=, with no detection and no search for an existing one |
 | ~iota.workspace.detect(path)~                  | the project root above =path=, or ~nil~                                        |
 | ~iota.workspace.open(root)~                    | the workspace for that project root, and whether it is new                     |
+| ~iota.workspace.switch(ctx, ws)~               | [yields] switches the client's windows to =ws=, as =workspace-open= does        |
 | ~iota.workspace.for_path(path)~                | the workspace with the longest root containing =path=, or ~nil~                |
 | ~iota.workspace.place(buffer, path, fallback)~ | moves the buffer as described above and returns its workspace                  |
 | ~iota.workspace.resolve(name_or_index)~        | a workspace, or ~nil, message~ for an unknown or ambiguous name                |
@@ -115,7 +130,7 @@ The content is a table written by ~iota.serialize~:
 
 A cursor is ~{ anchor, head, kind, primary }~, with byte offsets. Paths are absolute and normalized, without symlink resolution.
 
-The layout is that of the client that caused the save, or of the client laid out most recently when no client did. If none of its windows shows a buffer of the workspace being saved, the session records the last layout that did, so quitting while the window is on another project keeps the first project's windows. For a file shown in several windows, the entry in ~buffers~ takes the focused window's cursors if that window is one of them. Buffers without a file are not listed, and a window that showed one (including a results window) comes back with an empty buffer.
+The layout is the one the client that caused the save has on screen, if those are the workspace's windows. Otherwise it is the workspace's latest, whether a client still shows it or not, so quitting from one project keeps the windows of the others. In a workspace that no client has switched to, which only Lua code can make, it is that of a client with one of its buffers focused. For a file shown in several windows, the entry in ~buffers~ takes the focused window's cursors if that window is one of them. Buffers without a file are not listed, and a window that showed one (including a results window) comes back with an empty buffer.
 
 A session does not hold scroll positions, the jump list, registers, marks, a window's editing state such as a vim mode, workspace names or settings, the set of open workspaces, or unsaved text. Crash recovery covers unsaved text.
 
@@ -129,40 +144,42 @@ Positions and history are shared by the whole process, so every session file car
 
 ** When a session is saved
 
-A session counts as changed when a file is opened, the window layout changes, a command or search is added to the history, or a position is recorded. Moving a cursor does not count. There is one such mark for the process, and only writing the default workspace's session clears it.
+A session counts as changed when a file is opened in the workspace, its window layout changes, or a position is recorded for a file under its root. A command or search added to the history, and a position of a file under no root, count for the workspace whose windows were laid out last, although every session records them. Moving a cursor does not count.
 
-| Occasion               | What is saved                                                  |
-|------------------------+----------------------------------------------------------------|
-| the journal timer      | the default workspace, if the session has changed              |
-| =quit= and =shutdown=  | the default workspace, written before the command takes effect |
-| a signal to a daemon   | the default workspace, as for =shutdown=                       |
-| a client disconnecting | the default workspace, with that client's layout               |
-| =workspace-close=      | the workspace being closed                                     |
-| =session-save=         | the acting workspace                                           |
+| Occasion               | What is saved                                            |
+|------------------------+----------------------------------------------------------|
+| the journal timer      | each workspace whose session has changed                 |
+| =quit= and =shutdown=  | every workspace, written before the command takes effect |
+| a signal to a daemon   | every workspace, as for =shutdown=                       |
+| a client disconnecting | every workspace                                          |
+| =workspace-close=      | the workspace being closed                               |
+| =session-save=         | the acting workspace                                     |
 
 A save made while no client is attached, as a daemon does, keeps the layout of the client that left last.
 
-Automatic saves cover only the default workspace. Another workspace's session is written only by =session-save= and =workspace-close=.
+All of these but =session-save= are automatic, and the setting =session.autosave= turns them off. It is a boolean, true by default, and can be set per workspace. With it off the session stays as =session-save= last wrote it and is still restored, so a project can open the same way every time. Crash recovery does not depend on it. Input history and remembered positions are shared by the process, so those of a workspace with the setting off are still written to the sessions of the others.
+
+An automatic save never replaces a session that this process did not restore, unless it was told not to restore it: by =session.restore= set to ="never"=, or by answering no to the question. Otherwise a project with one file open could take the place of its saved layout. The session is left alone when its restore was canceled, its question was dismissed, or files were already open, and when Lua code made the workspace and no one has switched to it. =session-save= writes it all the same, and from then on it is saved automatically.
 
 =session-save= and =workspace-close= write even when nothing has changed. The saves at quit and disconnect happen even if only a cursor moved. They skip the write when nothing differs from what this process last wrote to the file. A process that has not written the file and has no recorded change leaves it alone, so starting and quitting without doing anything does not replace a saved session.
 
-A session is serialized at once and written in the background. A second write to the file is refused while one is in progress: the timer tries again later, but a quit or disconnect save is dropped, and the file keeps what the earlier write holds. If an automatic save fails to write, the timer stops saving until a later save succeeds; the saves at quit, shutdown and disconnect are still tried. A failed automatic save produces the message =session: not saved: ...= for every client, or for the next one to connect when there is none, and a warning in the log. A terminal client that is quitting is gone before it can show the message.
+A session is serialized at once and written in the background. A second write to the file is refused while one is in progress: the timer tries again later, but a quit or disconnect save is dropped, and the file keeps what the earlier write holds. If an automatic save fails to write, the timer stops saving that workspace until a later save of it succeeds; the saves at quit, shutdown and disconnect are still tried. A failed automatic save produces the message =session: not saved: ...= for every client, or for the next one to connect when there is none, and a warning in the log. A terminal client that is quitting is gone before it can show the message.
 
 ** Restore
 
-The terminal, GUI and debug clients run =session-restore= once connected, passing the file named on the command line. A client started with =--mirror= only opens the file, since it shares another client's view.
+A workspace's session is restored when the workspace is first opened. For the default workspace, the terminal, GUI and debug clients run =session-restore= once connected, passing the file named on the command line. A client started with =--mirror= only opens the file, since it shares another client's view. For any other, =workspace-open= and the list of =workspace-list= restore it the first time they switch to it.
 
 The setting =session.restore= can be set per workspace. Its values are ="auto"= (the default), ="prompt"=, which asks =Restore session? (y/n)= first, and ="never"=. Any other value acts as ="auto"=. With ="never"= the file is not read, so the next save replaces it.
 
-Nothing is restored when there is no state directory, no root or no session file, when the setting is ="never"= or the prompt is declined, or when the workspace already has a file open, as it does when a second client joins a running server. Otherwise:
+Nothing is restored when there is no state directory, no root or no session file, when the setting is ="never"= or the prompt is declined, or when the workspace already has a file open, as it does when a second client joins a running server. If such a file keeps a saved session from being restored that this process has not taken over, a message says so. Otherwise:
 
 1. The session file is read. A file that cannot be read or parsed, or that a newer version of iota wrote, is reported and left in place. The next save of that workspace renames it to =.bak= before writing, so it can still be repaired or used by the newer version.
 2. Every file the session names is loaded, reusing buffers that are already open. A file that no longer exists is skipped and counted.
-3. The window tree, cursors, positions and history are applied in one step, =buffer-open= runs for each file, and the status reads =restored N buffers (M missing)=.
+3. The window tree, cursors, positions and history are applied in one step, and =buffer-open= runs for each file. After =session-restore= the status reads =restored N buffers (M missing)=.
 
 A window whose file did not load is dropped from the layout. If the layout ends up empty, one window shows the first file that loaded. Positions and history are taken over even when no file could be loaded, so that the next save does not drop them. Entries the process already has are newer and go ahead of the file's.
 
-Because all loading comes first, =C-g= during it leaves the layout and the session file untouched; the buffers already loaded stay open out of sight and a later restore uses them. If the client disconnects meanwhile, they are closed. If a file is opened in the workspace meanwhile, the restore is abandoned with =session: not restored: files were opened meanwhile=.
+Because all loading comes first, =C-g= during it leaves the layout and the session file untouched; the buffers already loaded stay open out of sight and a later restore uses them. If the client disconnects meanwhile, they are closed. If a file is opened in the workspace meanwhile, the restore is abandoned with a message that starts =session: not restored: files were opened meanwhile=.
 
 Whatever the session did, crash-recovery journals for the workspace are then offered, and the file from the command line is opened last. Restore and open are one command so that the two cannot race.
 
@@ -190,7 +207,7 @@ A daemon stops in order on the first =SIGTERM=, =SIGINT= or =SIGHUP=, as =shutdo
 - ~iota.session.save(ctx)~ :: [yields] Writes the session of ~ctx.workspace~ with the layout of ~ctx.client~. Returns ~true~, or ~nil, { code, message }~ with code =unavailable=, =serialize=, =write_in_flight= or =fs_write=.
 - ~iota.session.restore(ctx, file)~ :: [yields] The body of =session-restore=.
 - ~iota.session.file(ws)~ :: The workspace's session file path, or ~nil~.
-- ~iota.session.is_dirty()~ :: Whether the default workspace's session may have changed since it was last serialized. Saving another workspace's session does not affect it.
+- ~iota.session.is_dirty(ws)~ :: Whether the session of =ws=, or of the default workspace without it, may have changed since it was last serialized.
 - ~iota.session.positions.record(view)~ :: Records a view's cursors under its file.
 - ~iota.session.positions.record_cursors(path, rows)~ :: Records the given cursors.
 - ~iota.session.positions.lookup(path)~ :: The recorded cursors and their time, or ~nil~.

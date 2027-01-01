@@ -26,8 +26,9 @@ iota.hook.declare("view-closed", {
   payload = { "view", "snapshot" },
 })
 
--- client id -> { root = <node>, focus = <leaf> }
+-- client id -> { root = <node>, focus = <leaf>, owner = <workspace> }
 local trees = {}
+local alternate = {}  -- view id -> the buffer handle that view's window showed before
 
 local function is_leaf(node)
   return node.view ~= nil
@@ -104,33 +105,71 @@ function iota.window.is_departed(client)
   return departed[client] == true
 end
 
--- Per workspace id, the buffers of the last tree that showed one of the
--- workspace's own: what its session records when no client has it on screen.
--- Buffers rather than paths, because a window's file can be loaded into the
--- buffer it already shows.
-local shown_in = {}
+-- Each client's latest layout emit, as a sequence number, which tells the
+-- latest windows of a workspace, and the client whose command came last.
+local laid_out = {}
+local layout_sequence = 0
 
-local function buffers_in(node, workspaces)
+-- The workspace whose windows `t` holds: the one its client switched to last,
+-- else the one of the buffer it began with. Opening another project's file in a
+-- window does not change it, or that one window would count as the other
+-- project's layout.
+local function owner_of(t)
+  if not iota.workspace then return nil end
+  if t.owner then
+    for _, ws in ipairs(iota.workspace.list()) do
+      if ws == t.owner then return ws end
+    end
+  end
+  local view = t.focus.view
+  t.owner = view:is_open() and iota.workspace.of(view:buffer()) or nil
+  return t.owner
+end
+
+-- The last window tree each workspace had, per workspace id (`shown_in`) and
+-- per client and workspace id (`shown_by`): what its session records when no
+-- client has it on screen, and what a client gets back when it returns to it. A
+-- node is `{ dir, children, weights }` or `{ buffer, leaf }`, with `leaf` the
+-- window's own node. Buffers rather than paths, because a window's file can be
+-- loaded into the buffer it already shows. The root also has `workspace`,
+-- `focus` (a leaf) and `sequence`, when its client was laid out.
+local shown_in = {}
+local shown_by = {}
+
+local function buffers_in(node)
   if is_leaf(node) then
-    if not node.view:is_open() then return {} end
-    local buf = node.view:buffer()
-    local ws = iota.workspace and iota.workspace.of(buf)
-    if ws then workspaces[ws:id()] = true end
-    return { buffer = buf }
+    return { leaf = node, buffer = node.view:is_open() and node.view:buffer() or nil }
   end
   local weights, children, copied = weights_of(node), {}, {}
   for i, child in ipairs(node.children) do
-    children[i] = buffers_in(child, workspaces)
+    children[i] = buffers_in(child)
     copied[i] = weights[i]
   end
   return { dir = node.dir, children = children, weights = copied }
 end
 
-local function remember_shown(t)
-  local workspaces = {}
-  local tree = buffers_in(t.root, workspaces)
-  tree.focused = t.focus.view:is_open() and t.focus.view:buffer() or nil
-  for id in pairs(workspaces) do shown_in[id] = tree end
+-- Record `t` as the windows of its workspace, and return the record. A tree
+-- that was only `seeded` has never been laid out, so it does not displace what
+-- the workspace last had.
+local function remember_shown(client, t, seeded)
+  local ws = owner_of(t)
+  if not ws then return nil end
+  local tree = buffers_in(t.root)
+  tree.workspace, tree.focus, tree.sequence = ws, t.focus, laid_out[client] or 0
+  local id = ws:id()
+  if not (seeded and shown_in[id]) then shown_in[id] = tree end
+  shown_by[client] = shown_by[client] or {}
+  shown_by[client][id] = tree
+  return tree
+end
+
+-- Give `client` the one window `view`, returning its tree.
+local function seed(client, view)
+  local leaf = { view = view }
+  local t = { root = leaf, focus = leaf }
+  trees[client] = t
+  remember_shown(client, t, true)
+  return t
 end
 
 -- Seed a client's tree from its focused view on first use, returning the tree.
@@ -141,22 +180,14 @@ local function tree_for(ctx)
     if departed[ctx.client] then
       error("window: client " .. tostring(ctx.client) .. " has departed", 0)
     end
-    local leaf = { view = ctx.view }
-    t = { root = leaf, focus = leaf }
-    trees[ctx.client] = t
-    remember_shown(t)
+    t = seed(ctx.client, ctx.view)
   end
   return t
 end
 
--- Each client's latest layout emit, as a sequence number: the session
--- describes the client laid out most recently when no other is named.
-local laid_out = {}
-local layout_sequence = 0
-
 -- This module loads before `core/session.lua`, so its hooks are optional.
-local function touch_session()
-  if iota.session then iota.session.__touch() end
+local function touch_session(ws)
+  if iota.session then iota.session.__touch(ws) end
 end
 
 -- Recompute `client`'s fractional layout and hand it to the server. Used
@@ -171,8 +202,8 @@ end
 local function emit_tree(client, t)
   layout_sequence = layout_sequence + 1
   laid_out[client] = layout_sequence
-  remember_shown(t)
-  touch_session()
+  remember_shown(client, t)
+  touch_session(owner_of(t))
   send_layout(client, t)
 end
 
@@ -592,6 +623,26 @@ local function snapshot(node, focus, cursors)
   return { dir = node.dir, children = children, weights = ws }
 end
 
+-- Keep what `client` needs to get `t`'s windows back, before others replace
+-- them: the tree, and for each window its cursors and its alternate buffer.
+-- The focused window's position is held last, so a file shown twice reopens
+-- where the user was.
+local function leave(client, t)
+  local function keep(node)
+    if node.dir then
+      for _, child in ipairs(node.children) do keep(child) end
+    elseif node.buffer then
+      local view = node.leaf.view
+      node.cursors, node.version = cursor_rows(view), node.buffer:version()
+      node.alternate = alternate[view:id()]
+      if node.leaf ~= t.focus then remember_position(view) end
+    end
+  end
+  local tree = remember_shown(client, t)
+  if tree then keep(tree) end
+  if t.focus.view:is_open() then remember_position(t.focus.view) end
+end
+
 -- This client's layout as a plain table. `opts.cursors` adds each
 -- leaf's cursor set, which `restore` applies; without it the leaves have no
 -- cursor rows.
@@ -600,22 +651,14 @@ function iota.window.save(ctx, opts)
   return snapshot(t.root, t.focus, opts and opts.cursors)
 end
 
--- Rebuild this client's layout from a `save`-shaped table. Leaf paths
--- resolve against already-open buffers; an unresolved or path-less leaf gets
--- a fresh empty scratch buffer. That buffer is never given the leaf's path,
--- which would make its first save truncate the real file. The unresolved
--- paths are returned so caller policy can load them (restore itself does no
--- IO). New views inherit the acting view's state; a leaf's `cursors` are
--- applied to its view, else the view starts where a window last left its
--- buffer. Focus goes to the first `focused` leaf, else the first leaf.
--- Replaced views are removed by the server's visibility diff.
--- Malformed tables raise.
-function iota.window.restore(ctx, layout)
+-- Put `layout` on the client's screen, as `restore` describes, making the
+-- windows `owner`'s when one is given.
+local function rebuild(ctx, layout, owner)
   assert(type(layout) == "table", "restore: layout must be a table")
   local t = tree_for(ctx)
-  local state = ctx.view:state()
+  local state = t.focus.view:state()
   local unresolved, focus = {}, nil
-  for _, leaf in ipairs(collect_leaves(t.root)) do remember_position(leaf.view) end
+  leave(ctx.client, t)
 
   local function build(node)
     assert(type(node) == "table", "restore: every node must be a table")
@@ -655,8 +698,28 @@ function iota.window.restore(ctx, layout)
   local root = build(layout)
   t.root = root
   t.focus = focus or collect_leaves(root)[1]
+  t.owner = owner or t.owner
   emit(ctx, t)
   return unresolved
+end
+
+-- Rebuild this client's layout from a `save`-shaped table. Leaf paths
+-- resolve against already-open buffers; an unresolved or path-less leaf gets
+-- a fresh empty scratch buffer. That buffer is never given the leaf's path,
+-- which would make its first save truncate the real file. The unresolved
+-- paths are returned so caller policy can load them (restore itself does no
+-- IO). New views inherit the focused window's state; a leaf's `cursors` are
+-- applied to its view, else the view starts where a window last left its
+-- buffer. Focus goes to the first `focused` leaf, else the first leaf.
+-- Replaced views are removed by the server's visibility diff.
+-- Malformed tables raise.
+function iota.window.restore(ctx, layout)
+  return rebuild(ctx, layout)
+end
+
+-- `restore` for the session of `ctx.workspace`, whose windows they become.
+function iota.window.__restore_session(ctx, layout)
+  return rebuild(ctx, layout, ctx.workspace)
 end
 
 -- The view in this client's focused window.
@@ -678,8 +741,8 @@ function iota.window.views(ctx)
   return views
 end
 
--- The client whose tree describes the session: `preferred` when it has one,
--- else the one laid out most recently, else nil. A tree seeded but never
+-- `preferred` when that client has a tree, else the client laid out most
+-- recently, else nil. A tree seeded but never
 -- emitted counts as laid out before all others.
 function iota.window.layout_client(preferred)
   if preferred ~= nil and trees[preferred] then return preferred end
@@ -693,21 +756,46 @@ function iota.window.layout_client(preferred)
   return best
 end
 
--- The layout a session of `ws` records, in `save`'s form with cursors: that of
--- `layout_client(preferred)` while it shows a buffer of the workspace, else the
--- last one that did, or nil. Without the second, a save made from another
--- workspace's window would record that window as this workspace's.
+-- The workspace of the client laid out most recently, or nil.
+function iota.window.__acting_workspace()
+  local client = iota.window.layout_client()
+  return client and owner_of(trees[client])
+end
+
+-- The cursors `buf` was last seen with: those held when a window left it, else
+-- those of a window that shows it.
+local function last_cursors(buf)
+  local rows = iota.window.__held_cursors(buf)
+  if rows then return rows end
+  local view = buf:views()[1]
+  return view and cursor_rows(view)
+end
+
+-- The layout a session of `ws` records, in `save`'s form with cursors, or nil:
+-- `preferred`'s when it is on the workspace's windows, else the workspace's
+-- latest, whether a client still has it on screen or not. A workspace that no
+-- client ever switched to has neither, and is given the windows in which one of
+-- its buffers is focused.
 function iota.window.__session_layout(ws, preferred)
-  local client = iota.window.layout_client(preferred)
-  local t = client and trees[client]
-  if t then
-    local workspaces = {}
-    buffers_in(t.root, workspaces)
-    if workspaces[ws:id()] then return snapshot(t.root, t.focus, true) end
-  end
+  local live = preferred ~= nil and trees[preferred] or nil
+  if live and owner_of(live) ~= ws then live = nil end
   local tree = shown_in[ws:id()]
-  if not tree then return nil end
-  local focused = tree.focused
+  if not live then
+    local latest = tree and tree.sequence or -1
+    for client, t in pairs(trees) do
+      local sequence = laid_out[client] or 0
+      if owner_of(t) == ws and (sequence > latest or (sequence == latest and not live)) then
+        live, latest = t, sequence
+      end
+    end
+  end
+  if not (live or tree) then
+    local t = trees[iota.window.layout_client(preferred)]
+    local view = t and t.focus.view
+    if not (view and view:is_open() and iota.workspace.of(view:buffer()) == ws) then return nil end
+    live = t
+  end
+  if live then return snapshot(live.root, live.focus, true) end
   local function plain(node)
     if node.dir then
       local children = {}
@@ -716,16 +804,115 @@ function iota.window.__session_layout(ws, preferred)
     end
     local buf = node.buffer
     if not iota.buffer.is_open(buf) then return {} end
-    local out = { path = buf:file_path(), cursors = iota.window.__held_cursors(buf) }
-    if focused == buf then out.focused, focused = true, nil end
-    return out
+    return {
+      path = buf:file_path(),
+      cursors = node.version == buf:version() and node.cursors or last_cursors(buf),
+      focused = node.leaf == tree.focus or nil,
+    }
   end
   return plain(tree)
 end
 
--- Make `client`'s tree the one its workspaces remember.
+-- Make `client`'s windows the ones their workspace remembers.
 function iota.window.__remember_layout(client)
-  if trees[client] then remember_shown(trees[client]) end
+  if trees[client] then remember_shown(client, trees[client]) end
+end
+
+-- New windows for the remembered `tree`, as a root and the leaf to focus, or nil
+-- when there are none to bring back. Windows whose buffer has closed are left
+-- out, and so are results windows, whose rows lead nowhere once the view they
+-- were made in is gone. Each comes back with the cursors it was left with, or
+-- with the buffer's held ones if the text has changed since.
+-- `own` says that the tree is the client's own and brings its jump lists.
+local function revive(tree, state, own)
+  local focus
+  local function plan(node)
+    if node.dir then
+      local children, weights = {}, {}
+      for i, child in ipairs(node.children) do
+        local kept = plan(child)
+        if kept then
+          children[#children + 1] = kept
+          weights[#weights + 1] = node.weights[i]
+        end
+      end
+      if #children <= 1 then return children[1] end
+      return { dir = node.dir, children = children, weights = weights }
+    end
+    local buf = node.buffer
+    if not iota.buffer.is_open(buf) or iota.buffer.is_transient(buf) then return nil end
+    if not focus or node.leaf == tree.focus then focus = node end
+    return node
+  end
+  local planned = plan(tree)
+  if not planned then return nil end
+
+  local focused
+  local function build(node)
+    if node.dir then
+      local children = {}
+      for i, child in ipairs(node.children) do children[i] = build(child) end
+      return { dir = node.dir, children = children, weights = node.weights }
+    end
+    local buf = node.buffer
+    local view = iota.open_view(buf)
+    view:set_state(state)
+    restore_position(view, buf)
+    if node.cursors and node.version == buf:version() then apply_cursors(view, node.cursors) end
+    alternate[view:id()] = node.alternate
+    local leaf = { view = view, jumps = own and node.leaf.jumps or nil }
+    if node == focus then focused = leaf end
+    return leaf
+  end
+  return build(planned), focused
+end
+
+-- Replace `client`'s windows with those of `ws`: the ones it had there, else
+-- the workspace's latest, else one window on the buffer `landing(ws)` returns.
+local function show_workspace(client, t, ws, landing)
+  local state = t.focus.view:state()
+  leave(client, t)
+  local own = shown_by[client] and shown_by[client][ws:id()]
+  local tree = own or shown_in[ws:id()]
+  local root, focus
+  if tree then root, focus = revive(tree, state, own ~= nil) end
+  if not root then
+    local buf = landing(ws)
+    local view = iota.open_view(buf)
+    view:set_state(state)
+    restore_position(view, buf)
+    root = { view = view }
+    focus = root
+  end
+  t.root, t.focus, t.owner = root, focus, ws
+  emit_tree(client, t)
+end
+
+-- Switch this client's windows to `ws`, unless they are its own already.
+function iota.window.__show_workspace(ctx, ws, landing)
+  local t = tree_for(ctx)
+  if owner_of(t) ~= ws then show_workspace(ctx.client, t, ws, landing) end
+end
+
+-- `ws` is about to close: every client on its windows goes back to the
+-- workspace it was on before, else to the default one.
+function iota.window.__leave_workspace(ws, landing)
+  local clients, open = {}, {}
+  for client in pairs(trees) do clients[#clients + 1] = client end
+  table.sort(clients)
+  for _, other in ipairs(iota.workspace.list()) do open[other:id()] = other ~= ws end
+  for _, client in ipairs(clients) do
+    local t = trees[client]
+    if owner_of(t) == ws then
+      local back
+      for id, tree in pairs(shown_by[client] or {}) do
+        if open[id] and (not back or tree.sequence > back.sequence) then back = tree end
+      end
+      show_workspace(client, t, back and back.workspace or iota.workspace.current(), landing)
+    end
+  end
+  shown_in[ws:id()] = nil
+  for _, trees_of in pairs(shown_by) do trees_of[ws:id()] = nil end
 end
 
 -- Click-to-caret. The server resolves the wire `view` from the mouse
@@ -805,8 +992,6 @@ end, {
 -- which is what `:e!` means.
 
 iota.buffer = iota.buffer or {}
-
-local alternate = {}  -- view id -> the buffer handle that view's window showed before
 
 iota.hook.add("view-closed", function(ev)
   if ev and ev.view then alternate[ev.view:id()] = nil end
@@ -1189,9 +1374,12 @@ function iota.buffer.kill(ctx, buf, force)
         changed = true
       end
     end
-    if changed then send_layout(client, t) end
+    if changed then
+      touch_session(owner_of(t))
+      send_layout(client, t)
+    end
   end
-  touch_session()
+  touch_session(iota.workspace.of(buf))
   buf:close()
   return true
 end
@@ -1230,16 +1418,20 @@ function iota.window.__closing(buf)
       end
     end
     for _, view in ipairs(dropped) do replaced[view:id()] = t.focus.view end
-    if #dropped > 0 then send_layout(client, t) end
+    if #dropped > 0 then
+      touch_session(owner_of(t))
+      send_layout(client, t)
+    end
   end
   -- After the splits, so that a client mirroring a window of one goes where the
   -- split's client looks.
   for _, client in ipairs(alone) do
     local t = trees[client]
     t.focus.view = successor(t.focus.view)
+    touch_session(owner_of(t))
     send_layout(client, t)
   end
-  if next(replaced) then touch_session() end
+  if next(replaced) then touch_session(iota.workspace.of(buf)) end
 
   -- The buffer's marks are invalidated when it closes, so a file's cursors are
   -- handed to the session as offsets, kept by path: reopening the file starts
@@ -1466,12 +1658,15 @@ function iota.jumps.list(ctx)
   return out, ring.index
 end
 
-local function free_jumps(t)
-  for _, leaf in ipairs(collect_leaves(t.root)) do
-    if leaf.jumps then
-      for _, entry in ipairs(leaf.jumps.entries) do free_entry(entry) end
-    end
+local function free_ring(leaf)
+  if leaf.jumps then
+    for _, entry in ipairs(leaf.jumps.entries) do free_entry(entry) end
+    leaf.jumps = nil
   end
+end
+
+local function free_jumps(t)
+  for _, leaf in ipairs(collect_leaves(t.root)) do free_ring(leaf) end
 end
 
 -- The server has shown `client` the one view `view`: on connecting, and on
@@ -1480,15 +1675,24 @@ end
 function iota.window.__seed(client, view)
   if departed[client] then return end
   if trees[client] then free_jumps(trees[client]) end
-  local leaf = { view = view }
-  trees[client] = { root = leaf, focus = leaf }
+  seed(client, view)
 end
 
--- Drop a departed client's tree, and the jump marks its windows hold, and
+-- Drop a departed client's trees, and the jump marks its windows hold, and
 -- refuse it a new tree. Its views are closed with the client, so a later
--- command using the tree would raise on them.
+-- command using the tree would raise on them. What it was shown stays with the
+-- workspaces, behind anything a client still here has on screen.
 function iota.window.__forget_client(client)
   departed[client] = true
+  local function release(node)
+    if node.leaf then return free_ring(node.leaf) end
+    for _, child in ipairs(node.children) do release(child) end
+  end
+  for _, tree in pairs(shown_by[client] or {}) do
+    release(tree)
+    tree.sequence = -1
+  end
+  shown_by[client] = nil
   local t = trees[client]
   if not t then return end
   free_jumps(t)
