@@ -3405,6 +3405,15 @@ mod tests {
             panel_labels(self.rt.lua(), self.v)
         }
 
+        /// The rows of the path source. A path typed into the buffer is buffer
+        /// words too, and the random name of a temporary directory can match
+        /// the query, so the whole menu is not the same in every run.
+        fn path_rows(&self) -> Vec<String> {
+            let mut rows = self.rows();
+            rows.retain(|row| row.ends_with(" file") || row.ends_with(" dir"));
+            rows
+        }
+
         fn active(&self) -> bool {
             is_active(self.rt.lua(), self.v)
         }
@@ -3464,7 +3473,7 @@ mod tests {
         let mut ok = Cua::new();
         ok.type_str(&format!("{root}/plain/fil"));
         ok.press("C-n");
-        assert_eq!(ok.rows(), ["filling.txt file"], "control");
+        assert_eq!(ok.path_rows(), ["filling.txt file"], "control");
 
         let mut bare = Cua::new();
         bare.type_str(&format!("{root}/café/"));
@@ -3475,7 +3484,7 @@ mod tests {
         e.type_str(&format!("{root}/café/fil"));
         e.press("C-n");
         assert_eq!(
-            e.rows(),
+            e.path_rows(),
             ["filling.txt file"],
             "messages {:?}; with nothing typed after the slash the menu listed {listed:?}",
             e.messages()
@@ -3491,7 +3500,7 @@ mod tests {
         e.type_str(&format!("{root}/My Docs/fil"));
         e.press("C-n");
         let messages = e.messages();
-        assert_eq!(e.rows(), ["filling.txt file"], "messages {messages:?}");
+        assert_eq!(e.path_rows(), ["filling.txt file"], "messages {messages:?}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3544,7 +3553,7 @@ mod tests {
             let mut e = Cua::new();
             e.type_str(&format!("{lead}{root}/fil"));
             e.press("C-n");
-            assert_eq!(e.rows(), ["filling.txt file"], "{lead:?}");
+            assert_eq!(e.path_rows(), ["filling.txt file"], "{lead:?}");
         }
     }
 
@@ -3667,7 +3676,12 @@ mod tests {
         let mut e = Cua::new();
         e.type_str(&format!("{root}/.gi"));
         e.press("C-n");
-        assert_eq!(e.rows(), [".gitignore file"], "control: {:?}", e.messages());
+        assert_eq!(
+            e.path_rows(),
+            [".gitignore file"],
+            "control: {:?}",
+            e.messages()
+        );
         for _ in 0..3 {
             e.press("<bs>");
         }
@@ -3689,7 +3703,7 @@ mod tests {
         e.type_str(&format!("{root}/multiple-cur"));
         e.press("C-n");
         assert_eq!(
-            e.rows(),
+            e.path_rows(),
             ["multiple-cursor.org file"],
             "control: {:?}",
             e.messages()
